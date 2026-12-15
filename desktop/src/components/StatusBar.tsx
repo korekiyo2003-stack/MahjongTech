@@ -21,7 +21,7 @@ export function Avatar({ qq, className = "size-7", big = false }: { qq: string; 
 
 const DOT: Record<string, string> = { running: "bg-emerald-400 shadow-[0_0_6px_#34d399]", stopped: "bg-ink-4", error: "bg-red-400 shadow-[0_0_6px_#f87171]" };
 
-export function StatusBar({ ids, rows, chain, checked, now, qq, version, fresh, online, group, onSelect, onFolder, onLogout }: {
+export function StatusBar({ ids, rows, chain, checked, now, qq, version, fresh, online, group, backendRunning, hudRunning, onSelect, onFolder, onLogout }: {
   ids: StepId[];
   rows: ServiceRow[];
   chain: ChainState;
@@ -34,6 +34,8 @@ export function StatusBar({ ids, rows, chain, checked, now, qq, version, fresh, 
   /** 登录服务连得上 */
   online: boolean;
   group: string;
+  backendRunning?: boolean;
+  hudRunning?: boolean;
   onSelect: (key: string) => void;
   onFolder: () => void;
   onLogout: () => void;
@@ -69,6 +71,15 @@ export function StatusBar({ ids, rows, chain, checked, now, qq, version, fresh, 
           </button>
         );
       })}
+      <button onClick={() => onSelect("hud")} title={backendRunning ? "HUD 后端 :8780 运行中" : "HUD 后端 :8780 未启动（点全部启动或打开 HUD 将自动拉起）"} className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-raised hover:text-ink">
+        <span className={`size-1.5 rounded-full ${DOT[backendRunning ? "running" : "stopped"]}`} />
+        <span className="hidden lg:inline">HUD后端</span>
+        <span className="font-mono text-ink-4">8780</span>
+      </button>
+      <button onClick={() => onSelect("hud")} title={hudRunning ? "HUD 悬浮窗运行中" : "HUD 悬浮窗未打开"} className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-raised hover:text-ink">
+        <span className={`size-1.5 rounded-full ${DOT[hudRunning ? "running" : "stopped"]}`} />
+        <span className="hidden lg:inline">HUD</span>
+      </button>
       <span className="mx-1 h-4 w-px bg-line" />
       {step ? (
         <span className="flex min-w-0 items-center gap-1.5 text-accent-soft">

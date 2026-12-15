@@ -220,6 +220,8 @@ fn leave(app: AppHandle, how: String) {
         ("minimize", Some(w)) => drop(w.hide()),
         _ => {
             chain::stop();
+            tray::close_hud(&app);
+            tray::stop_owned_hud_backend();
             app.exit(0)
         }
     }

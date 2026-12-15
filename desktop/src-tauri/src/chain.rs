@@ -106,6 +106,10 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
             let r = match (op, id) {
                 ("down" | "stop", _) => {
                     stop();
+                    if op == "down" {
+                        super::tray::close_hud(&app);
+                        super::tray::stop_owned_hud_backend();
+                    }
                     Ok("已停止".to_string())
                 }
                 (_, "env") => env(&app),
@@ -129,6 +133,28 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
         change(&app, |c| (c.running, c.finished_ms, c.ok, c.failed) = (false, Some(os::now_ms()), Some(failed.is_none()), failed));
         let _ = app.emit("status", status());
         super::tray::refresh(&app);
+        // 独立消费端「全部启动」成功后，自动确保 :8780 HUD 后端就绪并按配置拉起 HUD，无需先开开发端
+        if op == "up" && failed.is_none() {
+            let app_hud = app.clone();
+            thread::spawn(move || {
+                match super::tray::ensure_hud_backend() {
+                    Ok(_) => {
+                        let auto_open = super::tray::hud_prefs_load()
+                            .ok()
+                            .and_then(|v| v.pointer("/preferences/launch/auto_open_with_services").and_then(|b| b.as_bool()))
+                            .unwrap_or(true);
+                        if auto_open {
+                            if let Err(e) = super::tray::open_hud(&app_hud, false) {
+                                runtime::log("chain.log", &format!("auto_open_hud failed: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        runtime::log("chain.log", &format!("ensure_hud_backend failed: {e}"));
+                    }
+                }
+            });
+        }
     });
     Ok(())
 }
@@ -165,13 +191,12 @@ fn env(app: &AppHandle) -> Res<String> {
     Ok("已自动安装".into())
 }
 pub fn port() -> Res<String> {
-    let mut want = settings::get().port;
+    let want = settings::get().port;
     if live().is_some_and(|l| l.0 == want) {
         return Ok(format!("{want} 正在使用"));
     }
     // 之前因端口被占自动切到 7879 时，如果默认端口 7878 已空闲则切回 7878，确保与 8780 后端对接一致
     if want != 7878 && os::port_free(7878) {
-        want = 7878;
         settings::patch(json!({ "port": 7878 }))?;
         return Ok("7878 已空闲，已切回默认端口 7878 并保存".into());
     }

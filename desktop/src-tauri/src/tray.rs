@@ -1,5 +1,5 @@
 //! 系统托盘（右下角状态栏）与 HUD 悬浮窗启停控制，直接移植自开发端逻辑。
-use super::{chain, login};
+use super::{chain, login, runtime};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -8,7 +8,10 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -310,13 +313,111 @@ fn spawn_hud_process(reload: bool) -> Result<std::process::Child, String> {
 
 pub fn hud_state() -> Value {
     let pids = hud_pids();
+    let backend_running = port_listening(8780);
+    let mortal_running = port_listening(8790);
     json!({
         "running": !pids.is_empty(),
         "pids": pids,
+        "backend_running": backend_running,
+        "mortal_running": mortal_running,
     })
 }
 
+static BACKEND_BOOT_LOCK: Mutex<()> = Mutex::new(());
+static BACKEND_OWNED: AtomicBool = AtomicBool::new(false);
+
+fn port_listening(port: u16) -> bool {
+    let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+    TcpStream::connect_timeout(&addr.into(), Duration::from_millis(300)).is_ok()
+}
+
+fn find_backend_python() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"D:\AImajon\RIICHI-LAB\.venv\Scripts\python.exe"),
+        PathBuf::from(r"D:\Programs\Python312\python.exe"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 确保 127.0.0.1:8780 HUD/AI 后端（及可选 8790 Mortal）独立就绪，不依赖开发端提前启动。
+pub fn ensure_hud_backend() -> Result<bool, String> {
+    if local_http_json("GET", "/api/health", None).is_ok() {
+        return Ok(false);
+    }
+    let _guard = BACKEND_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if local_http_json("GET", "/api/health", None).is_ok() {
+        return Ok(false);
+    }
+    let py = find_backend_python().ok_or_else(|| "找不到本地后端 Python 环境，无法自动拉起 HUD 服务 (:8780)".to_string())?;
+    let chain_py = PathBuf::from(r"D:\AImajon\riichi-app\chain\riichi_chain.py");
+    let consumer_dir = PathBuf::from(r"D:\AImajon\RIICHI-CONSUMER-APP");
+
+    // 若 8790 (Mortal) 未启动，后台顺手拉起，避免 HUD 无引擎推理（不阻塞 8780 启动）
+    if !port_listening(8790) && chain_py.is_file() {
+        runtime::log("chain.log", "ensure_hud_backend | start mortal (:8790)");
+        let py_m = py.clone();
+        let chain_m = chain_py.clone();
+        thread::spawn(move || {
+            let _ = hidden_cmd(&py_m)
+                .args([chain_m.to_string_lossy().as_ref(), "start", "mortal"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+        });
+    }
+
+    if chain_py.is_file() {
+        runtime::log("chain.log", "ensure_hud_backend | start consumer (:8780) via riichi_chain.py");
+        let _ = hidden_cmd(&py)
+            .args([chain_py.to_string_lossy().as_ref(), "start", "consumer"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    } else if consumer_dir.join("backend").join("server.py").is_file() {
+        runtime::log("chain.log", "ensure_hud_backend | start consumer (:8780) via uvicorn");
+        let _ = hidden_cmd(&py)
+            .current_dir(&consumer_dir)
+            .args(["-m", "uvicorn", "backend.server:app", "--host", "127.0.0.1", "--port", "8780"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    } else {
+        return Err("未找到本地 HUD 后端程序 (RIICHI-CONSUMER-APP)".to_string());
+    }
+
+    BACKEND_OWNED.store(true, Ordering::Relaxed);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(24) {
+        if local_http_json("GET", "/api/health", None).is_ok() {
+            runtime::log("chain.log", &format!("ensure_hud_backend | 8780 ready in {} ms", t0.elapsed().as_millis()));
+            let _ = local_http_json("POST", "/api/majsoul/connect", Some(&json!({})));
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(350));
+    }
+    Err("自动拉起 HUD 后端 (:8780) 超时（24 秒未响应），请检查 backend-8780.err.log".to_string())
+}
+
+pub fn stop_owned_hud_backend() {
+    if !BACKEND_OWNED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let chain_py = PathBuf::from(r"D:\AImajon\riichi-app\chain\riichi_chain.py");
+    if let Some(py) = find_backend_python() {
+        if chain_py.is_file() {
+            runtime::log("chain.log", "stop_owned_hud_backend | stop consumer (:8780)");
+            let _ = hidden_cmd(&py)
+                .args([chain_py.to_string_lossy().as_ref(), "stop", "consumer"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+        }
+    }
+}
+
 pub fn open_hud(app: &AppHandle, reload_existing: bool) -> Result<Value, String> {
+    // 独立消费端不依赖开发端：拉起 HUD 前自动确保 :8780 后端就绪
+    ensure_hud_backend()?;
     let pids = hud_pids();
     if !pids.is_empty() {
         let (matched, mut visible) = inspect_hud_windows(&pids, true);
@@ -345,7 +446,7 @@ pub fn open_hud(app: &AppHandle, reload_existing: bool) -> Result<Value, String>
             }
             if visible > 0 {
                 let cur = hud_pids();
-                let _ = app.emit("hud-state", json!({"running": true, "pids": cur}));
+                let _ = app.emit("hud-state", hud_state());
                 refresh(app);
                 return Ok(json!({
                     "action": "focused",
@@ -384,7 +485,7 @@ pub fn open_hud(app: &AppHandle, reload_existing: bool) -> Result<Value, String>
     }
 
     let cur = hud_pids();
-    let _ = app.emit("hud-state", json!({"running": !cur.is_empty(), "pids": cur}));
+    let _ = app.emit("hud-state", hud_state());
     refresh(app);
     Ok(json!({
         "action": "launched",
@@ -405,7 +506,7 @@ pub fn close_hud(app: &AppHandle) -> bool {
     if let Ok(mut g) = HUD_PID.lock() {
         *g = None;
     }
-    let _ = app.emit("hud-state", json!({"running": false, "pids": []}));
+    let _ = app.emit("hud-state", hud_state());
     refresh(app);
     was_running
 }

@@ -43,7 +43,7 @@ export const api = {
   openHud: () => invoke<{ running: boolean; action: string }>("open_hud"),
   restartHud: () => invoke<{ running: boolean; action: string }>("restart_hud"),
   closeHud: () => invoke<boolean>("close_hud"),
-  hudState: () => invoke<{ running: boolean; pids: number[] }>("hud_state"),
+  hudState: () => invoke<{ running: boolean; pids: number[]; backend_running?: boolean; mortal_running?: boolean }>("hud_state"),
   hudPreferences: () => invoke<{ ok: boolean; source?: string; preferences: HudPreferences }>("hud_prefs_load"),
   updateHudPreferences: (patch: Record<string, unknown>) =>
     invoke<{ ok: boolean; source?: string; preferences: HudPreferences }>("hud_prefs_save", { patch }),

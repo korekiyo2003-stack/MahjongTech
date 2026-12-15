@@ -60,11 +60,15 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
   }, []);
 
   const [hudRunning, setHudRunning] = useState(false);
+  const [backendRunning, setBackendRunning] = useState(false);
   const [hudBusy, setHudBusy] = useState(false);
 
   useEffect(() => {
     load();
-    api.hudState().then((h) => setHudRunning(!!h?.running), () => {});
+    api.hudState().then((h) => {
+      setHudRunning(!!h?.running);
+      setBackendRunning(!!h?.backend_running);
+    }, () => {});
     const t = setInterval(() => setNow(Date.now()), 1000);
     const offs = [
       on<ChainState>("chain", (c) => {
@@ -74,7 +78,10 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
       on<Status>("status", (s) => put("status", s)),
       on<RuntimeState>("runtime", (r) => put("runtime", r)),
       on<Download>("model", setDownload),
-      on<{ running: boolean }>("hud-state", (h) => setHudRunning(!!h?.running)),
+      on<{ running: boolean; backend_running?: boolean }>("hud-state", (h) => {
+        setHudRunning(!!h?.running);
+        if (typeof h?.backend_running === "boolean") setBackendRunning(h.backend_running);
+      }),
       on<{ kind?: "error" | "info"; text: string }>("toast", (m) => m?.text && toast(m.text, m.kind ?? "info")),
       on<null>("closing", () => setClosing(true)),
     ];
@@ -354,6 +361,8 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
         fresh={up.state?.newer ? (up.state.ready === up.state.latest ? `${up.state.latest} 已下载，点这里安装` : `有新版 ${up.state.latest}`) : ""}
         online={online}
         group={board.board?.settings.group ?? ""}
+        backendRunning={backendRunning}
+        hudRunning={hudRunning}
         onSelect={select}
         onFolder={() => void api.open(runtime.folder).catch((e) => toast(String(e)))}
         onLogout={onLogout}
