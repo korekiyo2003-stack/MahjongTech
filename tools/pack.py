@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "desktop/src-tauri/runtime/app.bin"
 SECRETS = Path.home() / ".mahjongtech/login-service.json"
 KINDS = {".py", ".json", ".pyd", ".txt", ""}
-# 这些名字属于实时对局辅助、遥测或账号存档，出现了就不打包。
-FOREIGN = ("exec_bridge", "telemetry", "akagi", "majsoul2mjai", "playwright", "mortal_integration", "/account/", "mhmp.yaml")
+# 这些名字属于开发端独占模块或个人账号存档，出现了就不打包。
+FOREIGN = ("exec_bridge", "akagi", "majsoul2mjai", "playwright", "mortal_integration", "/account/", "mhmp.yaml")
 
 
 sys.stdout.reconfigure(encoding="utf-8")

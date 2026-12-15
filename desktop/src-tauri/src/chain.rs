@@ -165,9 +165,15 @@ fn env(app: &AppHandle) -> Res<String> {
     Ok("已自动安装".into())
 }
 pub fn port() -> Res<String> {
-    let want = settings::get().port;
+    let mut want = settings::get().port;
     if live().is_some_and(|l| l.0 == want) {
         return Ok(format!("{want} 正在使用"));
+    }
+    // 之前因端口被占自动切到 7879 时，如果默认端口 7878 已空闲则切回 7878，确保与 8780 后端对接一致
+    if want != 7878 && os::port_free(7878) {
+        want = 7878;
+        settings::patch(json!({ "port": 7878 }))?;
+        return Ok("7878 已空闲，已切回默认端口 7878 并保存".into());
     }
     if os::port_free(want) {
         return Ok(format!("{want} 可用"));

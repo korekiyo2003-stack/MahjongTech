@@ -28,6 +28,7 @@ import records  # noqa: E402
 from mhm import addons  # noqa: E402
 from mhm.config import DATA, config, load_resource  # noqa: E402
 from mhm.hook import skins  # noqa: E402
+from mhm.hook.telemetry import ConsumerTelemetryHook  # noqa: E402
 from mhm.proto import MsgType  # noqa: E402
 
 mhm.console.quiet = True
@@ -80,7 +81,8 @@ async def serve(args):
     # 网页版窗口里，浏览器自己的后台请求和第三方登录页原样放行，不解密
     skip = [r"(^|\.)(microsoft|microsoftonline|msn|bing|skype|live|office|msedge|google|googleapis|gstatic|facebook|twitter|x|apple)\.(com|net|cn)(:\d+)?$"] if args.mode == "web" else []
     master = DumpMaster(Options(http2=False, ignore_hosts=skip, listen_host="127.0.0.1", mode=modes, confdir=args.ca), with_termlog=False, with_dumper=False)
-    master.addons.add(Link([ConsumerSkins(RESOURCE)]))
+    hooks = [ConsumerSkins(RESOURCE), ConsumerTelemetryHook()]
+    master.addons.add(Link(hooks))
 
     async def watch():
         server = master.addons.get("proxyserver")

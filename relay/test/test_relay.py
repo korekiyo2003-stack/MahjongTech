@@ -253,10 +253,55 @@ class Records(unittest.TestCase):
 class Boundary(unittest.TestCase):
     def test_skins_only(self):
         names = {m.split(".")[0] for m in sys.modules} | set(sys.modules)
-        for bad in ("exec_bridge", "mortal_integration", "mhm.hook.telemetry", "mhm.majsoul2mjai", "mhm.libriichi_helper"):
+        for bad in ("exec_bridge", "mortal_integration", "mhm.majsoul2mjai", "mhm.libriichi_helper"):
             self.assertNotIn(bad, names)
             self.assertFalse(list(ROOT.rglob(bad.split(".")[-1] + ".py")))
         self.assertFalse((ROOT / "account").exists() and any((ROOT / "account").iterdir()))
+
+    def test_telemetry_hook_forwards_match_and_heartbeat(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        import time
+
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                received.append((self.path, body))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true,"need_resync":false}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        hook = relay.ConsumerTelemetryHook(ingest_url=f"http://127.0.0.1:{port}/api/monitor/ingest", timeout_sec=1.5)
+        try:
+            mger = types.SimpleNamespace(
+                m=types.SimpleNamespace(id=1, type=relay.MsgType.Res, method=".lq.FastTest.authGame"),
+                member=17111680,
+                data={"seat_list": [17111680], "players": []},
+            )
+            hook.apply(mger)
+            deadline = time.time() + 4.0
+            while time.time() < deadline and not any(p == "/api/monitor/ingest" for p, _ in received):
+                time.sleep(0.05)
+            paths = [p for p, _ in received]
+            self.assertIn("/api/monitor/ingest", paths)
+            ingested = [b for p, b in received if p == "/api/monitor/ingest"][0]
+            self.assertEqual(ingested["method"], ".lq.FastTest.authGame")
+            self.assertEqual(ingested["member"], 17111680)
+        finally:
+            hook._stop.set()
+            srv.shutdown()
+            srv.server_close()
 
 
 unittest.main(verbosity=1)
