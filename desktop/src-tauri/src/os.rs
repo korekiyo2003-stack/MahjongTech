@@ -277,7 +277,7 @@ struct ProcessEntry {
     flags: u32,
     exe: [u16; 260],
 }
-pub fn processes() -> Vec<(u32, String)> {
+pub fn processes_with_parent() -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(2, 0);
@@ -289,12 +289,29 @@ pub fn processes() -> Vec<(u32, String)> {
         let mut more = Process32FirstW(snap, &mut e);
         while more != 0 {
             let n = e.exe.iter().position(|c| *c == 0).unwrap_or(260);
-            out.push((e.pid, String::from_utf16_lossy(&e.exe[..n])));
+            out.push((e.pid, e.parent, String::from_utf16_lossy(&e.exe[..n])));
             more = Process32NextW(snap, &mut e);
         }
         CloseHandle(snap);
     }
     out
+}
+pub fn processes() -> Vec<(u32, String)> {
+    processes_with_parent().into_iter().map(|(pid, _, name)| (pid, name)).collect()
+}
+/// 查找不属于 ours_pid 的 windows-redirector.exe，返回 (redirector_pid, parent_pid, parent_name)。
+pub fn other_redirector(ours_pid: Option<u32>) -> Option<(u32, u32, String)> {
+    let all = processes_with_parent();
+    for (pid, parent, name) in &all {
+        if name.eq_ignore_ascii_case("windows-redirector.exe") && Some(*parent) != ours_pid {
+            let pname = all
+                .iter()
+                .find(|(p, _, _)| p == parent)
+                .map_or_else(|| "其他程序".into(), |(_, _, n)| n.clone());
+            return Some((*pid, *parent, pname));
+        }
+    }
+    None
 }
 pub fn process_named(name: &str) -> Option<u32> {
     processes().into_iter().find(|p| p.1.eq_ignore_ascii_case(name)).map(|p| p.0)

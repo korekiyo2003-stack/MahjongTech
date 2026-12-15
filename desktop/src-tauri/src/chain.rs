@@ -202,6 +202,25 @@ fn relay(app: &AppHandle) -> Res<String> {
         return Ok("已经在运行".into());
     }
     stop();
+    if !s.web {
+        // 先清理本程序遗留的沙盒中继进程，避免自家残影占用 WinDivert
+        if let Some((rpid, ppid, _)) = os::other_redirector(None) {
+            let own_root = runtime::folder().to_string_lossy().to_lowercase();
+            let own_orphan = os::exe_of(rpid).is_some_and(|p| p.to_string_lossy().to_lowercase().starts_with(&own_root))
+                || os::exe_of(ppid).is_some_and(|p| p.to_string_lossy().to_lowercase().starts_with(&own_root));
+            if own_orphan {
+                let _ = os::kill(rpid, "windows-redirector.exe");
+                let _ = os::kill(ppid, "python.exe");
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        // 如果仍有外部程序（例如开发端代理）在接管客户端，必须阻止双 WinDivert 互相抢包
+        if let Some((_rpid, ppid, pname)) = os::other_redirector(None) {
+            return Err(format!(
+                "检测到另一个客户端代理正在运行（{pname} pid {ppid}）。两个客户端接管不能同时运行，否则会互相抢连接导致皮肤随机乱切或变回原皮。请先停止开发端/其他代理后再启动。"
+            ));
+        }
+    }
     settings::flags(&s)?;
     let port = s.port.to_string();
     let via = if s.web { game::upstream(&s.site) } else { None };
@@ -322,6 +341,10 @@ pub fn status() -> Value {
             (relay["status"], relay["message"], relay["pid"], relay["started_ms"]) = (json!("running"), json!(text), json!(r.child.id()), json!(r.started_ms));
         } else {
             (relay["status"], relay["message"]) = (json!("error"), json!(if r.reason.is_empty() { "意外退出，请看日志" } else { &r.reason }));
+        }
+    } else if !s.web {
+        if let Some((_rpid, ppid, pname)) = os::other_redirector(None) {
+            relay["message"] = json!(format!("检测到其他客户端代理运行中（{pname} pid {ppid}），请先停止它再启动"));
         }
     }
     if let Some((p, _)) = live {

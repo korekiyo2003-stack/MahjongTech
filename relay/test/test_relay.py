@@ -28,12 +28,47 @@ def flags(**on):  # 和桌面程序一样，每次都写全部开关
 class Skins(unittest.TestCase):
     def setUp(self):
         self.hook = relay.ConsumerSkins(relay.RESOURCE)
+        acc_file = self.hook.path / "1.json"
+        if acc_file.exists():
+            acc_file.unlink()
         self.skin = relay.skins.Skin(self.hook.path, None, relay.RESOURCE, member_id=1, account={"title": 0, "nickname": "t", "loading_image": []})
-        self.men, self.women = self.hook.by_sex[2], self.hook.by_sex[1]
+        self.men, self.women = self.hook.male_chars, self.hook.female_chars
 
     def seen(self):
         view = self.hook.charinfo_view(self.skin)
         return {c["charid"] for c in view["characters"]}, set(view["skins"])
+
+    def _run_hook(self, hook, msg_type, method, data, member=1):
+        amended = {"yes": False}
+        responded = {"yes": False, "data": None}
+        notified = []
+
+        class FakeMger:
+            def __init__(self):
+                self.m = types.SimpleNamespace(type=msg_type, method=method, data=data, id=1, proto=object())
+                self.member = member
+
+            @property
+            def data(self):
+                return self.m.data
+
+            @data.setter
+            def data(self, v):
+                self.m.data = v
+
+            def amend(self):
+                amended["yes"] = True
+
+            def respond(self, payload=None):
+                responded["yes"] = True
+                responded["data"] = payload
+
+            def notify(self, method, data):
+                notified.append((method, data))
+
+        mger = FakeMger()
+        hook.apply(mger)
+        return mger, amended["yes"], responded["yes"], notified
 
     def test_filters(self):
         self.assertTrue(len(self.men) > 30 and len(self.women) > 60)
@@ -51,19 +86,92 @@ class Skins(unittest.TestCase):
         flags()
         self.assertEqual(len(self.seen()[0]), 129)
 
-    def test_random(self):
+    def test_random_disabled_never_switches(self):
+        self.skin.characterinfo["character_sort"] = [200011, 200002, 200003]
+        self.skin.main_character_id = 20000114
+        ch = self.skin.character_of(20000114)
+        ch["skin"] = 40011402
+        self.skin.save()
+        self.hook.mapSkin[1] = self.skin
+        flags(random_star_char=False, random_all_char=False)
+        for i in range(20):
+            self.skin.game_uuid = f"game-{i}"
+            data = {
+                "seat_list": [1],
+                "players": [{"account_id": 1, "avatar_id": 400101, "nickname": "orig"}],
+            }
+            _, amended, _, _ = self._run_hook(self.hook, relay.MsgType.Res, ".lq.FastTest.authGame", data, member=1)
+            self.assertTrue(amended)
+            self.assertEqual(data["players"][0]["avatar_id"], 40011402)
+            self.assertEqual(data["players"][0]["character"]["charid"], 20000114)
+            self.assertEqual(data["players"][0]["character"]["skin"], 40011402)
+
+    def test_random_enabled(self):
         self.skin.characterinfo["character_sort"] = [200011, 200002]
+        self.skin.character_of(200002)["skin"] = 400206
         flags(random_star_char=True)
         self.hook.charinfo_view(self.skin)
-        picks = [relay.pick(self.skin, self.hook.male_chars) for _ in range(200)]
+        picks = [self.skin.random_star_character_and_skin(frozenset()) for _ in range(200)]
         self.assertEqual({c["charid"] for c, _ in picks}, {200011, 200002})
-        self.assertGreater(len({s for _, s in picks}), 2)
+        # 保留角色当前已装备的皮肤，不再乱换服装
+        for c, s in picks:
+            if c["charid"] == 200002:
+                self.assertEqual(s, 400206)
         flags(random_star_char=True, random_all_char=True, hide_male=True)
         self.hook.charinfo_view(self.skin)
-        picks = {relay.pick(self.skin, self.hook.male_chars)[0]["charid"] for _ in range(400)}
+        picks = {self.skin.random_star_character_and_skin(self.hook.male_chars)[0]["charid"] for _ in range(400)}
         self.assertFalse(picks & self.men)
         self.assertGreater(len(picks), 40)
         self.assertEqual(self.skin.character["skin"], 400101)  # 随机不改存档
+
+    def test_room_and_reconnect_never_revert_to_default(self):
+        flags()
+        self.hook.mapSkin[1] = self.skin
+        # 切换主角色并换皮肤（含 changeAvatar）
+        _, _, resp, _ = self._run_hook(self.hook, relay.MsgType.Req, ".lq.Lobby.changeMainCharacter", {"character_id": 20000114}, member=1)
+        self.assertTrue(resp)
+        _, _, resp, _ = self._run_hook(self.hook, relay.MsgType.Req, ".lq.Lobby.changeCharacterSkin", {"character_id": 20000114, "skin": 40011402}, member=1)
+        self.assertTrue(resp)
+
+        # 模拟断线重连（内存 mapSkin 清空，仅磁盘有存档）
+        self.hook.mapSkin.clear()
+
+        # 1) createRoom：服务器返回原皮且省略 character 字段，必须强制注入完整角色视图
+        room_data = {"room": {"room_id": 100, "persons": [{"account_id": 1, "avatar_id": 400101, "nickname": "orig"}]}}
+        _, amended, _, _ = self._run_hook(self.hook, relay.MsgType.Res, ".lq.Lobby.createRoom", room_data, member=1)
+        self.assertTrue(amended)
+        p = room_data["room"]["persons"][0]
+        self.assertEqual(p["avatar_id"], 40011402)
+        self.assertEqual(p["character"]["charid"], 20000114)
+        self.assertEqual(p["character"]["skin"], 40011402)
+
+        # 2) NotifyRoomPlayerUpdate：update_list 与 player_list 均须替换为本地皮肤
+        upd_data = {
+            "update_list": [{"account_id": 1, "avatar_id": 400101, "nickname": "orig"}],
+            "player_list": [{"account_id": 1, "avatar_id": 400101, "nickname": "orig"}],
+        }
+        _, amended, _, _ = self._run_hook(self.hook, relay.MsgType.Notify, ".lq.NotifyRoomPlayerUpdate", upd_data, member=1)
+        self.assertTrue(amended)
+        self.assertEqual(upd_data["update_list"][0]["avatar_id"], 40011402)
+        self.assertEqual(upd_data["player_list"][0]["avatar_id"], 40011402)
+
+        # 3) NotifyAccountUpdate：服务器下发原皮角色或缩水 skins，不覆盖本地皮肤
+        acc_upd = {"update": {"character": {"characters": [{"charid": 20000114, "skin": 40011401}], "skins": [400101]}}}
+        _, amended, _, _ = self._run_hook(self.hook, relay.MsgType.Notify, ".lq.NotifyAccountUpdate", acc_upd, member=1)
+        self.assertTrue(amended)
+        self.assertEqual(acc_upd["update"]["character"]["characters"][0]["skin"], 40011402)
+        self.assertGreater(len(acc_upd["update"]["character"]["skins"]), 400)
+
+        # 4) changeAvatar 本地拦截并生效，且 authGame 在 game_uuid=None 时不缓存旧玩家
+        _, _, resp, _ = self._run_hook(self.hook, relay.MsgType.Req, ".lq.Lobby.changeAvatar", {"avatar_id": 404002}, member=1)
+        self.assertTrue(resp)
+        auth1 = {"seat_list": [1], "players": [{"account_id": 1, "avatar_id": 400101}]}
+        self._run_hook(self.hook, relay.MsgType.Res, ".lq.FastTest.authGame", auth1, member=1)
+        self.assertEqual(auth1["players"][0]["avatar_id"], 404002)
+        _, _, _, _ = self._run_hook(self.hook, relay.MsgType.Req, ".lq.Lobby.changeAvatar", {"avatar_id": 40011402}, member=1)
+        auth2 = {"seat_list": [1], "players": [{"account_id": 1, "avatar_id": 400101}]}
+        self._run_hook(self.hook, relay.MsgType.Res, ".lq.FastTest.authGame", auth2, member=1)
+        self.assertEqual(auth2["players"][0]["avatar_id"], 40011402)
 
 
 class Records(unittest.TestCase):

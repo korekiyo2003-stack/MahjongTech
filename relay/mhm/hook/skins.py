@@ -18,8 +18,8 @@ MALE_FALLBACK = frozenset({
     200072, 200075, 200078, 200082, 200085, 200090, 200092, 200096, 200097, 20000111,
     20000113, 20000114, 20000115, 20000116, 20000118, 20000122, 20000130,
 })
-# 可在运行中改的开关：mhmp.yaml 修改后下一条相关消息即生效，不必重启中继
-LIVE_FLAGS = ("hide_male", "random_star_char")
+# 可在运行中改的开关：mhmp.yaml / skin-flags.json 修改后下一条相关消息即生效，不必重启中继
+LIVE_FLAGS = ("hide_male", "hide_female", "random_star_char", "random_all_char", "collect_replays")
 _flags_mtime = 0.0
 
 
@@ -33,15 +33,20 @@ def sync_live_flags() -> None:
         return
     _flags_mtime = mtime
     try:
-        import yaml
+        raw_text = CONFIG_PATH.read_text(encoding="utf-8")
+        try:
+            parsed = json.loads(raw_text) or {}
+        except ValueError:
+            import yaml
 
-        base = (yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}).get("base") or {}
+            parsed = yaml.safe_load(raw_text) or {}
+        base = parsed.get("base") or {}
     except Exception as e:  # 写到一半读到半个文件时，下次 mtime 变了再读
-        logger.warning(f"[Skins] mhmp.yaml reload failed: {e}")
+        logger.warning(f"[Skins] config reload failed ({CONFIG_PATH.name}): {e}")
         _flags_mtime = 0.0
         return
     for key in LIVE_FLAGS:
-        if key in base and getattr(config.base, key, None) != bool(base[key]):
+        if key in base and hasattr(config.base, key) and getattr(config.base, key) != bool(base[key]):
             setattr(config.base, key, bool(base[key]))
             logger.info(f"[Skins] live flag {key}={bool(base[key])}")
 from mhm.hook import Hook
@@ -50,10 +55,10 @@ from mhm.resource import ResourceManager
 
 
 class KinHook(Hook):
-    def __init__(self, resger: ResourceManager) -> None:  # noqa: C901
+    def __init__(self, resger: ResourceManager, account_dir: Path | None = None) -> None:  # noqa: C901
         super().__init__()
 
-        self.path = Path(__file__).resolve().parents[2] / "account"
+        self.path = Path(account_dir) if account_dir is not None else (Path(__file__).resolve().parents[2] / "account")
         self.path.mkdir(parents=True, exist_ok=True)
         self.resger = resger
         logger.info(
@@ -71,12 +76,22 @@ class KinHook(Hook):
             for r in resger.sheets_table.get("item_definition_character", [])
         }
         self.male_chars = frozenset(c for c, x in sexes.items() if x == 2) or MALE_FALLBACK
-        self.male_skins = frozenset(
-            int(r.get("id") or 0)
+        self.female_chars = frozenset(c for c in sexes if c) - self.male_chars
+        self.skin_to_char: dict[int, int] = {
+            int(r.get("id") or 0): int(r.get("character_id") or 0)
             for r in resger.sheets_table.get("item_definition_skin", [])
-            if int(r.get("character_id") or 0) in self.male_chars
+            if int(r.get("id") or 0) and int(r.get("character_id") or 0)
+        }
+        self.male_skins = frozenset(
+            sid for sid, cid in self.skin_to_char.items() if cid in self.male_chars
         )
-        logger.info(f"[Skins] male filter ready: chars={len(self.male_chars)}, skins={len(self.male_skins)}")
+        self.female_skins = frozenset(
+            sid for sid, cid in self.skin_to_char.items() if cid in self.female_chars
+        )
+        logger.info(
+            f"[Skins] gender filter ready: male_chars={len(self.male_chars)}, "
+            f"female_chars={len(self.female_chars)}, male_skins={len(self.male_skins)}"
+        )
 
         # Response
 
@@ -89,7 +104,8 @@ class KinHook(Hook):
                 return
             skin = Skin(self.path, mger, resger, member_id=mger.member, account=account)
             self.mapSkin[mger.member] = skin
-            skin.update_player(account)
+            exclude = () if skin.loading_image else ("loading_image",)
+            skin.update_player(account, *exclude, force_account_fields=True)
             mger.amend()
             logger.info(
                 f"[Skins] Login skin profile applied: member={mger.member}, "
@@ -100,18 +116,22 @@ class KinHook(Hook):
         @self.bind(MsgType.Res, ".lq.Lobby.fetchRoom")
         @self.bind(MsgType.Res, ".lq.Lobby.createRoom")  # room
         def _(mger: MsgManager):
-            # 在加入、获取、创建房间时修改己方头衔、立绘、角色
-            if "room" not in mger.data:
+            # 在加入、获取、创建房间时强制注入己方头衔、立绘、角色与装扮，防止回到原皮
+            room = mger.data.get("room")
+            if not isinstance(room, dict):
                 return True
-            for person in mger.data["room"]["persons"]:
-                if mSkin := self.mapSkin.get(person["account_id"]):
-                    mSkin.update_player(person)
-                    mger.amend()
+            changed = False
+            for person in room.get("persons") or []:
+                if isinstance(person, dict) and (mSkin := self._ensure_skin_for_member(person.get("account_id"))):
+                    mSkin.update_player(person, "loading_image", force_player_view=True)
+                    changed = True
+            if changed:
+                mger.amend()
 
         @self.bind(MsgType.Res, ".lq.Lobby.fetchInfo")
         def _(mger: MsgManager):
             # 替换信息（按 item_id 去重合并背包，避免重复条目）
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 bag_info = mger.data.get("bag_info") or {}
                 bag = bag_info.get("bag") or {}
                 if isinstance(bag.get("items"), list):
@@ -134,7 +154,7 @@ class KinHook(Hook):
         @self.bind(MsgType.Res, ".lq.Lobby.fetchBagInfo")
         def _(mger: MsgManager):
             # 添加物品（按 item_id 去重合并）
-            if self.mapSkin.get(mger.member):
+            if self._ensure_skin_for_member(mger.member):
                 bag_items = mger.data["bag"]["items"]
                 existing_ids = {item["item_id"] for item in bag_items}
                 bag_items.extend(
@@ -145,21 +165,21 @@ class KinHook(Hook):
         @self.bind(MsgType.Res, ".lq.Lobby.fetchTitleList")
         def _(mger: MsgManager):
             # 添加头衔
-            if self.mapSkin.get(mger.member):
+            if self._ensure_skin_for_member(mger.member):
                 mger.data["title_list"] = resger.title_rows
                 mger.amend()
 
         @self.bind(MsgType.Res, ".lq.Lobby.fetchAllCommonViews")
         def _(mger: MsgManager):
             # 装扮本地数据替换
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mger.data = mSkin.commonviews
                 mger.amend()
 
         @self.bind(MsgType.Res, ".lq.Lobby.fetchCharacterInfo")
         def _(mger: MsgManager):
             # 全角色数据替换
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mger.data = self.charinfo_view(mSkin)
                 mger.amend()
 
@@ -230,18 +250,24 @@ class KinHook(Hook):
                 if mger.member in mSkin.seat_list:
                     mSkin.local_seat = mSkin.seat_list.index(mger.member)
 
-                if mGame := self.mapGame.get(mSkin.game_uuid):
+                guuid = mSkin.game_uuid or ""
+                if guuid and (mGame := self.mapGame.get(guuid)):
                     mger.data["players"] = mGame
                 else:
+                    exclude = (
+                        self.male_chars
+                        if config.base.hide_male
+                        else (self.female_chars if config.base.hide_female else frozenset())
+                    )
                     for player in mger.data["players"]:
                         if pSkin := self._ensure_skin_for_member(player.get("account_id")):
                             # 替换对局头像，角色、头衔
                             pSkin.update_player(player, force_player_view=True)
                             if config.base.random_star_char and pSkin is mSkin:
-                                nChar, nSkin = mSkin.random_star_character_and_skin(self.male_chars)
-                                player["character"], player["avatar_id"] = nChar, nSkin
-                                if mSkin.game_uuid:
-                                    self.gamePick[mSkin.game_uuid] = (nChar, nSkin)
+                                nChar, nSkin = mSkin.random_star_character_and_skin(exclude)
+                                player["character"], player["avatar_id"] = dict(nChar), nSkin
+                                if guuid:
+                                    self.gamePick[guuid] = (dict(nChar), nSkin)
                                 logger.info(f"[Skins] random star pick: char={nChar.get('charid')}, skin={nSkin}")
                         else:
                             # 其他玩家报菜名，对机器人无效
@@ -249,11 +275,18 @@ class KinHook(Hook):
                                 player["character"].update(
                                     {"level": 5, "exp": 1, "is_upgraded": True}
                                 )
-                    self.mapGame[mSkin.game_uuid] = mger.data["players"]
+                    if guuid:
+                        if len(self.mapGame) >= 32:
+                            self.mapGame.pop(next(iter(self.mapGame)), None)
+                        if len(self.gamePick) >= 32:
+                            self.gamePick.pop(next(iter(self.gamePick)), None)
+                        self.mapGame[guuid] = mger.data["players"]
                 mger.amend()
                 logger.info(
                     f"[Skins] authGame skins applied: member={mger.member}, "
-                    f"game_uuid={mSkin.game_uuid}, players={len(mger.data.get('players', []))}"
+                    f"game_uuid={guuid}, players={len(mger.data.get('players', []))}, "
+                    f"main_char={mSkin.main_character_id}, avatar={mSkin.avatar_id}, "
+                    f"random_star_char={bool(config.base.random_star_char)}"
                 )
 
         @self.bind(MsgType.Res, ".lq.FastTest.syncGame")
@@ -400,10 +433,32 @@ class KinHook(Hook):
                 mSkin.save()
                 mger.respond()
 
+        @self.bind(MsgType.Req, ".lq.Lobby.changeAvatar")
+        def _(mger: MsgManager):
+            # 通过头像入口切换皮肤时本地保存，绝不上传服务器
+            avatar_id = int(mger.data.get("avatar_id") or 0)
+            if avatar_id and (mSkin := self._ensure_skin_for_member(mger.member)):
+                char_id = self.skin_to_char.get(avatar_id) or mSkin.main_character_id
+                if char_id:
+                    mSkin.main_character_id = char_id
+                    character = self._ensure_character_entry(mSkin, char_id, avatar_id)
+                    if isinstance(character, dict):
+                        character["skin"] = avatar_id
+                        if avatar_id not in mSkin.characterinfo.setdefault("skins", []):
+                            mSkin.characterinfo["skins"].append(avatar_id)
+                        character["level"] = 5
+                        character["is_upgraded"] = True
+                        mSkin.save()
+                        mger.notify(
+                            method=".lq.NotifyAccountUpdate",
+                            data={"update": {"character": {"characters": [character]}}},
+                        )
+            mger.respond()
+
         @self.bind(MsgType.Req, ".lq.Lobby.updateCharacterSort")
         def _(mger: MsgManager):
             # 修改星标角色时
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mSkin.characterinfo["character_sort"] = mger.data["sort"]
                 mSkin.save()
                 mger.respond()
@@ -411,7 +466,7 @@ class KinHook(Hook):
         @self.bind(MsgType.Req, ".lq.Lobby.useTitle")
         def _(mger: MsgManager):
             # 选择头衔时
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mSkin.title = mger.data["title"]
                 mSkin.save()
                 mger.respond()
@@ -419,7 +474,7 @@ class KinHook(Hook):
         @self.bind(MsgType.Req, ".lq.Lobby.modifyNickname")
         def _(mger: MsgManager):
             # 修改昵称时
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mSkin.nickname = mger.data["nickname"]
                 mSkin.save()
                 mger.respond()
@@ -427,7 +482,7 @@ class KinHook(Hook):
         @self.bind(MsgType.Req, ".lq.Lobby.setLoadingImage")
         def _(mger: MsgManager):
             # 选择加载图时
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mSkin.loading_image = mger.data["images"]
                 mSkin.save()
                 mger.respond()
@@ -435,7 +490,7 @@ class KinHook(Hook):
         @self.bind(MsgType.Req, ".lq.Lobby.useCommonView")
         def _(mger: MsgManager):
             # 选择装扮时
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mSkin.use = mger.data["index"]
                 mSkin.save()
                 mger.respond()
@@ -443,16 +498,18 @@ class KinHook(Hook):
         @self.bind(MsgType.Req, ".lq.Lobby.saveCommonViews")
         def _(mger: MsgManager):
             # 修改装扮时
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 sIndex = mger.data["save_index"]
                 mSkin.commonviews["views"][sIndex]["values"] = mger.data["views"]
+                if mger.data.get("is_use"):
+                    mSkin.use = sIndex
                 mSkin.save()
                 mger.respond()
 
         @self.bind(MsgType.Req, ".lq.Lobby.setHiddenCharacter")
         def _(mger: MsgManager):
             # 隐藏角色时
-            if mSkin := self.mapSkin.get(mger.member):
+            if mSkin := self._ensure_skin_for_member(mger.member):
                 mSkin.characterinfo["hidden_characters"] = mger.data["chara_list"]
                 mSkin.save()
                 mger.respond({"hidden_characters": mger.data["chara_list"]})
@@ -460,30 +517,34 @@ class KinHook(Hook):
         @self.bind(MsgType.Req, ".lq.Lobby.addFinishedEnding")
         def _(mger: MsgManager):
             # 屏蔽传记完成请求
-            if self.mapSkin.get(mger.member):
+            if self._ensure_skin_for_member(mger.member):
                 mger.respond()
 
         @self.bind(MsgType.Req, ".lq.Lobby.receiveEndingReward")
         def _(mger: MsgManager):
             # 屏蔽传记奖励请求
-            if self.mapSkin.get(mger.member):
+            if self._ensure_skin_for_member(mger.member):
                 mger.respond()
 
         @self.bind(MsgType.Req, ".lq.Lobby.receiveCharacterRewards")
         def _(mger: MsgManager):
             # 屏蔽角色奖励请求
-            if self.mapSkin.get(mger.member):
+            if self._ensure_skin_for_member(mger.member):
                 mger.respond()
 
         # Notify
 
         @self.bind(MsgType.Notify, ".lq.NotifyRoomPlayerUpdate")
         def _(mger: MsgManager):
-            # 房间中添加、减少玩家时修改立绘、头衔
-            for player in mger.data["player_list"]:
-                if mSkin := self.mapSkin.get(player["account_id"]):
-                    mSkin.update_player(player)
-                    mger.amend()
+            # 房间中添加、更新、进出玩家时，同时修补 player_list 与 update_list，防止服务器原皮覆盖
+            changed = False
+            for key in ("player_list", "update_list"):
+                for player in mger.data.get(key) or []:
+                    if isinstance(player, dict) and (mSkin := self._ensure_skin_for_member(player.get("account_id"))):
+                        mSkin.update_player(player, "loading_image", force_account_fields=True)
+                        changed = True
+            if changed:
+                mger.amend()
 
         @self.bind(MsgType.Notify, ".lq.NotifyAccountUpdate")
         def _(mger: MsgManager):
@@ -495,6 +556,7 @@ class KinHook(Hook):
             if not isinstance(char_upd, dict):
                 return
             if mSkin := self._ensure_skin_for_member(mger.member):
+                changed = False
                 chars = char_upd.get("characters")
                 if isinstance(chars, list) and chars:
                     patched = []
@@ -503,31 +565,42 @@ class KinHook(Hook):
                         local_ch = mSkin.character_of(cid) if cid is not None else None
                         patched.append(dict(local_ch) if isinstance(local_ch, dict) else ch)
                     char_upd["characters"] = patched
+                    changed = True
+                if isinstance(char_upd.get("skins"), list) and char_upd["skins"]:
+                    char_upd["skins"] = list(self.charinfo_view(mSkin).get("skins", []))
+                    changed = True
+                if changed:
                     mger.amend()
 
+        @self.bind(MsgType.Notify, ".lq.NotifyGameFinishReward")
         @self.bind(MsgType.Notify, ".lq.NotifyGameFinishRewardV2")
         def _(mger: MsgManager):
             # 终局结算时，不播放羁绊动画
-            if self.mapSkin.get(mger.member):
+            if self._ensure_skin_for_member(mger.member):
                 mger.data["main_character"] = {"exp": 1, "add": 0, "level": 5}
                 mger.amend()
 
 
     def charinfo_view(self, mSkin: "Skin") -> dict:
-        """hide_male 打开时返回去掉男性角色和其皮肤的副本；存档本身不改，主角色保留。"""
+        """hide_male 或 hide_female 打开时返回去掉那些角色和皮肤的副本；存档本身不改，主角色保留。"""
         sync_live_flags()
         info = mSkin.characterinfo
-        if not config.base.hide_male:
+        if config.base.hide_male:
+            gone, gone_skins = self.male_chars, self.male_skins
+        elif config.base.hide_female:
+            gone = self.female_chars
+            gone_skins = frozenset(int(s) for c in gone for s in self.resger.skin_map.get(c) or ())
+        else:
             return info
         main = int(info.get("main_character_id") or 0)
         main_skin = int((mSkin.character or {}).get("skin") or 0)
         view = dict(info)
         view["characters"] = [
             c for c in info.get("characters", [])
-            if int(c.get("charid") or 0) == main or int(c.get("charid") or 0) not in self.male_chars
+            if int(c.get("charid") or 0) == main or int(c.get("charid") or 0) not in gone
         ]
-        view["skins"] = [s for s in info.get("skins", []) if s == main_skin or int(s) not in self.male_skins]
-        view["character_sort"] = [c for c in info.get("character_sort", []) if int(c) not in self.male_chars]
+        view["skins"] = [s for s in info.get("skins", []) if s == main_skin or int(s) not in gone_skins]
+        view["character_sort"] = [c for c in info.get("character_sort", []) if int(c) not in gone]
         return view
 
     def _ensure_character_entry(
@@ -625,15 +698,23 @@ class Skin:
 
     @property
     def character(self) -> dict:
-        return self.character_of(self.main_character_id)
+        found = self.character_of(self.main_character_id)
+        if found is not None:
+            return found
+        chars = self.characterinfo.get("characters") or []
+        return chars[0] if chars else {"charid": 200001, "skin": 400101, "level": 5, "exp": 1, "is_upgraded": True}
 
     def random_star_character_and_skin(self, exclude: frozenset = frozenset()) -> tuple[dict, int]:
-        """从星标角色里随机抽一个（跳过 exclude，如男性角色）；没有可抽的就用主角色。"""
+        """从星标角色里随机抽一个（跳过 exclude，如男性角色）；random_all_char 打开时从全部角色里抽。没有可抽的就用主角色。"""
+        if config.base.random_all_char:
+            everyone = self.characterinfo.get("characters") or []
+        else:
+            everyone = [self.character_of(i) for i in self.characterinfo.get("character_sort") or []]
         pool = [
-            c for c in (self.character_of(i) for i in self.characterinfo.get("character_sort") or [])
+            c for c in everyone
             if c is not None and int(c.get("charid") or 0) not in exclude
         ]
-        character = random.choice(pool) if pool else self.character
+        character = dict(random.choice(pool) if pool else self.character)
         return character, character.get("skin")
 
     @property
@@ -692,16 +773,23 @@ class Skin:
     ):
         for key in list(player.keys()):
             if key not in exclude and hasattr(self, key):
-                player[key] = getattr(self, key)
+                val = getattr(self, key)
+                if key == "nickname" and not val:
+                    continue
+                if key == "character" and isinstance(val, dict):
+                    val = dict(val)
+                player[key] = val
         if force_account_fields or force_player_view:
             for key in ("title", "nickname", "avatar_id", "avatar_frame"):
                 if key not in exclude and hasattr(self, key):
                     val = getattr(self, key)
+                    if key == "nickname" and not val:
+                        continue
                     if val is not None:
                         player[key] = val
         if force_player_view:
             if "character" not in exclude and self.character is not None:
-                player["character"] = self.character
+                player["character"] = dict(self.character)
             if "views" not in exclude:
                 player["views"] = self.views
 

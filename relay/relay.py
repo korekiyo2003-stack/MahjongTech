@@ -10,7 +10,6 @@ import argparse
 import asyncio
 import json
 import os
-import random
 import sys
 from pathlib import Path
 
@@ -33,75 +32,15 @@ from mhm.proto import MsgType  # noqa: E402
 
 mhm.console.quiet = True
 CLIENT = "Jantama_MahjongSoul.exe"
-skins.LIVE_FLAGS = ("hide_male", "hide_female", "random_star_char", "random_all_char", "collect_replays")
 
 
 def tell(event, **more):
     print("@@" + json.dumps({"event": event, **more}, ensure_ascii=False), flush=True)
 
 
-class ConsumerSkins(skins.KinHook):
-    """在原来的皮肤功能上加两样：不看女性，以及从全部角色里随机。
-
-    原代码里 male_chars、male_skins 的用途就是「要排除的角色和皮肤」，这里换成按当前开关算出来的集合。
-    """
-
-    def __init__(self, resger):
-        super().__init__(resger)
-        self.path = DATA / "account"
-        self.path.mkdir(parents=True, exist_ok=True)
-        self.by_sex = {1: set(), 2: set()}
-        for r in resger.sheets_table.get("item_definition_character", []):
-            self.by_sex.setdefault(int(r.get("sex") or 0), set()).add(int(r["id"]))
-
-    @property
-    def male_chars(self):
-        hidden = set()
-        if config.base.hide_male:
-            hidden |= self.by_sex[2]
-        if config.base.hide_female:
-            hidden |= self.by_sex[1]
-        return hidden
-
-    @property
-    def male_skins(self):
-        return {s for c in self.male_chars for s in self.resger.skin_map.get(c, ())}
-
-    # 父类构造时会赋值，集合由开关决定，不需要存。
-    @male_chars.setter
-    def male_chars(self, _):
-        self.by_sex = {1: set(), 2: set()}
-
-    @male_skins.setter
-    def male_skins(self, _):
-        pass
-
-    def charinfo_view(self, skin):
-        skins.sync_live_flags()
-        gone, gone_skins, info = self.male_chars, self.male_skins, skin.characterinfo
-        if not gone:
-            return info
-        main, worn = int(info["main_character_id"]), int(skin.character["skin"])
-        return {
-            **info,
-            "characters": [c for c in info["characters"] if int(c["charid"]) == main or int(c["charid"]) not in gone],
-            "skins": [s for s in info["skins"] if int(s) == worn or int(s) not in gone_skins],
-            "character_sort": [c for c in info.get("character_sort", []) if int(c) not in gone],
-        }
-
-
-def pick(self, exclude=frozenset()):
-    """每局随机换一个角色和皮肤：默认从星标角色里抽，打开「全部角色」后从所有角色里抽。"""
-    everyone = self.characterinfo.get("characters") or []
-    stars = {int(c) for c in self.characterinfo.get("character_sort") or []}
-    pool = [c for c in everyone if int(c["charid"]) not in exclude and (config.base.random_all_char or int(c["charid"]) in stars)]
-    chosen = dict(random.choice(pool) if pool else self.character)
-    wardrobe = RESOURCE.skin_map.get(int(chosen["charid"])) or [chosen["skin"]]
-    chosen["skin"] = random.choice(wardrobe)
-    return chosen, chosen["skin"]
-
-
-skins.Skin.random_star_character_and_skin = pick
+def ConsumerSkins(resger):
+    """直接使用与开发端完全一致的 KinHook，仅将账号存档目录指向消费端数据目录。"""
+    return skins.KinHook(resger, account_dir=DATA / "account")
 
 
 class Link(addons.WebSocketAddon):
