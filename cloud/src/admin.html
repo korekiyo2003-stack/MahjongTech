@@ -19,7 +19,11 @@ aside{grid-row:1/4;display:flex;flex-direction:column;gap:4px;padding:16px 12px 
 .brand{display:flex;align-items:center;gap:11px;padding:0 6px 18px}.brand>*{pointer-events:none}.brand b{display:block;font-size:17px;line-height:1.3;font-weight:650}.brand span{font-size:12px;color:var(--dim)}
 aside .foot{margin-top:auto;display:grid;gap:8px;font-size:12.5px;color:var(--dim);padding:0 8px}
 #newPage{width:100%;background:#1f3a35;border-color:#2f6457;color:var(--ok)}
-#page{overflow:auto;padding:4px 24px 40px;scrollbar-gutter:stable}#page>div{max-width:1120px;margin:0 auto}
+#page{overflow:auto;padding:4px 24px 40px;scrollbar-gutter:stable}#page>div{max-width:1120px;margin:0 auto}#page>#tab-studio{max-width:none;margin:0}
+.studio-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px}
+.studio-wrap{position:relative;height:calc(100vh - 182px);min-height:560px;border-radius:14px;overflow:hidden;border:1px solid var(--line);background:#121520}
+.studio-wrap iframe{width:100%;height:100%;border:0;display:block;background:#121520}
+.studio-msg{padding:28px;color:var(--dim);font-size:14px}
 *{scrollbar-width:thin;scrollbar-color:#414962 transparent}
 #win{position:fixed;top:0;right:0;z-index:30;display:flex}#win button{width:46px;height:36px;padding:0;border:0;border-radius:0;background:transparent;display:grid;place-items:center;color:var(--dim)}
 #win button:hover{background:#ffffff14;color:var(--ink)}#win button:last-child:hover{background:#e5484d;color:#fff}#win svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.1}
@@ -161,6 +165,7 @@ input[type=checkbox]{width:18px;height:18px;padding:0;accent-color:var(--accent)
       <button type="button" role="tab" data-tab="refused"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/></svg>被拒登录<i id="nRefused" class="calm" hidden></i></button>
       <button type="button" role="tab" data-tab="app"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4.500-4.500M12 15l-4.500-4.500M4 17v2.500A1.500 1.500 0 0 0 5.500 21h13a1.500 1.500 0 0 0 1.500-1.500V17"/></svg>软件更新<i id="nApp" hidden></i></button>
       <button type="button" role="tab" data-tab="notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4h3l7 4V6l-7 4H4ZM17.500 9a4 4 0 0 1 0 6"/></svg>公告</button>
+      <button type="button" role="tab" data-tab="studio"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 20h8M12 18v2M7 11l3-3 3 3 4-4"/></svg>公告台</button>
       <button type="button" role="tab" data-tab="ad"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="m4 16 5-5 4 4 3-3 4.500 4.500"/><circle cx="15.500" cy="9" r="1.300"/></svg>广告位</button>
       <button type="button" role="tab" data-tab="models"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.500v9L12 21l-8-4.500v-9L12 3ZM4 7.500l8 4.500 8-4.500M12 12v9"/></svg>免费模型</button>
       <button type="button" role="tab" data-tab="support"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7.500-4.600-7.500-10A4.200 4.200 0 0 1 12 7.500 4.200 4.200 0 0 1 19.500 10c0 5.400-7.500 10-7.500 10Z"/></svg>支持作者</button>
@@ -181,6 +186,17 @@ input[type=checkbox]{width:18px;height:18px;padding:0;accent-color:var(--accent)
   <div id="tab-notice" hidden>
     <section><div class="bar"><h2 id="noticeHead"></h2></div><div id="noticeForm"></div></section>
     <section><div class="bar"><h2>已发布的公告</h2><input id="noticeFind" class="find" type="search" placeholder="筛选标题或正文" aria-label="筛选标题或正文"><select id="noticeState" aria-label="状态"><option value="">全部</option><option>显示中</option><option>未显示</option><option>已到期</option></select></div><div id="notices"></div></section>
+  </div>
+  <div id="tab-studio" hidden>
+    <div class="studio-bar">
+      <span class="dim" id="studioStatus">正在连接本机公告台（头版轮播 · 公告 · 广告位 · 跑分 · 实时预览图）…</span>
+      <button id="studioReload" class="push" type="button">重新加载</button>
+      <button id="studioPop" type="button">独立窗口打开</button>
+    </div>
+    <div class="studio-wrap">
+      <div id="studioMsg" class="studio-msg" hidden></div>
+      <iframe id="studioFrame" title="Riichi 公告台" hidden></iframe>
+    </div>
   </div>
   <div id="tab-ad" hidden>
     <section><div class="bar"><h2 id="adHead"></h2><span class="dim">一次拖进多张图，会各存成一条不显示的草稿</span></div><div id="adForm"></div></section>
@@ -444,7 +460,7 @@ $("add").onsubmit = e => {
 };
 $("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("add").requestSubmit(); } };
 $("find").oninput = draw;
-const onBoard = () => !["people", "refused", "log"].includes(tab);
+const onBoard = () => !["people", "refused", "log", "studio"].includes(tab);
 $("refresh").onclick = () => run($("refresh"), async () => { await load(); if (tab === "log") await loadLog(); else if (onBoard()) await loadBoard(); });
 // F5 刷新资料而不是整页重开，没保存的内容不会丢；Ctrl+F 跳到这一页的筛选框
 window.addEventListener("keydown", e => {
@@ -474,18 +490,49 @@ setInterval(() => {
 }, 60e3);
 
 // ---------- 公告、广告位、免费模型、新闻 ----------
-const NAMES = { people: "用户", app: "软件更新", notice: "公告", ad: "广告位", models: "免费模型", support: "支持作者", news: "新闻", refused: "被拒登录", log: "操作记录" };
+const NAMES = { people: "用户", app: "软件更新", notice: "公告", studio: "公告台", ad: "广告位", models: "免费模型", support: "支持作者", news: "新闻", refused: "被拒登录", log: "操作记录" };
 const GUIDE = {
   people: "添加、停用和导出能登录的 QQ 号，处理群里的申请。",
   refused: "不在名单里的 QQ 号尝试登录的记录。确认是谁以后再添加。",
   app: "上传打好的消费端，确认发放后大家才会收到。",
   notice: "消费端首页的公告，可以设类型、置顶、图片、链接和到期日期。",
+  studio: "整合 Riichi 公告台：编辑头版轮播、公告、广告位、跑分，右侧实时查看开发端/侧栏/详情预览图并签名发布。",
   ad: "消费端首页的广告位。没有广告时显示招租说明和联系方式。",
   models: "给大家下载的模型。这里只填下载地址和校验信息，模型文件不上传。",
   support: "消费端的「支持作者」页面，填文字、放图片。",
   news: "自动收集的新闻：看来源是否正常，隐藏不合适的，换翻译模型。",
   log: "名单、登录、发布和更新的操作记录，新的在前。",
 };
+let studioUrl = "";
+async function loadStudio(force = false) {
+  const frame = $("studioFrame"), msg = $("studioMsg"), st = $("studioStatus");
+  if (!native) {
+    frame.hidden = true; msg.hidden = false;
+    msg.textContent = "公告台需要调用本机签名密钥与图片处理器，请在电脑上通过桌面「管理后端」打开此页。";
+    st.textContent = "仅桌面管理后端可用";
+    return;
+  }
+  if (studioUrl && !force) { frame.hidden = false; msg.hidden = true; return; }
+  st.textContent = "正在启动本机公告台…"; msg.hidden = true;
+  try {
+    const res = await ask("studio_start");
+    studioUrl = res.url || "";
+    if (!studioUrl) throw new Error("未返回公告台地址");
+    frame.src = studioUrl;
+    frame.hidden = false;
+    st.textContent = "已连接本机公告台（127.0.0.1:" + res.port + " · 右侧自带开发端/侧栏/公告详情实时预览图）";
+  } catch (e) {
+    frame.hidden = true; msg.hidden = false;
+    msg.textContent = "启动公告台失败：" + String(e);
+    st.textContent = "连接失败";
+  }
+}
+$("studioReload").onclick = () => run($("studioReload"), () => loadStudio(true));
+$("studioPop").onclick = () => run($("studioPop"), async () => {
+  if (!native) throw new Error("请在桌面管理后端中使用。");
+  await ask("studio_open");
+  say("已在独立窗口打开公告台");
+});
 function count() { $("count").textContent = tab === "people" && data ? "共 " + data.users.length + " 人" : ""; $("count").className = "dim"; }
 for (const b of $("tabs").children) b.onclick = () => openTab(b.dataset.tab);
 function openTab(name) {
@@ -493,7 +540,8 @@ function openTab(name) {
   for (const b of $("tabs").children) { b.setAttribute("aria-selected", b.dataset.tab === name); $("tab-" + b.dataset.tab).hidden = b.dataset.tab !== name; }
   $("title").textContent = NAMES[name]; $("export").hidden = name !== "people"; $("page").scrollTop = 0; count();
   $("guide").textContent = GUIDE[name];
-  if (name === "log") { if (data) drawLog(); run(null, loadLog); } else if (onBoard()) run(null, loadBoard);
+  if (name === "studio") run(null, () => loadStudio(false));
+  else if (name === "log") { if (data) drawLog(); run(null, loadLog); } else if (onBoard()) run(null, loadBoard);
 }
 async function loadBoard() { deck = await call("board"); drawBoard(); drawBar(); }
 

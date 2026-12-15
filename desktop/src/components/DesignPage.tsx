@@ -1,30 +1,63 @@
-import { useRef, useState, type ReactNode } from "react";
-import { DEFAULT_DESIGN, EFFECTS, SCENES, THEMES, TILE_SKINS, setDesign, shrinkImage, spot, useDesign, type Design, type EffectId, type Motion, type PanelStyle } from "../design";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { api } from "../api";
+import {
+  DEFAULT_DESIGN, EFFECTS, GALLERIES, MONO_FONTS, SANS_FONTS, SCENES, THEMES, TILE_SKINS, contrast, hue, setDesign, shrinkImage, spot,
+  themeById, useDesign, wcagGrade, type Design, type EffectId, type Motion, type PanelStyle, type ThemePreset,
+} from "../design";
+import type { HudPreferences, HudStyleId, HudWindowLayout } from "../types";
 import { CANVAS_FX } from "../effects";
-import type { ThemePreset } from "../themes";
 import { btn } from "../ui";
 import { FxSurface } from "./Backdrop";
-import { IconCheck, IconFolder } from "./Icons";
-import { PageHead } from "./Parts";
+import { IconCheck, IconExternal, IconFolder } from "./Icons";
 
-/** 设计库：主界面的配色、背景和质感。只放几套常用的。 */
-export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error" | "info") => void }) {
+/** 设计库：配色主题、面板质感、背景特效、背景图与 HUD 联动。 */
+export function DesignPage({ onToast, onOpenHudStudio }: { onToast: (text: string, kind?: "error" | "info") => void; onOpenHudStudio?: () => void }) {
   const d = useDesign();
+  const open = (url: string) => api.open(url).catch((e) => onToast(String(e)));
   const pal = `${d.theme}${d.accent ?? ""}`;
 
   return (
     <div className="flex flex-col gap-6 pb-6">
-      <PageHead path="design" cmd={`theme=${d.theme} fx=${d.effect} panel=${d.panel}`} title="设计库" note="换主界面的配色、背景和质感，点一下马上生效。">
-        <button className={`${btn.base} ${btn.secondary}`} onClick={() => setDesign({ ...DEFAULT_DESIGN, bgImage: d.bgImage })}>
-          恢复默认
-        </button>
-      </PageHead>
+      {/* ------------------------------------------------ 标题 */}
+      <header className="term">
+        <div className="term-bar">
+          <span className="term-dots" aria-hidden>
+            <i />
+            <i />
+            <i />
+          </span>
+          <span className="truncate">
+            <span className="text-emerald-300/80">mahjong@desk</span>
+            <span className="text-ink-4">:</span>
+            <span className="text-accent-soft">~/design</span>
+            <span className="text-ink-4">$ </span>
+            <span className="text-ink-2">
+              design set --theme {d.theme}
+              {d.accent ? ` --accent ${d.accent}` : ""} --fx {d.effect} --panel {d.panel} --scale {d.scale.toFixed(2)} --motion {d.motion}
+            </span>
+          </span>
+        </div>
+        <div className="flex flex-wrap items-end gap-x-6 gap-y-3 px-6 py-5">
+          <div className="min-w-0">
+            <h2 className="term-title !text-xl">设计库</h2>
+            <p className="mt-1.5 max-w-2xl text-sm leading-6 text-ink-3">
+              {THEMES.length} 套配色 · {EFFECTS.length - 1} 种背景特效 · {SCENES.length} 个场景预设。配置写入 localStorage（mahjongtech.design），即时生效并实时联动 HUD。
+            </p>
+          </div>
+          <button className={`${btn.base} ${btn.secondary} ml-auto shrink-0`} onClick={() => setDesign({ ...DEFAULT_DESIGN, bgImage: d.bgImage })}>
+            恢复默认
+          </button>
+        </div>
+      </header>
+
+      {/* ------------------------------------------------ HUD 多设计风格 & 多窗拆分联动 */}
+      <HudDesignSyncPanel onToast={onToast} onOpenHudStudio={onOpenHudStudio} />
 
       {/* ------------------------------------------------ 场景预设 */}
-      <Section title="整套更换" note="配色、背景、面板一起换">
+      <Section title="场景预设" tag="scenes" note="配色 + 特效 + 面板 + 圆角，一次切换">
         <div className="grid grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] gap-3">
           {SCENES.map((sc, i) => {
-            const t = THEMES.find((x) => x.id === sc.patch.theme)!.colors;
+            const t = themeById(sc.patch.theme ?? d.theme).colors;
             const on = sc.patch.theme === d.theme && sc.patch.effect === d.effect && sc.patch.panel === d.panel && sc.patch.radius === d.radius && !d.accent;
             return (
               <button
@@ -60,17 +93,18 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
       </Section>
 
       {/* ------------------------------------------------ 配色 */}
-      <Section title="配色" note={<AccentPicker d={d} />}>
+      <Section title="配色主题" tag="themes" note={<AccentPicker d={d} />}>
         <div className="grid grid-cols-[repeat(auto-fill,minmax(15.5rem,1fr))] gap-4">
           {THEMES.map((t, i) => (
-            <ThemeCard key={t.id} t={t} i={i} active={d.theme === t.id} onPick={() => setDesign({ theme: t.id })} />
+            <ThemeCard key={t.id} t={t} i={i} active={d.theme === t.id} onPick={() => setDesign({ theme: t.id })} onOpen={open} />
           ))}
         </div>
       </Section>
 
       {/* ------------------------------------------------ 特效 */}
       <Section
-        title="背景"
+        title="背景特效"
+        tag="backdrop"
         note={
           <label className="flex items-center gap-2">
             强度
@@ -89,7 +123,7 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
       >
         <div className="grid grid-cols-[repeat(auto-fill,minmax(13.5rem,1fr))] gap-4">
           {EFFECTS.map((e, i) => (
-            <EffectCard key={e.id} id={e.id} name={e.name} note={e.note} i={i} d={d} pal={pal} />
+            <EffectCard key={e.id} id={e.id} name={e.name} note={e.note} local={e.local} interactive={e.interactive} i={i} d={d} pal={pal} />
           ))}
         </div>
       </Section>
@@ -97,16 +131,16 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
       {/* ------------------------------------------------ 背景图 + 质感 */}
       <div className="@container">
         <div className="grid grid-cols-1 gap-6 @4xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
-          <Section title="自己的背景图">
+          <Section title="本地背景图" tag="wallpaper" note="JPEG 重编码 · 长边 ≤ 1920 px">
             <BgImagePicker d={d} onToast={onToast} />
           </Section>
           <div className="flex flex-col gap-6">
-            <Section title="面板">
+            <Section title="面板质感" tag="panel">
               <div className="grid grid-cols-3 gap-3">
                 {(
                   [
-                    ["terminal", "终端", "标题栏和扫描线"],
-                    ["glass", "玻璃", "半透明磨砂"],
+                    ["terminal", "终端", "标题栏 + 扫描线"],
+                    ["glass", "玻璃", "backdrop-filter 模糊"],
                     ["solid", "实体", "不透明"],
                   ] as [PanelStyle, string, string][]
                 ).map(([id, name, note]) => (
@@ -116,12 +150,12 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
                 ))}
               </div>
             </Section>
-            <Section title="边角">
+            <Section title="圆角" tag="radius">
               <div className="grid grid-cols-2 gap-3">
-                <Choice active={d.radius === "round"} onClick={() => setDesign({ radius: "round" })} name="圆角" note="柔和">
+                <Choice active={d.radius === "round"} onClick={() => setDesign({ radius: "round" })} name="圆角" note="12–16 px">
                   <span className="block h-8 w-14 rounded-xl border-2 border-accent-soft/70" />
                 </Choice>
-                <Choice active={d.radius === "sharp"} onClick={() => setDesign({ radius: "sharp" })} name="直角" note="利落">
+                <Choice active={d.radius === "sharp"} onClick={() => setDesign({ radius: "sharp" })} name="直角" note="2–3 px">
                   <span className="block h-8 w-14 rounded-[3px] border-2 border-accent-soft/70" />
                 </Choice>
               </div>
@@ -133,12 +167,12 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
       {/* ------------------------------------------------ 排版 · 动态 · 牌面 */}
       <div className="@container">
         <div className="grid grid-cols-1 gap-6 @4xl:grid-cols-3">
-          <Section title="界面大小">
-            <div className="card-edge rounded-2xl p-4">
-              <label className="grid grid-cols-[minmax(0,1fr)_3rem] items-center gap-3 text-sm">
+          <Section title="排版与缩放" tag="type">
+            <div className="card-edge flex flex-col gap-3 rounded-2xl p-4 text-xs text-ink-3">
+              <label className="grid grid-cols-[3.2rem_minmax(0,1fr)_3rem] items-center gap-3">
+                缩放
                 <input
                   type="range"
-                  aria-label="界面大小"
                   min={0.85}
                   max={1.25}
                   step={0.05}
@@ -146,18 +180,28 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
                   onChange={(e) => setDesign({ scale: Number(e.target.value) })}
                   className="accent-[var(--color-accent)]"
                 />
-                <span className="text-right font-mono text-ink-2">{Math.round(d.scale * 100)}%</span>
+                <span className="font-mono text-ink-2">{Math.round(d.scale * 100)}%</span>
               </label>
-              <p className="mt-2 text-xs text-ink-4">文字看着太小就往右拉。</p>
+              <div className="grid grid-cols-[3.2rem_minmax(0,1fr)] items-start gap-3">
+                <span className="pt-1">等宽</span>
+                <Seg value={d.mono} onChange={(v) => setDesign({ mono: v })} items={MONO_FONTS.map((f) => [f.id, f.name, f.stack])} />
+              </div>
+              <div className="grid grid-cols-[3.2rem_minmax(0,1fr)] items-start gap-3">
+                <span className="pt-1">界面</span>
+                <Seg value={d.sans} onChange={(v) => setDesign({ sans: v })} items={SANS_FONTS.map((f) => [f.id, f.name, f.stack])} />
+              </div>
+              <p className="rounded-lg bg-inset px-3 py-2 font-mono text-[12px] text-ink-2 ring-1 ring-line-soft">
+                0O 1lI 5S 8B · 立直 一発 向聴 · ΔQ 0.0123
+              </p>
             </div>
           </Section>
-          <Section title="动画">
+          <Section title="动态效果" tag="motion">
             <div className="grid grid-cols-3 gap-3">
               {(
                 [
-                  ["full", "完整", "全部动画"],
-                  ["reduced", "减弱", "背景静止"],
-                  ["off", "关闭", "没有动画"],
+                  ["full", "完整", "循环动画 + 过渡 + 画布"],
+                  ["reduced", "减弱", "画布静帧，停循环动画"],
+                  ["off", "关闭", "再去掉全部过渡"],
                 ] as [Motion, string, string][]
               ).map(([id, name, note]) => (
                 <Choice key={id} active={d.motion === id} onClick={() => setDesign({ motion: id })} name={name} note={note}>
@@ -166,7 +210,7 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
               ))}
             </div>
           </Section>
-          <Section title="牌面">
+          <Section title="牌面" tag="tiles">
             <div className="grid grid-cols-2 gap-3">
               {TILE_SKINS.map((t) => (
                 <button
@@ -201,12 +245,23 @@ export function DesignPage({ onToast }: { onToast: (text: string, kind?: "error"
         </div>
       </div>
 
+      {/* ------------------------------------------------ 灵感 */}
+      <Section title="来源与合集" tag="references" note="在浏览器打开">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(17rem,1fr))] gap-3">
+          {GALLERIES.map((g) => (
+            <LinkCard key={g.url} label={g.label} note={g.note} url={g.url} onOpen={open} />
+          ))}
+          {THEMES.filter((t) => t.source).map((t) => (
+            <LinkCard key={t.id} label={t.name} note={t.source!.label} url={t.source!.url} onOpen={open} swatch={t.colors.accent} />
+          ))}
+        </div>
+      </Section>
     </div>
   );
 }
 
 function AccentPicker({ d }: { d: Design }) {
-  const base = THEMES.find((t) => t.id === d.theme)!.colors.accent;
+  const base = themeById(d.theme).colors.accent;
   const cur = d.accent ?? base;
   const presets = ["#6366f1", "#38bdf8", "#22c55e", "#f59e0b", "#ef4444", "#ec4899", "#a855f7", "#14b8a6"];
   return (
@@ -236,6 +291,24 @@ function AccentPicker({ d }: { d: Design }) {
   );
 }
 
+function Seg<T extends string>({ value, onChange, items }: { value: T; onChange: (v: T) => void; items: (readonly [T, string, string])[] }) {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {items.map(([id, name, stack]) => (
+        <button
+          key={id}
+          onClick={() => onChange(id)}
+          className={`rounded-lg px-2.5 py-1 text-[12px] ring-1 transition-colors ${value === id ? "bg-accent/20 text-ink ring-accent/60" : "text-ink-3 ring-line hover:bg-raised hover:text-ink"}`}
+          style={{ fontFamily: stack }}
+          title={stack}
+        >
+          {name}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function MotionMini({ kind }: { kind: Motion }) {
   return (
     <span className="relative block h-9 w-16 overflow-hidden rounded-md border border-line bg-inset">
@@ -246,11 +319,12 @@ function MotionMini({ kind }: { kind: Motion }) {
   );
 }
 
-function Section({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
+function Section({ title, tag, note, children }: { title: string; tag: string; note?: ReactNode; children: ReactNode }) {
   return (
     <section>
       <div className="mb-3 flex items-center gap-3">
         <h3 className="term-title">{title}</h3>
+        <span className="mono-label">{tag}</span>
         {note && <span className="ml-auto text-xs text-ink-4">{note}</span>}
       </div>
       {children}
@@ -258,7 +332,7 @@ function Section({ title, note, children }: { title: string; note?: ReactNode; c
   );
 }
 
-function ThemeCard({ t, i, active, onPick }: { t: ThemePreset; i: number; active: boolean; onPick: () => void }) {
+function ThemeCard({ t, i, active, onPick, onOpen }: { t: ThemePreset; i: number; active: boolean; onPick: () => void; onOpen: (url: string) => void }) {
   const c = t.colors;
   return (
     <div
@@ -285,17 +359,17 @@ function ThemeCard({ t, i, active, onPick }: { t: ThemePreset; i: number; active
           </div>
           <div className="px-2 py-1.5 font-mono text-[10px] leading-[15px]">
             <div>
-              <span style={{ color: "#34d399" }}>mahjong@desk</span>
+              <span style={{ color: "#34d399" }}>riichi@desk</span>
               <span style={{ color: c.ink4 }}>:</span>
               <span style={{ color: c.accentSoft }}>~</span>
               <span style={{ color: c.ink4 }}>$ </span>
-              <span style={{ color: c.ink2 }}>up</span>
+              <span style={{ color: c.ink2 }}>riichictl up</span>
             </div>
             <div style={{ color: c.ink3 }}>
-              [<span style={{ color: "#34d399" }}> OK </span>] <span style={{ color: c.ink }}>env</span> 96 ms
+              [<span style={{ color: "#34d399" }}> OK </span>] <span style={{ color: c.ink }}>mortal</span> 96 ms
             </div>
             <div style={{ color: c.ink3 }}>
-              [<span style={{ color: c.accentSoft }}> .. </span>] <span style={{ color: c.ink }}>relay</span>
+              [<span style={{ color: c.accentSoft }}> .. </span>] <span style={{ color: c.ink }}>consumer</span>
               <span className="cursor-blink ml-1 !h-2.5 !w-1.5" style={{ background: c.accentSoft }} />
             </div>
             <div className="mt-1.5 flex h-6 items-end gap-[3px]">
@@ -325,11 +399,33 @@ function ThemeCard({ t, i, active, onPick }: { t: ThemePreset; i: number; active
         </span>
       </div>
       <p className="mt-0.5 truncate text-xs text-ink-3">{t.note}</p>
+      <p className="mt-1 flex flex-wrap gap-x-2 font-mono text-[10.5px] text-ink-4" title="WCAG 2.x 对比度：正文 ink / 次要 ink-3，背景 surface">
+        <span>
+          ink {contrast(c.ink, c.surface).toFixed(1)}:1 <b className="font-normal text-ink-3">{wcagGrade(contrast(c.ink, c.surface))}</b>
+        </span>
+        <span>
+          ink-3 {contrast(c.ink3, c.surface).toFixed(1)}:1 <b className="font-normal text-ink-3">{wcagGrade(contrast(c.ink3, c.surface))}</b>
+        </span>
+        <span>H {hue(c.accent)}°</span>
+      </p>
+      {t.source && (
+        <button
+          className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-ink-4 transition-colors hover:text-accent-soft"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpen(t.source!.url);
+          }}
+          title={t.source.url}
+        >
+          来源 · {t.source.label}
+          <IconExternal className="size-3" />
+        </button>
+      )}
     </div>
   );
 }
 
-function EffectCard({ id, name, note, i, d, pal }: { id: EffectId; name: string; note: string; i: number; d: Design; pal: string }) {
+function EffectCard({ id, name, note, local, interactive, i, d, pal }: { id: EffectId; name: string; note: string; local?: boolean; interactive?: boolean; i: number; d: Design; pal: string }) {
   const [hover, setHover] = useState(false);
   const active = d.effect === id;
   return (
@@ -348,7 +444,7 @@ function EffectCard({ id, name, note, i, d, pal }: { id: EffectId; name: string;
           <div className="mt-1 h-1 w-2/3 rounded-full bg-ink-4/60" />
         </div>
         {!hover && !active && id in CANVAS_FX && (
-          <span className="absolute top-2 left-2 rounded bg-black/40 px-1.5 font-mono text-[10px] text-ink-3">悬停预览</span>
+          <span className="absolute top-2 left-2 rounded bg-black/40 px-1.5 font-mono text-[10px] text-ink-3">hover ▶</span>
         )}
         {active && (
           <span className="absolute top-2 right-2 grid size-5 place-items-center rounded-full bg-accent text-white shadow-lg">
@@ -359,6 +455,8 @@ function EffectCard({ id, name, note, i, d, pal }: { id: EffectId; name: string;
       <div className="px-3 py-2.5">
         <p className="flex items-center gap-2 text-sm font-semibold text-ink">
           {name}
+          {local && <span className="rounded bg-pink-400/12 px-1.5 font-mono text-[10px] font-normal text-pink-300 ring-1 ring-pink-400/25" title="移植自本机 SakuraOverlay">SakuraOverlay</span>}
+          {interactive && <span className="rounded bg-sky-400/12 px-1.5 font-mono text-[10px] font-normal text-sky-300 ring-1 ring-sky-400/25" title="响应指针位置">pointer</span>}
         </p>
         <p className="truncate text-xs text-ink-3" title={note}>
           {note}
@@ -477,3 +575,191 @@ function PanelMini({ kind }: { kind: PanelStyle }) {
     );
   return <span className="block h-9 w-16 rounded-md border border-line bg-surface shadow-md" />;
 }
+
+function LinkCard({ label, note, url, onOpen, swatch }: { label: string; note: string; url: string; onOpen: (url: string) => void; swatch?: string }) {
+  return (
+    <button onClick={() => onOpen(url)} onPointerMove={spot} className="card-edge spot lift group flex items-center gap-3 rounded-xl px-4 py-3 text-left" title={url}>
+      <span
+        className="grid size-8 shrink-0 place-items-center rounded-lg ring-1 ring-line"
+        style={{ background: swatch ? `linear-gradient(135deg, ${swatch}, color-mix(in srgb, ${swatch} 40%, #000))` : "var(--color-raised)" }}
+      >
+        <IconExternal className="size-3.5 text-white/90" />
+      </span>
+      <span className="min-w-0">
+        <span className="block truncate text-sm font-semibold text-ink">{label}</span>
+        <span className="block truncate text-xs text-ink-4">{note}</span>
+      </span>
+      <span className="ml-auto text-ink-4 transition-transform group-hover:translate-x-1">→</span>
+    </button>
+  );
+}
+
+const HUD_STYLES_META: { id: HudStyleId; name: string; tag: string; desc: string }[] = [
+  { id: "classic", name: "经典双栏 (保留)", tag: "480×900", desc: "保留原版双栏结构 + 牌河总览 + 策略切换条" },
+  { id: "cyber", name: "赛博战术舱", tag: "HUD PRO", desc: "高清战术横幅、发光风险仪表与推荐动作卡" },
+  { id: "ink", name: "和风玄墨", tag: "WAFUU", desc: "温润和纸/玄墨层次、朱印指示与高对比牌面" },
+  { id: "minimal", name: "极简轻浮窗", tag: "COMPACT", desc: "低遮挡紧凑条形面板，只留关键手牌/推荐/开关" },
+  { id: "glass_pro", name: "毛玻璃透视", tag: "GLASS", desc: "通透亚克力分层 + 自适应设计库主题色调" },
+];
+
+const HUD_LAYOUTS_META: { id: HudWindowLayout; name: string; note: string }[] = [
+  { id: 1, name: "单 HUD 整合", note: "全部模块合一窗口，经典右侧停靠" },
+  { id: 2, name: "双 HUD 分栏", note: "左风险分析窗 + 右决策控盘窗，独立拖放" },
+  { id: 3, name: "三 HUD 模块化", note: "桌面牌桌窗 + 风险窗 + 决策策略窗" },
+];
+
+function HudDesignSyncPanel({ onToast, onOpenHudStudio }: { onToast: (text: string, kind?: "error" | "info") => void; onOpenHudStudio?: () => void }) {
+  const [prefs, setPrefs] = useState<HudPreferences>({
+    hud_style: "classic",
+    window_layout: 1,
+    skin_mode: "follow_console",
+    sync_design_library: true,
+    opacity: 0.92,
+    always_on_top: true,
+    default_click_through: false,
+    compact_mode: false,
+    show_table_panel: true,
+  });
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.hudPreferences().then((r) => {
+      if (r?.preferences) setPrefs(r.preferences);
+    }).catch(() => {});
+  }, []);
+
+  const patchHud = async (patch: Record<string, unknown>, okMsg?: string) => {
+    setBusy(true);
+    setPrefs((prev) => ({ ...prev, ...(patch as Partial<HudPreferences>) }));
+    try {
+      const r = await api.updateHudPreferences(patch);
+      if (r?.preferences) setPrefs(r.preferences);
+      if (okMsg) onToast(okMsg, "info");
+    } catch (e) {
+      onToast(`同步 HUD 设置失败：${e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section
+      title="HUD 悬浮窗视觉与多窗拆分"
+      tag="hud studio"
+      note={
+        <div className="flex items-center gap-2">
+          {onOpenHudStudio && (
+            <button type="button" className={`${btn.base} ${btn.ghost} !py-1 !text-xs`} onClick={onOpenHudStudio}>
+              进入 HUD 皮肤与启动库 →
+            </button>
+          )}
+          <button
+            type="button"
+            className={`${btn.base} ${btn.secondary} !py-1 !text-xs`}
+            onClick={() => void api.openHud().catch((e) => onToast(String(e)))}
+          >
+            打开 / 带回 HUD
+          </button>
+        </div>
+      }
+    >
+      <div className="card-edge flex flex-col gap-4 rounded-2xl p-4">
+        <div className="grid gap-3 sm:grid-cols-5">
+          {HUD_STYLES_META.map((st) => {
+            const active = prefs.hud_style === st.id;
+            return (
+              <button
+                key={st.id}
+                type="button"
+                disabled={busy}
+                onClick={() => void patchHud({ hud_style: st.id }, `HUD 风格已切换为：${st.name}`)}
+                className={`card-edge lift flex flex-col gap-1.5 rounded-xl p-3 text-left transition-all ${
+                  active ? "ring-2 ring-accent shadow-[0_0_0_2px_var(--color-accent)]" : "opacity-85 hover:opacity-100"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-ink">{st.name}</span>
+                  <span className="rounded bg-inset px-1 py-0.5 font-mono text-[9px] text-accent-soft">{st.tag}</span>
+                </div>
+                <div className="h-10 rounded-lg bg-inset/90 p-1.5 ring-1 ring-line-soft">
+                  {st.id === "minimal" ? (
+                    <div className="flex h-full items-center gap-1">
+                      <span className="h-2.5 w-8 rounded bg-accent/60" />
+                      <span className="h-2.5 flex-1 rounded bg-sky-400/40" />
+                    </div>
+                  ) : st.id === "cyber" ? (
+                    <div className="grid h-full grid-cols-3 gap-1">
+                      <span className="rounded bg-amber-400/35 ring-1 ring-amber-300/40" />
+                      <span className="col-span-2 rounded bg-cyan-400/30 ring-1 ring-cyan-300/40" />
+                    </div>
+                  ) : st.id === "ink" ? (
+                    <div className="grid h-full grid-cols-2 gap-1">
+                      <span className="rounded-sm bg-rose-400/25 border border-rose-300/35" />
+                      <span className="rounded-sm bg-amber-200/20 border border-amber-200/35" />
+                    </div>
+                  ) : (
+                    <div className="grid h-full grid-cols-2 gap-1">
+                      <span className="rounded bg-amber-400/25" />
+                      <span className="rounded bg-sky-400/30" />
+                    </div>
+                  )}
+                </div>
+                <p className="text-[10.5px] leading-4 text-ink-3">{st.desc}</p>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="grid gap-3 border-t border-line-soft pt-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-ink-2">多窗模式（1 / 2 / 3 个 HUD 窗口独立停靠或聚合）</span>
+            <div className="grid grid-cols-3 gap-2">
+              {HUD_LAYOUTS_META.map((ly) => {
+                const on = Number(prefs.window_layout) === ly.id;
+                return (
+                  <button
+                    key={ly.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void patchHud({ window_layout: ly.id }, `HUD 已切换为 ${ly.name}`)}
+                    className={`rounded-xl px-3 py-2 text-left ring-1 transition-colors ${
+                      on ? "bg-accent/20 text-ink ring-accent" : "bg-inset/70 text-ink-3 ring-line-soft hover:text-ink"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs font-semibold">
+                      <span>{ly.name}</span>
+                      <span className="font-mono text-[10px] text-accent-soft">{ly.id} HUD</span>
+                    </div>
+                    <p className="mt-0.5 text-[10.5px] leading-4 text-ink-4">{ly.note}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-center gap-2 rounded-xl bg-inset/60 p-3 text-xs ring-1 ring-line-soft">
+            <label className="flex cursor-pointer items-center justify-between gap-2">
+              <span className="text-ink-2">HUD 继承设计库全部配色/质感/圆角/牌面</span>
+              <input
+                type="checkbox"
+                checked={Boolean(prefs.sync_design_library)}
+                onChange={(e) => void patchHud({ sync_design_library: e.target.checked })}
+                className="size-4 accent-[var(--color-accent)]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between gap-2">
+              <span className="text-ink-2">打开后直接可点击与拖拽（不锁强制穿透）</span>
+              <input
+                type="checkbox"
+                checked={!prefs.default_click_through}
+                onChange={(e) => void patchHud({ default_click_through: !e.target.checked })}
+                className="size-4 accent-[var(--color-accent)]"
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+    </Section>
+  );
+}
+

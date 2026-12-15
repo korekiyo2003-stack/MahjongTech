@@ -43,6 +43,7 @@ export function FxSurface({ effect, intensity, theme, active = true, follow = fa
   return (
     <div ref={box} className="absolute inset-0 overflow-hidden" style={{ ["--fx" as string]: String(intensity) }}>
       {effect === "grid" && <div className="fx-grid absolute inset-0" />}
+      {effect === "scan" && <div className="fx-scan absolute inset-0" />}
       {effect === "aurora" && (
         <div className={`fx-aurora absolute inset-0 ${active && !still ? "" : "fx-paused"}`}>
           <i />

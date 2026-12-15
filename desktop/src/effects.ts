@@ -68,6 +68,60 @@ function rgba(hex: string, a: number) {
 }
 
 // ---------------------------------------------------------------- 代码雨
+const KANA = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン".split("");
+const WORDS = ["立直", "一発", "自摸", "栄和", "平和", "断幺", "宝牌", "聴牌", "向聴", "riichi", "tsumo", "dora", "mortal", "0x7878", "8790"];
+
+function rain(canvas: HTMLCanvasElement, o: FxOpts) {
+  return loop(canvas, (w, h) => {
+    const size = 15;
+    const cols = Math.ceil(w / (size * 1.25));
+    const drops = Array.from({ length: cols }, () => ({
+      y: rand(-h, 0),
+      v: rand(40, 120),
+      word: "" as string,
+      wi: 0,
+      on: Math.random() < 0.35 + o.intensity * 0.5,
+    }));
+    return (ctx, _w, _h, _t, dt) => {
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.fillStyle = "rgba(0,0,0,0.085)";
+      ctx.fillRect(0, 0, w, h);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.font = `${size}px "Cascadia Mono", "Yu Gothic UI", "Microsoft YaHei UI", monospace`;
+      ctx.textAlign = "center";
+      drops.forEach((d, i) => {
+        if (!d.on) return;
+        const prev = Math.floor(d.y / size);
+        d.y += d.v * dt;
+        if (Math.floor(d.y / size) === prev) return;
+        let ch: string;
+        if (d.word) {
+          ch = d.word[d.wi++] ?? "";
+          if (d.wi >= d.word.length) d.word = "";
+        } else if (Math.random() < 0.02) {
+          d.word = WORDS[(Math.random() * WORDS.length) | 0];
+          d.wi = 0;
+          ch = d.word[d.wi++];
+        } else {
+          ch = Math.random() < 0.2 ? String((Math.random() * 2) | 0) : KANA[(Math.random() * KANA.length) | 0];
+        }
+        const x = i * size * 1.25 + size / 2;
+        ctx.fillStyle = rgba(o.accent, 0.95);
+        ctx.shadowColor = rgba(o.accent, 0.8);
+        ctx.shadowBlur = 8;
+        ctx.fillText(ch, x, d.y);
+        ctx.shadowBlur = 0;
+        if (d.y > h + size * 4) {
+          d.y = rand(-h * 0.5, 0);
+          d.v = rand(40, 120);
+          d.on = Math.random() < 0.35 + o.intensity * 0.5;
+        }
+      });
+    };
+  }, o.still);
+}
+
+// ---------------------------------------------------------------- 樱花
 const PETAL = ["#ffb7c5", "#f9a8d4", "#f4a3b8", "#fbc4d4", "#f08fb0"];
 
 function sakura(canvas: HTMLCanvasElement, o: FxOpts) {
@@ -176,6 +230,130 @@ function stars(canvas: HTMLCanvasElement, o: FxOpts) {
 }
 
 // ---------------------------------------------------------------- 二进制 LED
+function led(canvas: HTMLCanvasElement, o: FxOpts) {
+  return loop(canvas, (w, h) => {
+    const gap = 14;
+    const cols = Math.ceil(w / gap) + 1;
+    const rows = Math.ceil(h / gap) + 1;
+    const grid: number[][] = Array.from({ length: cols }, () => Array(rows).fill(0));
+    const density = 0.18 + o.intensity * 0.25;
+    const column = () => {
+      const c = Array(rows).fill(0);
+      // 一条条“数据带”：有的行段亮成串，像在滚动的比特流
+      for (let r = 0; r < rows; r++) if ((r >> 3) % 2 === 0 && Math.random() < density) c[r] = 1;
+      return c;
+    };
+    let shift = 0;
+    return (ctx, _w, _h, _t, dt) => {
+      shift += dt * 9;
+      while (shift >= 1) {
+        shift -= 1;
+        grid.shift();
+        grid.push(column());
+      }
+      ctx.clearRect(0, 0, w, h);
+      for (let x = 0; x < cols; x++) {
+        const px = x * gap - shift * gap;
+        for (let y = 0; y < rows; y++) {
+          const on = grid[x][y];
+          ctx.fillStyle = on ? rgba(o.accent, 0.75) : rgba(o.ink, 0.05);
+          ctx.beginPath();
+          ctx.arc(px, y * gap, on ? 2.1 : 1.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    };
+  }, o.still);
+}
+
+// ---------------------------------------------------------------- 粒子网络（指针斥力）
+function particles(canvas: HTMLCanvasElement, o: FxOpts) {
+  const m = { x: -1e4, y: -1e4 };
+  const move = (e: PointerEvent) => {
+    const r = canvas.getBoundingClientRect();
+    m.x = e.clientX - r.left;
+    m.y = e.clientY - r.top;
+  };
+  const away = () => {
+    m.x = m.y = -1e4;
+  };
+  window.addEventListener("pointermove", move);
+  document.documentElement.addEventListener("pointerleave", away);
+  const stop = loop(
+    canvas,
+    (w, h) => {
+      const n = Math.round(Math.min(150, ((w * h) / 12000) * (0.5 + o.intensity)));
+      const ps = Array.from({ length: n }, () => ({ x: rand(0, w), y: rand(0, h), vx: rand(-14, 14), vy: rand(-14, 14) }));
+      const R = Math.min(120, Math.max(60, Math.sqrt(w * h) / 9));
+      return (ctx, _w, _h, _t, dt) => {
+        ctx.clearRect(0, 0, w, h);
+        for (const p of ps) {
+          const dx = p.x - m.x;
+          const dy = p.y - m.y;
+          const d = Math.hypot(dx, dy);
+          if (d < 150 && d > 0.5) {
+            const f = (1 - d / 150) * 420 * dt;
+            p.vx += (dx / d) * f;
+            p.vy += (dy / d) * f;
+          }
+          p.vx *= 0.97;
+          p.vy *= 0.97;
+          const sp = Math.hypot(p.vx, p.vy);
+          if (sp < 8) {
+            p.vx += rand(-3, 3);
+            p.vy += rand(-3, 3);
+          } else if (sp > 120) {
+            p.vx *= 120 / sp;
+            p.vy *= 120 / sp;
+          }
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          if (p.x < 0 || p.x > w) p.vx *= -1;
+          if (p.y < 0 || p.y > h) p.vy *= -1;
+          p.x = Math.max(0, Math.min(w, p.x));
+          p.y = Math.max(0, Math.min(h, p.y));
+        }
+        ctx.lineWidth = 1;
+        for (let i = 0; i < ps.length; i++) {
+          const a = ps[i];
+          for (let j = i + 1; j < ps.length; j++) {
+            const b = ps[j];
+            const d = Math.hypot(a.x - b.x, a.y - b.y);
+            if (d < R) {
+              ctx.strokeStyle = rgba(o.accent, (1 - d / R) * 0.45);
+              ctx.beginPath();
+              ctx.moveTo(a.x, a.y);
+              ctx.lineTo(b.x, b.y);
+              ctx.stroke();
+            }
+          }
+          const dm = Math.hypot(a.x - m.x, a.y - m.y);
+          if (dm < 190) {
+            ctx.strokeStyle = rgba(o.accent2, (1 - dm / 190) * 0.6);
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(m.x, m.y);
+            ctx.stroke();
+          }
+        }
+        for (const p of ps) {
+          ctx.fillStyle = rgba(o.ink, 0.7);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 1.7, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      };
+    },
+    o.still,
+  );
+  return () => {
+    stop();
+    window.removeEventListener("pointermove", move);
+    document.documentElement.removeEventListener("pointerleave", away);
+  };
+}
+
+// ---------------------------------------------------------------- 萤火
 function fireflies(canvas: HTMLCanvasElement, o: FxOpts) {
   return loop(canvas, (w, h) => {
     const n = Math.round(14 + ((w * h) / (1280 * 800)) * 46 * o.intensity);
@@ -215,8 +393,131 @@ function fireflies(canvas: HTMLCanvasElement, o: FxOpts) {
 }
 
 // ---------------------------------------------------------------- 示波器（李萨如 + 余辉）
+function scope(canvas: HTMLCanvasElement, o: FxOpts) {
+  return loop(canvas, (w, h) => {
+    const cx = w / 2;
+    const cy = h / 2;
+    const R = Math.min(w, h) * 0.32;
+    const div = Math.max(40, Math.round(Math.min(w, h) / 8));
+    let first = true;
+    return (ctx, _w, _h, t) => {
+      // 余辉：不清屏，用 destination-out 慢慢擦掉上一帧
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.fillStyle = first ? "rgba(0,0,0,1)" : "rgba(0,0,0,0.22)";
+      first = false;
+      ctx.fillRect(0, 0, w, h);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.strokeStyle = rgba(o.ink, 0.035);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = cx % div; x < w; x += div) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+      }
+      for (let y = cy % div; y < h; y += div) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+      }
+      ctx.stroke();
+      // 通道 1：李萨如 3:2，相位缓慢漂移
+      const ph = t * 0.35;
+      ctx.strokeStyle = rgba(o.accent, 0.5 + o.intensity * 0.4);
+      ctx.lineWidth = 1.6;
+      ctx.shadowColor = o.accent;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      for (let i = 0; i <= 360; i++) {
+        const u = (i / 360) * Math.PI * 2;
+        const x = cx + R * Math.sin(3 * u + ph);
+        const y = cy + R * 0.8 * Math.sin(2 * u);
+        if (i) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+      }
+      ctx.stroke();
+      // 通道 2：横扫的合成波形
+      ctx.strokeStyle = rgba(o.accent2, 0.35 + o.intensity * 0.3);
+      ctx.shadowColor = o.accent2;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      const base = h * 0.84;
+      for (let x = 0; x <= w; x += 3) {
+        const k = x / w;
+        const y = base + Math.sin(k * 22 - t * 3) * 14 * Math.sin(k * Math.PI) + Math.sin(k * 61 + t * 5) * 4;
+        if (x) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+      }
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    };
+  }, o.still);
+}
+
+// ---------------------------------------------------------------- 雷达扫描
+function radar(canvas: HTMLCanvasElement, o: FxOpts) {
+  return loop(canvas, (w, h) => {
+    const cx = w * 0.5;
+    const cy = h * 0.55;
+    const R = Math.hypot(w, h) * 0.55;
+    const ring = Math.max(70, Math.min(w, h) / 6);
+    const n = Math.round(10 + o.intensity * 22);
+    const blips = Array.from({ length: n }, () => ({ a: rand(0, Math.PI * 2), r: rand(ring * 0.6, R * 0.9), lit: 0 }));
+    let ang = 0;
+    return (ctx, _w, _h, _t, dt) => {
+      ctx.clearRect(0, 0, w, h);
+      ctx.strokeStyle = rgba(o.accent, 0.1);
+      ctx.lineWidth = 1;
+      for (let r = ring; r < R; r += ring) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.moveTo(cx - R, cy);
+      ctx.lineTo(cx + R, cy);
+      ctx.moveTo(cx, cy - R);
+      ctx.lineTo(cx, cy + R);
+      ctx.stroke();
+      const prev = ang;
+      ang = (ang + dt * 0.9) % (Math.PI * 2);
+      const sweep = 0.9;
+      const g = ctx.createConicGradient(ang - sweep, cx, cy);
+      g.addColorStop(0, rgba(o.accent, 0));
+      g.addColorStop(sweep / (Math.PI * 2), rgba(o.accent, 0.16 + o.intensity * 0.12));
+      g.addColorStop(sweep / (Math.PI * 2) + 0.001, rgba(o.accent, 0));
+      g.addColorStop(1, rgba(o.accent, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, R, ang - sweep, ang);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = rgba(o.accent, 0.5);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + Math.cos(ang) * R, cy + Math.sin(ang) * R);
+      ctx.stroke();
+      for (const b of blips) {
+        const passed = prev <= ang ? b.a > prev && b.a <= ang : b.a > prev || b.a <= ang;
+        if (passed) b.lit = 1;
+        b.lit = Math.max(0, b.lit - dt * 0.45);
+        if (b.lit <= 0) {
+          if (Math.random() < 0.002) b.a = rand(0, Math.PI * 2);
+          continue;
+        }
+        const x = cx + Math.cos(b.a) * b.r;
+        const y = cy + Math.sin(b.a) * b.r;
+        const gg = ctx.createRadialGradient(x, y, 0, x, y, 9);
+        gg.addColorStop(0, rgba(o.accent2, b.lit));
+        gg.addColorStop(1, rgba(o.accent2, 0));
+        ctx.fillStyle = gg;
+        ctx.fillRect(x - 9, y - 9, 18, 18);
+      }
+    };
+  }, o.still);
+}
+
 export const CANVAS_FX: Record<string, (c: HTMLCanvasElement, o: FxOpts) => () => void> = {
-  sakura, stars, fireflies,
+  rain, sakura, stars, led, particles, fireflies, scope, radar,
 };
 
 export function fxColors(): Omit<FxOpts, "intensity"> {

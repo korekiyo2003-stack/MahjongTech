@@ -7,13 +7,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
+    io::{BufRead, BufReader},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::Mutex,
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{webview::NewWindowResponse, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{webview::NewWindowResponse, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 const HOSTS: &str = include_str!("../../desktop/src-tauri/src/login_hosts.txt");
 const PIECE: usize = 900_000;
@@ -28,8 +29,105 @@ fn python(op: &str) -> Command {
     c.arg(here().join("open_admin.pyw")).arg(op).env("PYTHONUTF8", "1").creation_flags(HIDDEN);
     c
 }
+struct StudioProc {
+    child: Child,
+    port: u16,
+    token: String,
+}
+static STUDIO: Mutex<Option<StudioProc>> = Mutex::new(None);
+
+fn studio_script() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"D:\AImajon\riichi-app\studio\feed_studio.py"),
+        here().join("../../riichi-app/studio/feed_studio.py"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn studio_python() -> PathBuf {
+    let venv = PathBuf::from(r"D:\AImajon\RIICHI-LAB\.venv\Scripts\python.exe");
+    if venv.is_file() {
+        return venv;
+    }
+    PathBuf::from(option_env!("MT_PYTHON").unwrap_or("python"))
+}
+
+fn stop_studio_inner() {
+    if let Ok(mut guard) = STUDIO.lock() {
+        if let Some(mut st) = guard.take() {
+            let _ = st.child.kill();
+            let _ = st.child.wait();
+        }
+    }
+}
+
+#[tauri::command]
+async fn studio_start() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<Value, String> {
+        let mut guard = STUDIO.lock().map_err(|_| "公告台锁异常".to_string())?;
+        if let Some(st) = guard.as_mut() {
+            if matches!(st.child.try_wait(), Ok(None)) {
+                return Ok(json!({
+                    "ok": true,
+                    "port": st.port,
+                    "url": format!("http://127.0.0.1:{}/#t={}", st.port, st.token),
+                }));
+            }
+            let _ = guard.take();
+        }
+        let script = studio_script().ok_or_else(|| "找不到本机公告台脚本 (riichi-app/studio/feed_studio.py)".to_string())?;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let token_raw = Sha256::digest(format!("mt-studio-{}-{nanos}", std::process::id()).as_bytes());
+        let token: String = token_raw.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let mut child = Command::new(studio_python())
+            .arg(&script)
+            .args(["--serve-only", "--embed", "--port", "0", "--token", &token])
+            .env("PYTHONUTF8", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(HIDDEN)
+            .spawn()
+            .map_err(|e| format!("启动公告台失败：{e}"))?;
+        let stdout = child.stdout.take().ok_or_else(|| "公告台输出通道不可用".to_string())?;
+        let mut line = String::new();
+        let mut reader = BufReader::new(stdout);
+        reader.read_line(&mut line).map_err(|e| format!("读取公告台端口失败：{e}"))?;
+        let parsed: Value = serde_json::from_str(line.trim()).map_err(|_| {
+            let _ = child.kill();
+            format!("公告台未返回有效端口：{}", line.trim())
+        })?;
+        let port = parsed["port"].as_u64().filter(|&p| p > 0 && p <= 65535).ok_or_else(|| {
+            let _ = child.kill();
+            "公告台端口号无效".to_string()
+        })? as u16;
+        let url = format!("http://127.0.0.1:{port}/#t={token}");
+        *guard = Some(StudioProc { child, port, token });
+        Ok(json!({ "ok": true, "port": port, "url": url }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn studio_open() -> Result<Value, String> {
+    let info = studio_start().await?;
+    if let Some(u) = info["url"].as_str() {
+        let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", u]).spawn();
+    }
+    Ok(info)
+}
+
 fn ours(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
+    if url.scheme() == "http" && host == "127.0.0.1" {
+        if let Ok(g) = STUDIO.lock() {
+            if let Some(st) = g.as_ref() {
+                if url.port() == Some(st.port) {
+                    return true;
+                }
+            }
+        }
+    }
     matches!(host, "tauri.localhost") || url.scheme() == "tauri" || (url.scheme() == "https" && HOSTS.split_whitespace().any(|h| h == host)) || option_env!("MT_TEST_URL").is_some_and(|t| url.as_str().starts_with(t))
 }
 /// 新闻链接等用系统浏览器打开
@@ -111,7 +209,7 @@ fn main() {
                 let _ = w.set_focus();
             }
         }))
-        .invoke_handler(tauri::generate_handler![sign_in, builds, piece])
+        .invoke_handler(tauri::generate_handler![sign_in, builds, piece, studio_start, studio_open])
         .setup(move |app| {
             let (wide, high) = app.primary_monitor().ok().flatten().map_or((1240.0, 840.0), |m| {
                 let room = m.work_area().size.to_logical::<f64>(m.scale_factor());
@@ -143,6 +241,11 @@ fn main() {
                 .build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("管理后端打不开");
+        .build(tauri::generate_context!())
+        .expect("管理后端打不开")
+        .run(|_, event| {
+            if matches!(event, RunEvent::Exit) {
+                stop_studio_inner();
+            }
+        });
 }

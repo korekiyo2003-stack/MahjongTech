@@ -194,12 +194,24 @@ async fn open_hud(app: AppHandle) -> Res<Value> {
     work(move || tray::open_hud(&app, false)).await
 }
 #[tauri::command]
+async fn restart_hud(app: AppHandle) -> Res<Value> {
+    work(move || tray::restart_hud(&app)).await
+}
+#[tauri::command]
 async fn close_hud(app: AppHandle) -> Res<bool> {
     work(move || Ok(tray::close_hud(&app))).await
 }
 #[tauri::command]
 async fn hud_state() -> Res<Value> {
     work(|| Ok(tray::hud_state())).await
+}
+#[tauri::command]
+async fn hud_prefs_load() -> Res<Value> {
+    work(tray::hud_prefs_load).await
+}
+#[tauri::command]
+async fn hud_prefs_save(patch: Value) -> Res<Value> {
+    work(move || tray::hud_prefs_save(patch)).await
 }
 /// 关窗口的去处由界面决定后回到这里。
 #[tauri::command]
@@ -217,7 +229,7 @@ fn leave(app: AppHandle, how: String) {
 const OPEN_TO_ALL: [&str; 7] = ["update", "login", "board", "picture", "open_link", "leave", "recover"];
 
 pub fn launch() {
-    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![login, board, picture, open_link, snapshot, refresh, save, run, read_log, environment, place, recover, game, model, replay, leave, update, open_hud, close_hud, hud_state]);
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![login, board, picture, open_link, snapshot, refresh, save, run, read_log, environment, place, recover, game, model, replay, leave, update, open_hud, restart_hud, close_hud, hud_state, hud_prefs_load, hud_prefs_save]);
     let result = tauri::Builder::default()
         .invoke_handler(move |invoke: tauri::ipc::Invoke| {
             let name = invoke.message.command();

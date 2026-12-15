@@ -330,3 +330,51 @@ export interface TacticalStats {
   games: GameTactics[];
   total: TacticsTotal;
 }
+
+export type HudStyleId = "classic" | "cyber" | "ink" | "minimal" | "glass_pro";
+export type HudWindowLayout = 1 | 2 | 3;
+export type HudSkinMode = "follow_console" | "custom";
+export type HudStartupMode = "clickable" | "smart_hover" | "passthrough";
+export type HudCloseBehavior = "hide" | "minimize" | "quit";
+export type HudDockPreset = "auto" | "right" | "split";
+
+export interface HudLaunchConfig {
+  startup_mode: HudStartupMode;
+  close_behavior: HudCloseBehavior;
+  dock_preset: HudDockPreset;
+  auto_open_with_services: boolean;
+}
+
+export interface HudWatchConfig {
+  show_scores_bar: boolean;
+  show_dora: boolean;
+  show_hand: boolean;
+  show_rivers: boolean;
+  show_shanten: boolean;
+  show_tenpai_risk: boolean;
+  show_defense: boolean;
+  show_action_scores: boolean;
+  show_efficiency: boolean;
+  show_ev_ranking: boolean;
+  show_controls: boolean;
+  show_auto_next: boolean;
+  show_anomalies: boolean;
+}
+
+export interface HudPreferences {
+  schema?: number;
+  hud_style: HudStyleId;
+  window_layout: HudWindowLayout;
+  skin_mode: HudSkinMode;
+  sync_design_library: boolean;
+  opacity: number;
+  always_on_top: boolean;
+  default_click_through: boolean;
+  compact_mode: boolean;
+  show_table_panel: boolean;
+  design?: Record<string, unknown>;
+  hud_skin?: Record<string, unknown>;
+  launch?: HudLaunchConfig;
+  watch?: HudWatchConfig;
+  updated_ms?: number;
+}

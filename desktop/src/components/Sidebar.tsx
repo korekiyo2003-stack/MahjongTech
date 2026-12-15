@@ -37,8 +37,8 @@ export const NAV_GROUPS: NavGroup[] = [
     icon: <IconGear />,
     items: [
       { key: "skin", label: "皮肤控制", hint: "不看男性、不看女性、每局随机换皮肤" },
-      { key: "hud", label: "HUD 皮肤库", hint: "牌谱回放 HUD 的形态、配色和显示内容" },
-      { key: "design", label: "设计库", hint: "主界面的配色、背景和质感" },
+      { key: "hud", label: "HUD 皮肤库", hint: "1 / 2 / 3 窗可视化 HUD、皮肤、交互与监视模块" },
+      { key: "design", label: "设计库", hint: "17 套配色、12 种特效与实时 HUD 联动" },
       { key: "start", label: "启动与更新", hint: "自动启动、软件更新、关窗口时怎么处理、账号" },
     ],
   },

@@ -2,12 +2,15 @@
 use super::{chain, login};
 use serde_json::{json, Value};
 use std::{
+    fs,
+    io::{Read, Write},
+    net::{SocketAddrV4, TcpStream},
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{
     image::Image,
@@ -405,6 +408,185 @@ pub fn close_hud(app: &AppHandle) -> bool {
     let _ = app.emit("hud-state", json!({"running": false, "pids": []}));
     refresh(app);
     was_running
+}
+
+pub fn restart_hud(app: &AppHandle) -> Result<Value, String> {
+    close_hud(app);
+    thread::sleep(Duration::from_millis(260));
+    open_hud(app, false)
+}
+
+fn hud_prefs_file() -> PathBuf {
+    let dev_path = PathBuf::from(r"D:\AImajon\RIICHI-CONSUMER-APP\hud_preferences.json");
+    if dev_path.parent().map(|p| p.exists()).unwrap_or(false) {
+        return dev_path;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("MahjongTech").join("Consumer").join("hud_preferences.json")
+}
+
+fn json_deep_merge(base: &mut Value, patch: &Value) {
+    if let (Some(b), Some(p)) = (base.as_object_mut(), patch.as_object()) {
+        for (k, v) in p {
+            if v.is_object() {
+                let entry = b.entry(k.clone()).or_insert_with(|| json!({}));
+                if entry.is_object() {
+                    json_deep_merge(entry, v);
+                    continue;
+                }
+            }
+            b.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn default_hud_prefs_json() -> Value {
+    json!({
+        "schema": 2,
+        "hud_style": "classic",
+        "window_layout": 1,
+        "skin_mode": "follow_console",
+        "sync_design_library": true,
+        "opacity": 0.92,
+        "always_on_top": true,
+        "default_click_through": false,
+        "compact_mode": false,
+        "show_table_panel": true,
+        "design": {
+            "theme": "riichi", "effect": "grid", "intensity": 0.6, "panel": "terminal", "radius": "round",
+            "bgImage": null, "bgDim": 0.72, "bgBlur": 6, "accent": null, "scale": 1.0,
+            "motion": "full", "mono": "cascadia-mono", "sans": "segoe", "tile": "ivory"
+        },
+        "hud_skin": {
+            "theme": "tokyo-night", "effect": "none", "intensity": 0.6, "panel": "glass", "radius": "round",
+            "bgImage": null, "bgDim": 0.72, "bgBlur": 8, "accent": null,
+            "mono": "cascadia-mono", "sans": "segoe", "tile": "ivory"
+        },
+        "launch": {
+            "startup_mode": "clickable",
+            "close_behavior": "hide",
+            "dock_preset": "auto",
+            "auto_open_with_services": true
+        },
+        "watch": {
+            "show_scores_bar": true,
+            "show_dora": true,
+            "show_hand": true,
+            "show_rivers": true,
+            "show_shanten": true,
+            "show_tenpai_risk": true,
+            "show_defense": true,
+            "show_action_scores": true,
+            "show_efficiency": true,
+            "show_ev_ranking": true,
+            "show_controls": true,
+            "show_auto_next": true,
+            "show_anomalies": true
+        },
+        "updated_ms": 0
+    })
+}
+
+fn local_http_json(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 8780);
+    let mut stream = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(1200))
+        .map_err(|e| format!("connect 8780 failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8780\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8780\r\nConnection: close\r\n\r\n"
+        )
+    };
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_part) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "invalid http response".to_string())?;
+    let status_ok = head.lines().next().map(|l| l.contains(" 200 ")).unwrap_or(false);
+    if !status_ok {
+        return Err(format!("http status error: {}", head.lines().next().unwrap_or("")));
+    }
+    let clean = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new();
+        let mut rest = body_part;
+        while let Some((sz, after)) = rest.split_once("\r\n") {
+            let n = usize::from_str_radix(sz.trim(), 16).unwrap_or(0);
+            if n == 0 || after.len() < n {
+                break;
+            }
+            out.push_str(&after[..n]);
+            rest = after[n..].strip_prefix("\r\n").unwrap_or(&after[n..]);
+        }
+        out
+    } else {
+        body_part.to_string()
+    };
+    serde_json::from_str::<Value>(clean.trim()).map_err(|e| e.to_string())
+}
+
+pub fn hud_prefs_load() -> Result<Value, String> {
+    if let Ok(v) = local_http_json("GET", "/api/hud/preferences", None) {
+        if v.get("preferences").is_some() {
+            return Ok(v);
+        }
+    }
+    let mut cur = default_hud_prefs_json();
+    if let Ok(raw) = fs::read_to_string(hud_prefs_file()) {
+        if let Ok(disk_val) = serde_json::from_str::<Value>(&raw) {
+            json_deep_merge(&mut cur, &disk_val);
+        }
+    }
+    Ok(json!({ "ok": true, "source": "disk", "preferences": cur }))
+}
+
+pub fn hud_prefs_save(patch: Value) -> Result<Value, String> {
+    if let Ok(online) = local_http_json("POST", "/api/hud/preferences", Some(&patch)) {
+        if online.get("preferences").is_some() {
+            return Ok(online);
+        }
+    }
+    let mut cur = default_hud_prefs_json();
+    let path = hud_prefs_file();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(disk_val) = serde_json::from_str::<Value>(&raw) {
+            json_deep_merge(&mut cur, &disk_val);
+        }
+    }
+    json_deep_merge(&mut cur, &patch);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Some(obj) = cur.as_object_mut() {
+        obj.insert("updated_ms".into(), json!(now_ms));
+        if let Some(sm) = patch.get("skin_mode").and_then(|v| v.as_str()) {
+            obj.insert("sync_design_library".into(), json!(sm == "follow_console"));
+        } else if let Some(sync_v) = patch.get("sync_design_library").and_then(|v| v.as_bool()) {
+            obj.insert("skin_mode".into(), json!(if sync_v { "follow_console" } else { "custom" }));
+        }
+        if let Some(smode) = patch.pointer("/launch/startup_mode").and_then(|v| v.as_str()) {
+            obj.insert("default_click_through".into(), json!(smode != "clickable"));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(&cur).map_err(|e| e.to_string())?;
+    fs::write(&tmp, format!("{text}\n")).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true, "source": "disk", "preferences": cur }))
 }
 
 pub fn refresh(app: &AppHandle) {

@@ -332,8 +332,8 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
             {page === "game" && <GamePage settings={settings} row={row("game")} onSave={save} onSettings={(s) => put("settings", s)} onToast={toast} />}
             {page === "env" && <EnvPage runtime={runtime} settings={settings} trusted={status.trusted} locked={chain.running} onRuntime={(r) => { put("runtime", r); api.refresh().then((s) => put("status", s), () => {}); }} onSave={save} onCert={() => run("start", "cert")} onToast={toast} />}
             {page === "skin" && <SkinPage settings={settings} relay={row("relay")} onSave={save} onStart={() => run("start", "relay")} />}
-            {page === "hud" && <HudStudioPage onOpenDesign={() => select("design")} onOpenReview={() => select("review")} />}
-            {page === "design" && <DesignPage onToast={toast} />}
+            {page === "hud" && <HudStudioPage onToast={toast} onOpenDesign={() => select("design")} onOpenReview={() => select("review")} hudRunning={hudRunning} />}
+            {page === "design" && <DesignPage onToast={toast} onOpenHudStudio={() => select("hud")} />}
             {page === "start" && <StartPage settings={settings} version={snap.version} qq={qq} up={up} onSave={save} onLogout={onLogout} />}
             {page === "tactics" && <TacticsPage />}
             {page === "models" && <ModelsPage state={board} installed={models} download={download} onInstalled={(m) => put("models", m)} onDownload={setDownload} onToast={toast} onReview={() => select("review")} />}

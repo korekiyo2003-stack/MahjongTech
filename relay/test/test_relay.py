@@ -304,4 +304,163 @@ class Boundary(unittest.TestCase):
             srv.server_close()
 
 
+class SkinProtocolStressTest(unittest.TestCase):
+    """50 轮全链路皮肤/装扮/语音/对局/结算/回主页 Protobuf 序列化压力测试。"""
+
+    def test_full_skin_decoration_voice_stress_50_cycles(self):
+        from mhm.hook.skins import KinHook
+        from mhm.proto import Msg, MsgType, Tool, liqi_pb2 as pb
+
+        class FakeMsgManager:
+            def __init__(self, member: int):
+                self.member = member
+                self.m = None
+                self.responded = []
+                self.notified = []
+
+            @property
+            def data(self):
+                return self.m.data
+
+            @data.setter
+            def data(self, v):
+                self.m.data = v
+
+            def amend(self):
+                self.m.status = "ToMd"
+
+            def respond(self, data=None):
+                self.m.status = "Dp"
+                oto = Tool.protoTypeOf(self.m.method, MsgType.Res)
+                msg = Msg(proto=oto(), type=MsgType.Res, method=self.m.method, data=data or {}, id=self.m.id)
+                _ = msg.compose
+                self.responded.append((self.m.method, data or {}))
+
+            def notify(self, method: str, data: dict):
+                oto = Tool.protoTypeOf(method, MsgType.Notify)
+                msg = Msg(proto=oto(), type=MsgType.Notify, method=method, data=data)
+                _ = msg.compose
+                self.notified.append((method, data))
+
+            def dispatch(self, hook: KinHook, mtype: MsgType, method: str, data: dict, msg_id: int = 1):
+                oto = Tool.protoTypeOf(method, mtype)
+                self.m = Msg(proto=oto(), type=mtype, method=method, data=data, id=msg_id)
+                hook.apply(self)
+                if self.m.status == "ToMd":
+                    raw = self.m.compose
+                    assert len(raw) > 0, f"Empty compose for {method}"
+                    self.m.status = "Md"
+                return self.m
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hook = KinHook(relay.load_resource(), account_dir=Path(tmp))
+            mger = FakeMsgManager(member=17111680)
+
+            # 1. 初次登录 + fetchInfo
+            mger.dispatch(hook, MsgType.Res, ".lq.Lobby.oauth2Login", {
+                "account_id": 17111680,
+                "account": {"account_id": 17111680, "nickname": "TestUser", "avatar_id": 400101, "title": 0, "avatar_frame": 0},
+            })
+            res_info = mger.dispatch(hook, MsgType.Res, ".lq.Lobby.fetchInfo", {
+                "bag_info": {"bag": {"items": []}},
+                "title_list": {"title_list": []},
+                "all_common_views": {"views": [], "use": 0},
+                "character_info": {"characters": [], "skins": [], "main_character_id": 200001},
+            })
+            self.assertEqual(res_info.status, "Md")
+
+            # 2. 切换主角色 20000114 与皮肤 40011402：验证 changeMainCharacter 不注入多余 NotifyAccountUpdate（防止大厅语音错位）
+            mger.notified.clear()
+            mger.dispatch(hook, MsgType.Req, ".lq.Lobby.changeMainCharacter", {"character_id": 20000114})
+            self.assertEqual(len(mger.notified), 0, "changeMainCharacter must NOT inject NotifyAccountUpdate")
+            mger.dispatch(hook, MsgType.Req, ".lq.Lobby.changeCharacterSkin", {"character_id": 20000114, "skin": 40011402})
+            self.assertEqual(len(mger.notified), 1)
+            self.assertEqual(mger.notified[0][0], ".lq.NotifyAccountUpdate")
+
+            # 3. 连续 50 轮：桌布/大厅背景/立直棒/BGM/牌背/牌面/头像框/随机池/空随机池/卸下装扮/房间/对局/重连/结算/回主页全流程压测
+            presets = [
+                [
+                    {"slot": 0, "item_id": 305018, "type": 0, "item_id_list": []},   # 立直棒
+                    {"slot": 1, "item_id": 308031, "type": 0, "item_id_list": []},   # 和牌特效
+                    {"slot": 2, "item_id": 308027, "type": 0, "item_id_list": []},   # 立直特效
+                    {"slot": 4, "item_id": 30505004, "type": 0, "item_id_list": []}, # 立直 BGM
+                    {"slot": 5, "item_id": 305552, "type": 0, "item_id_list": []},   # 头像框
+                    {"slot": 6, "item_id": 305048, "type": 0, "item_id_list": []},   # 桌布
+                    {"slot": 7, "item_id": 305722, "type": 0, "item_id_list": []},   # 牌背
+                    {"slot": 8, "item_id": 307011, "type": 0, "item_id_list": []},   # 大厅背景
+                    {"slot": 10, "item_id": 30590001, "type": 0, "item_id_list": []},# 鸣牌指示
+                    {"slot": 13, "item_id": 30710001, "type": 0, "item_id_list": []},# 牌面
+                ],
+                [
+                    {"slot": 5, "item_id": 0, "type": 1, "item_id_list": [305521, 305552]},  # 随机头像框
+                    {"slot": 6, "item_id": 0, "type": 1, "item_id_list": [305048, 30580016]},# 随机桌布
+                    {"slot": 8, "item_id": 0, "type": 1, "item_id_list": [307011, 30700005]},# 随机大厅背景
+                    {"slot": 7, "item_id": 0, "type": 1, "item_id_list": []},                # 空随机列表边界测试
+                ],
+            ]
+
+            for cycle in range(50):
+                idx = cycle % 2
+                mger.dispatch(hook, MsgType.Req, ".lq.Lobby.saveCommonViews", {
+                    "save_index": idx, "views": presets[idx], "is_use": 1,
+                })
+                mger.dispatch(hook, MsgType.Req, ".lq.Lobby.useCommonView", {"index": idx})
+
+                # 单独切换/卸下桌布与背景
+                if cycle % 5 == 0:
+                    mger.dispatch(hook, MsgType.Req, ".lq.Lobby.changeCommonView", {"slot": 6, "value": 0})
+                    mger.dispatch(hook, MsgType.Req, ".lq.Lobby.changeCommonView", {"slot": 6, "value": 305048})
+
+                # fetchCommonView 必须严格符合 ResCommonView.Slot{slot, value}（修复原 ParseDict 崩溃）
+                res_cv = mger.dispatch(hook, MsgType.Res, ".lq.Lobby.fetchCommonView", {"slots": []})
+                self.assertEqual(res_cv.status, "Md")
+                for sl in res_cv.data["slots"]:
+                    self.assertEqual(set(sl.keys()), {"slot", "value"})
+                    self.assertGreater(sl["value"], 0)
+
+                # fetchCommonViews & fetchAllCommonViews & fetchCharacterInfo 必须可正常 Protobuf 编解码
+                mger.dispatch(hook, MsgType.Res, ".lq.Lobby.fetchCommonViews", {"views": []})
+                mger.dispatch(hook, MsgType.Res, ".lq.Lobby.fetchAllCommonViews", {"views": [], "use": 0})
+                res_ci = mger.dispatch(hook, MsgType.Res, ".lq.Lobby.fetchCharacterInfo", {})
+                self.assertEqual(res_ci.data["main_character_id"], 20000114)
+
+                # 进房 -> 房间刷新 -> 开局 -> 断线重连 -> 结算 -> 服务器推 Ichihime 更新 -> 回主页
+                res_room = mger.dispatch(hook, MsgType.Res, ".lq.Lobby.createRoom", {
+                    "room": {"room_id": 1000 + cycle, "persons": [{"account_id": 17111680, "avatar_id": 400101, "title": 0}]}
+                })
+                p0 = res_room.data["room"]["persons"][0]
+                self.assertEqual(p0["avatar_id"], 40011402)
+                self.assertEqual(p0["character"]["charid"], 20000114)
+                self.assertIn(p0["avatar_frame"], (305521, 305552))
+                self.assertTrue(any(v["slot"] == 6 and v["item_id"] in (305048, 30580016) for v in p0["views"]))
+                self.assertTrue(any(v["slot"] == 8 and v["item_id"] in (307011, 30700005) for v in p0["views"]))
+
+                mger.dispatch(hook, MsgType.Notify, ".lq.NotifyRoomPlayerUpdate", {
+                    "update_list": [{"account_id": 17111680, "avatar_id": 400101, "title": 0, "avatar_frame": 0}],
+                    "player_list": [{"account_id": 17111680, "avatar_id": 400101, "title": 0, "avatar_frame": 0}],
+                })
+                guuid = f"stress-game-{cycle}"
+                mger.dispatch(hook, MsgType.Req, ".lq.FastTest.authGame", {"game_uuid": guuid})
+                res_ag = mger.dispatch(hook, MsgType.Res, ".lq.FastTest.authGame", {
+                    "seat_list": [17111680],
+                    "players": [{"account_id": 17111680, "avatar_id": 400101, "character": {"charid": 200001, "skin": 400101}, "views": []}],
+                })
+                self.assertEqual(res_ag.data["players"][0]["character"]["charid"], 20000114)
+                self.assertEqual(res_ag.data["players"][0]["avatar_id"], 40011402)
+
+                mger.dispatch(hook, MsgType.Notify, ".lq.NotifyGameFinishRewardV2", {
+                    "main_character": {"exp": 500, "add": 50, "level": 1},
+                })
+                mger.dispatch(hook, MsgType.Notify, ".lq.NotifyAccountUpdate", {
+                    "update": {"character": {"characters": [{"charid": 200001, "level": 1, "exp": 50, "skin": 400101, "is_upgraded": False}]}},
+                })
+                res_acc = mger.dispatch(hook, MsgType.Res, ".lq.Lobby.fetchAccountInfo", {
+                    "account": {"account_id": 17111680, "avatar_id": 400101, "avatar_frame": 0, "title": 0},
+                })
+                self.assertEqual(res_acc.data["account"]["avatar_id"], 40011402)
+                self.assertIn(res_acc.data["account"]["avatar_frame"], (305521, 305552))
+                self.assertEqual(hook.mapSkin[17111680].main_character_id, 20000114)
+                self.assertEqual(hook.mapSkin[17111680].avatar_id, 40011402)
+
+
 unittest.main(verbosity=1)

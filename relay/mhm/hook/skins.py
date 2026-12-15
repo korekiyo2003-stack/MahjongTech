@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import os
@@ -142,8 +143,8 @@ class KinHook(Hook):
                     )
                 if isinstance(mger.data.get("title_list"), dict):
                     mger.data["title_list"]["title_list"] = resger.title_rows
-                mger.data["all_common_views"] = mSkin.commonviews
-                mger.data["character_info"] = self.charinfo_view(mSkin)
+                mger.data["all_common_views"] = copy.deepcopy(mSkin.commonviews)
+                mger.data["character_info"] = copy.deepcopy(self.charinfo_view(mSkin))
                 mger.amend()
                 logger.info(
                     f"[Skins] fetchInfo patched for member={mger.member}: "
@@ -173,14 +174,14 @@ class KinHook(Hook):
         def _(mger: MsgManager):
             # 装扮本地数据替换
             if mSkin := self._ensure_skin_for_member(mger.member):
-                mger.data = mSkin.commonviews
+                mger.data = copy.deepcopy(mSkin.commonviews)
                 mger.amend()
 
         @self.bind(MsgType.Res, ".lq.Lobby.fetchCharacterInfo")
         def _(mger: MsgManager):
             # 全角色数据替换
             if mSkin := self._ensure_skin_for_member(mger.member):
-                mger.data = self.charinfo_view(mSkin)
+                mger.data = copy.deepcopy(self.charinfo_view(mSkin))
                 mger.amend()
 
         @self.bind(MsgType.Res, ".lq.Lobby.fetchAccountInfo")
@@ -230,13 +231,18 @@ class KinHook(Hook):
         @self.bind(MsgType.Res, ".lq.Lobby.fetchCommonViews")
         def _(mger: MsgManager):
             if mSkin := self._ensure_skin_for_member(mger.member):
-                mger.data["views"] = mSkin.slots
+                mger.data["views"] = copy.deepcopy(mSkin.slots)
                 mger.amend()
 
         @self.bind(MsgType.Res, ".lq.Lobby.fetchCommonView")
         def _(mger: MsgManager):
+            # ResCommonView.slots 使用嵌套 Slot{slot, value}，不能直接塞 ViewSlot{slot, item_id, ...}
             if mSkin := self._ensure_skin_for_member(mger.member):
-                mger.data["slots"] = mSkin.views
+                mger.data["slots"] = [
+                    {"slot": int(s["slot"]), "value": int(s["item_id"])}
+                    for s in mSkin.views
+                    if int(s.get("item_id") or 0) > 0
+                ]
                 mger.amend()
 
         @self.bind(MsgType.Res, ".lq.FastTest.authGame")
@@ -345,7 +351,8 @@ class KinHook(Hook):
 
         @self.bind(MsgType.Req, ".lq.Lobby.changeMainCharacter")
         def _(mger: MsgManager):
-            # 修改主角色时本地即时同步并推送更新，绝不上传服务器（避免未拥有角色触发 2201）
+            # 与原版 MHM 保持一致：修改主角色仅本地落盘并直接返回 ResCommon，不额外注入 NotifyAccountUpdate
+            # （额外提前推送 NotifyAccountUpdate 会导致客户端大厅角色立绘与主页语音播报错位）
             char_id = int(mger.data.get("character_id") or 0)
             if mSkin := self._ensure_skin_for_member(mger.member):
                 if char_id:
@@ -354,10 +361,6 @@ class KinHook(Hook):
                     if isinstance(character, dict):
                         character["level"] = 5
                         character["is_upgraded"] = True
-                        mger.notify(
-                            method=".lq.NotifyAccountUpdate",
-                            data={"update": {"character": {"characters": [character]}}},
-                        )
                     mSkin.save()
             mger.respond()
 
@@ -415,21 +418,27 @@ class KinHook(Hook):
 
         @self.bind(MsgType.Req, ".lq.Lobby.changeCommonView")
         def _(mger: MsgManager):
-            # 装扮单项槽位切换本地保存，不上传服务器
+            # 装扮单项槽位切换本地保存，不上传服务器；value==0 表示卸下该槽位装扮
             if mSkin := self._ensure_skin_for_member(mger.member):
-                slot_id = int(mger.data["slot"])
-                value = int(mger.data["value"])
-                slots = mSkin.commonviews["views"][mSkin.use].setdefault("values", [])
-                updated = False
-                for entry in slots:
-                    if int(entry.get("slot", -1)) == slot_id:
-                        entry["item_id"] = value
-                        entry["type"] = 0
-                        entry["item_id_list"] = []
-                        updated = True
-                        break
-                if not updated:
-                    slots.append({"slot": slot_id, "item_id": value, "type": 0, "item_id_list": []})
+                slot_id = int(mger.data.get("slot") or 0)
+                value = int(mger.data.get("value") or 0)
+                preset = mSkin._preset(mSkin.use)
+                slots = preset.setdefault("values", [])
+                if value <= 0:
+                    preset["values"] = [
+                        entry for entry in slots if int(entry.get("slot", -1)) != slot_id
+                    ]
+                else:
+                    updated = False
+                    for entry in slots:
+                        if int(entry.get("slot", -1)) == slot_id:
+                            entry["item_id"] = value
+                            entry["type"] = 0
+                            entry["item_id_list"] = []
+                            updated = True
+                            break
+                    if not updated:
+                        slots.append({"slot": slot_id, "item_id": value, "type": 0, "item_id_list": []})
                 mSkin.save()
                 mger.respond()
 
@@ -489,18 +498,22 @@ class KinHook(Hook):
 
         @self.bind(MsgType.Req, ".lq.Lobby.useCommonView")
         def _(mger: MsgManager):
-            # 选择装扮时
+            # 选择装扮预设时安全校验下标范围
             if mSkin := self._ensure_skin_for_member(mger.member):
-                mSkin.use = mger.data["index"]
+                idx = max(0, int(mger.data.get("index") or 0))
+                mSkin._preset(idx)
+                mSkin.use = idx
                 mSkin.save()
                 mger.respond()
 
         @self.bind(MsgType.Req, ".lq.Lobby.saveCommonViews")
         def _(mger: MsgManager):
-            # 修改装扮时
+            # 修改装扮时（桌布、背景、牌背、牌面、BGM、头像框等）安全写入并同步启用槽位
             if mSkin := self._ensure_skin_for_member(mger.member):
-                sIndex = mger.data["save_index"]
-                mSkin.commonviews["views"][sIndex]["values"] = mger.data["views"]
+                sIndex = max(0, int(mger.data.get("save_index") or 0))
+                preset = mSkin._preset(sIndex)
+                raw_views = mger.data.get("views")
+                preset["values"] = copy.deepcopy(raw_views) if isinstance(raw_views, list) else []
                 if mger.data.get("is_use"):
                     mSkin.use = sIndex
                 mSkin.save()
@@ -671,29 +684,51 @@ class Skin:
     def main_character_id(self, value: int):
         self.characterinfo["main_character_id"] = value
 
-    @property
-    def slots(self) -> list[dict]:
-        return self.commonviews["views"][self.use].get("values", [])
+    def _preset(self, index: int) -> dict:
+        if not isinstance(self.commonviews, dict):
+            self.commonviews = {"views": [{"values": [], "index": i} for i in range(10)], "use": 0}
+        views = self.commonviews.setdefault("views", [])
+        idx = max(0, int(index))
+        while len(views) <= idx:
+            views.append({"values": [], "index": len(views)})
+        if not isinstance(views[idx], dict):
+            views[idx] = {"values": [], "index": idx}
+        views[idx].setdefault("index", idx)
+        views[idx].setdefault("values", [])
+        return views[idx]
 
     @property
-    def views(self) -> dict:
-        return [
-            {
-                "type": 0,
-                "slot": slot["slot"],
-                "item_id_list": [],
-                "item_id": random.choice(slot["item_id_list"])
-                if slot["type"]
-                else slot["item_id"],
-            }
-            for slot in self.slots
-        ]
+    def slots(self) -> list[dict]:
+        return self._preset(self.use).get("values", [])
+
+    @property
+    def views(self) -> list[dict]:
+        resolved: list[dict] = []
+        for slot in self.slots:
+            if not isinstance(slot, dict):
+                continue
+            pool = [int(i) for i in (slot.get("item_id_list") or []) if int(i or 0) > 0]
+            if slot.get("type") and pool:
+                chosen = random.choice(pool)
+            else:
+                chosen = int(slot.get("item_id") or 0)
+            if chosen <= 0:
+                continue
+            resolved.append(
+                {
+                    "type": 0,
+                    "slot": int(slot.get("slot") or 0),
+                    "item_id_list": [],
+                    "item_id": chosen,
+                }
+            )
+        return resolved
 
     @property
     def avatar_frame(self) -> int:
-        for slot in self.slots:
-            if slot["slot"] == 5:
-                return slot["item_id"]
+        for slot in self.views:
+            if int(slot.get("slot", -1)) == 5:
+                return int(slot.get("item_id") or 0)
         return 0
 
     @property

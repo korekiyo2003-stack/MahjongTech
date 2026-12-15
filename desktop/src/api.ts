@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Board, Installed, LogFile, MovePlan, RecoverState, ReplayList, Review, RuntimeState, Settings, Snapshot, Status, StepId, TacticalStats, UpdateState } from "./types";
+import type { Board, HudPreferences, Installed, LogFile, MovePlan, RecoverState, ReplayList, Review, RuntimeState, Settings, Snapshot, Status, StepId, TacticalStats, UpdateState } from "./types";
 
 export interface Session {
   /** in = 已登录；wait = 登录过，但暂时连不上、有效期也到了；out = 未登录 */
@@ -41,8 +41,12 @@ export const api = {
   reviewImport: (texts?: [string, string][]) => invoke<{ added: string[]; bad: string[] }>("replay", { op: "import", texts: texts ?? null }),
   leave: (how: "quit" | "minimize") => invoke<void>("leave", { how }),
   openHud: () => invoke<{ running: boolean; action: string }>("open_hud"),
+  restartHud: () => invoke<{ running: boolean; action: string }>("restart_hud"),
   closeHud: () => invoke<boolean>("close_hud"),
   hudState: () => invoke<{ running: boolean; pids: number[] }>("hud_state"),
+  hudPreferences: () => invoke<{ ok: boolean; source?: string; preferences: HudPreferences }>("hud_prefs_load"),
+  updateHudPreferences: (patch: Record<string, unknown>) =>
+    invoke<{ ok: boolean; source?: string; preferences: HudPreferences }>("hud_prefs_save", { patch }),
 };
 
 /** 订阅后端事件，返回取消函数 */
