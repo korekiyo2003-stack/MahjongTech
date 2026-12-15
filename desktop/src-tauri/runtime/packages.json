@@ -1,0 +1,548 @@
+{
+ "python": {
+  "file": "python-3.12.10-embed-amd64.zip",
+  "urls": [
+   "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+   "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip",
+   "https://registry.npmmirror.com/-/binary/python/3.12.10/python-3.12.10-embed-amd64.zip"
+  ],
+  "bytes": 11133606,
+  "sha256": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+ },
+ "groups": {
+  "relay": [
+   "mitmproxy-10.1.6-py3-none-any.whl",
+   "protobuf-4.25.1-cp310-abi3-win_amd64.whl",
+   "requests-2.32.2-py3-none-any.whl",
+   "loguru-0.7.2-py3-none-any.whl",
+   "PyYAML-6.0.2-cp312-cp312-win_amd64.whl",
+   "rich-13.7.0-py3-none-any.whl",
+   "aioquic_mitmproxy-0.9.21.1-py3-none-any.whl",
+   "asgiref-3.7.2-py3-none-any.whl",
+   "Brotli-1.1.0-cp312-cp312-win_amd64.whl",
+   "certifi-2026.11.20-py3-none-any.whl",
+   "cryptography-41.0.7-cp37-abi3-win_amd64.whl",
+   "flask-3.0.3-py3-none-any.whl",
+   "h11-0.14.0-py3-none-any.whl",
+   "h2-4.4.1-py3-none-any.whl",
+   "hyperframe-6.1.0-py3-none-any.whl",
+   "kaitaistruct-0.10-py2.py3-none-any.whl",
+   "ldap3-2.9.1-py2.py3-none-any.whl",
+   "mitmproxy_rs-0.4.1-cp310-abi3-win_amd64.whl",
+   "mitmproxy_windows-0.4.1-py3-none-any.whl",
+   "msgpack-1.0.8-cp312-cp312-win_amd64.whl",
+   "passlib-1.7.4-py2.py3-none-any.whl",
+   "pyOpenSSL-23.3.0-py3-none-any.whl",
+   "pyparsing-3.1.4-py3-none-any.whl",
+   "ruamel_yaml-0.18.17-py3-none-any.whl",
+   "sortedcontainers-2.4.0-py2.py3-none-any.whl",
+   "tornado-6.6.2-cp311-abi3-win_amd64.whl",
+   "wsproto-1.2.0-py3-none-any.whl",
+   "publicsuffix2-2.20191221-py2.py3-none-any.whl",
+   "zstandard-0.22.0-cp312-cp312-win_amd64.whl",
+   "pydivert-2.1.0-py2.py3-none-any.whl",
+   "blinker-1.9.0-py3-none-any.whl",
+   "cffi-2.1.1-cp312-cp312-win_amd64.whl",
+   "charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl",
+   "click-8.5.1-py3-none-any.whl",
+   "colorama-0.4.6-py2.py3-none-any.whl",
+   "hpack-4.2.0-py3-none-any.whl",
+   "idna-3.22-py3-none-any.whl",
+   "itsdangerous-2.2.0-py3-none-any.whl",
+   "jinja2-3.1.6-py3-none-any.whl",
+   "markdown_it_py-4.3.0-py3-none-any.whl",
+   "pyasn1-0.6.5-py3-none-any.whl",
+   "pygments-2.21.0-py3-none-any.whl",
+   "pylsqpack-0.3.24-cp310-abi3-win_amd64.whl",
+   "ruamel_yaml_clib-0.2.15-cp312-cp312-win_amd64.whl",
+   "service_identity-24.2.0-py3-none-any.whl",
+   "urllib3-2.8.1-py3-none-any.whl",
+   "werkzeug-3.1.9-py3-none-any.whl",
+   "win32_setctime-1.2.1-py3-none-any.whl",
+   "attrs-26.1.0-py3-none-any.whl",
+   "markupsafe-3.0.4-cp312-cp312-win_amd64.whl",
+   "mdurl-0.1.2-py3-none-any.whl",
+   "pyasn1_modules-0.4.2-py3-none-any.whl",
+   "pycparser-3.12-py3-none-any.whl"
+  ],
+  "review": [
+   "requests-2.32.2-py3-none-any.whl",
+   "protobuf-4.25.1-cp310-abi3-win_amd64.whl",
+   "numpy-2.2.6-cp312-cp312-win_amd64.whl",
+   "onnxruntime-1.23.2-cp312-cp312-win_amd64.whl",
+   "msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl",
+   "certifi-2026.11.20-py3-none-any.whl",
+   "charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl",
+   "idna-3.22-py3-none-any.whl",
+   "urllib3-2.8.1-py3-none-any.whl",
+   "flatbuffers-26.12.11-py3-none-any.whl",
+   "packaging-26.4-py3-none-any.whl"
+  ]
+ },
+ "files": [
+  {
+   "name": "aioquic-mitmproxy",
+   "version": "0.9.21.1",
+   "file": "aioquic_mitmproxy-0.9.21.1-py3-none-any.whl",
+   "path": "packages/7c/b0/3b745ad3650adeeb72aa0c51fb1565d55457bcbb9d19ebb1047996779d02/aioquic_mitmproxy-0.9.21.1-py3-none-any.whl",
+   "bytes": 79722,
+   "sha256": "4c691232cc97f7c01c1677f21e2457523ee6780c4b5ad7d7936f6a3210d4f886"
+  },
+  {
+   "name": "asgiref",
+   "version": "3.7.2",
+   "file": "asgiref-3.7.2-py3-none-any.whl",
+   "path": "packages/9b/80/b9051a4a07ad231558fcd8ffc89232711b4e618c15cb7a392a17384bbeef/asgiref-3.7.2-py3-none-any.whl",
+   "bytes": 24140,
+   "sha256": "89b2ef2247e3b562a16eef663bc0e2e703ec6468e2fa8a5cd61cd449786d4f6e"
+  },
+  {
+   "name": "attrs",
+   "version": "26.1.0",
+   "file": "attrs-26.1.0-py3-none-any.whl",
+   "path": "packages/64/b4/17d4b0b2a2dc85a6df63d1157e028ed19f90d4cd97c36717afef2bc2f395/attrs-26.1.0-py3-none-any.whl",
+   "bytes": 67548,
+   "sha256": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"
+  },
+  {
+   "name": "blinker",
+   "version": "1.9.0",
+   "file": "blinker-1.9.0-py3-none-any.whl",
+   "path": "packages/10/cb/f2ad4230dc2eb1a74edf38f1a38b9b52277f75bef262d8908e60d957e13c/blinker-1.9.0-py3-none-any.whl",
+   "bytes": 8458,
+   "sha256": "ba0efaa9080b619ff2f3459d1d500c57bddea4a6b424b60a91141db6fd2f08bc"
+  },
+  {
+   "name": "Brotli",
+   "version": "1.1.0",
+   "file": "Brotli-1.1.0-cp312-cp312-win_amd64.whl",
+   "path": "packages/3d/d5/942051b45a9e883b5b6e98c041698b1eb2012d25e5948c58d6bf85b1bb43/Brotli-1.1.0-cp312-cp312-win_amd64.whl",
+   "bytes": 357255,
+   "sha256": "906bc3a79de8c4ae5b86d3d75a8b77e44404b0f4261714306e3ad248d8ab0951"
+  },
+  {
+   "name": "certifi",
+   "version": "2026.11.20",
+   "file": "certifi-2026.11.20-py3-none-any.whl",
+   "path": "packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl",
+   "bytes": 127913,
+   "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+  },
+  {
+   "name": "cffi",
+   "version": "2.1.1",
+   "file": "cffi-2.1.1-cp312-cp312-win_amd64.whl",
+   "path": "packages/d9/79/615cc094e2fb508cade7de88d3b4f6c4ec2bab695c97bce9153dc65aadf5/cffi-2.1.1-cp312-cp312-win_amd64.whl",
+   "bytes": 185919,
+   "sha256": "f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a"
+  },
+  {
+   "name": "charset-normalizer",
+   "version": "3.5.3",
+   "file": "charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl",
+   "path": "packages/82/78/7913aa5816c1606298274f47caf208efdd4245a0da1e309a13e518cc007b/charset_normalizer-3.5.3-cp312-cp312-win_amd64.whl",
+   "bytes": 214472,
+   "sha256": "40b2ba91f0851aa864994b3c7022e4d96d09026717e6a72e44410d6fb3a74a13"
+  },
+  {
+   "name": "click",
+   "version": "8.5.1",
+   "file": "click-8.5.1-py3-none-any.whl",
+   "path": "packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl",
+   "bytes": 126163,
+   "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37"
+  },
+  {
+   "name": "colorama",
+   "version": "0.4.6",
+   "file": "colorama-0.4.6-py2.py3-none-any.whl",
+   "path": "packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl",
+   "bytes": 25335,
+   "sha256": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6"
+  },
+  {
+   "name": "cryptography",
+   "version": "41.0.7",
+   "file": "cryptography-41.0.7-cp37-abi3-win_amd64.whl",
+   "path": "packages/f6/23/b28f4a03650512efff13a8fcbb977bac178a765c5a887a6720bee13fa85b/cryptography-41.0.7-cp37-abi3-win_amd64.whl",
+   "bytes": 2671839,
+   "sha256": "90452ba79b8788fa380dfb587cca692976ef4e757b194b093d845e8d99f612f2"
+  },
+  {
+   "name": "Flask",
+   "version": "3.0.3",
+   "file": "flask-3.0.3-py3-none-any.whl",
+   "path": "packages/61/80/ffe1da13ad9300f87c93af113edd0638c75138c42a0994becfacac078c06/flask-3.0.3-py3-none-any.whl",
+   "bytes": 101735,
+   "sha256": "34e815dfaa43340d1d15a5c3a02b8476004037eb4840b34910c6e21679d288f3"
+  },
+  {
+   "name": "flatbuffers",
+   "version": "26.12.11",
+   "file": "flatbuffers-26.12.11-py3-none-any.whl",
+   "path": "packages/e6/7f/bcc7654037a71c703a330be75a85a76b0b548c8d0edbfe092a662d268724/flatbuffers-26.12.11-py3-none-any.whl",
+   "bytes": 30962,
+   "sha256": "d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3"
+  },
+  {
+   "name": "h11",
+   "version": "0.14.0",
+   "file": "h11-0.14.0-py3-none-any.whl",
+   "path": "packages/95/04/ff642e65ad6b90db43e668d70ffb6736436c7ce41fcc549f4e9472234127/h11-0.14.0-py3-none-any.whl",
+   "bytes": 58259,
+   "sha256": "e3fe4ac4b851c468cc8363d500db52c2ead036020723024a109d37346efaa761"
+  },
+  {
+   "name": "h2",
+   "version": "4.4.1",
+   "file": "h2-4.4.1-py3-none-any.whl",
+   "path": "packages/7e/22/e85faf23bd72a92d1921e37d674ca56eb298a3c8be31fdecef0ff2b3aaac/h2-4.4.1-py3-none-any.whl",
+   "bytes": 62636,
+   "sha256": "0e25f1462b23c9cb82d9eb02e28bc706dac2a68cb457c6a0d74d63c8a2a5d0e6"
+  },
+  {
+   "name": "hpack",
+   "version": "4.2.0",
+   "file": "hpack-4.2.0-py3-none-any.whl",
+   "path": "packages/71/b4/4a9fcfb2aef6ba44d9073ecd301443aa00b3dac95de5619f2a7de7ec8a91/hpack-4.2.0-py3-none-any.whl",
+   "bytes": 34246,
+   "sha256": "858ac0b02280fa582b5080d68db0899c62a80375e0e5413a74970c5e518b6986"
+  },
+  {
+   "name": "hyperframe",
+   "version": "6.1.0",
+   "file": "hyperframe-6.1.0-py3-none-any.whl",
+   "path": "packages/48/30/47d0bf6072f7252e6521f3447ccfa40b421b6824517f82854703d0f5a98b/hyperframe-6.1.0-py3-none-any.whl",
+   "bytes": 13007,
+   "sha256": "b03380493a519fce58ea5af42e4a42317bf9bd425596f7a0835ffce80f1a42e5"
+  },
+  {
+   "name": "idna",
+   "version": "3.22",
+   "file": "idna-3.22-py3-none-any.whl",
+   "path": "packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+   "bytes": 70668,
+   "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
+  },
+  {
+   "name": "itsdangerous",
+   "version": "2.2.0",
+   "file": "itsdangerous-2.2.0-py3-none-any.whl",
+   "path": "packages/04/96/92447566d16df59b2a776c0fb82dbc4d9e07cd95062562af01e408583fc4/itsdangerous-2.2.0-py3-none-any.whl",
+   "bytes": 16234,
+   "sha256": "c6242fc49e35958c8b15141343aa660db5fc54d4f13a1db01a3f5891b98700ef"
+  },
+  {
+   "name": "Jinja2",
+   "version": "3.1.6",
+   "file": "jinja2-3.1.6-py3-none-any.whl",
+   "path": "packages/62/a1/3d680cbfd5f4b8f15abc1d571870c5fc3e594bb582bc3b64ea099db13e56/jinja2-3.1.6-py3-none-any.whl",
+   "bytes": 134899,
+   "sha256": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67"
+  },
+  {
+   "name": "kaitaistruct",
+   "version": "0.10",
+   "file": "kaitaistruct-0.10-py2.py3-none-any.whl",
+   "path": "packages/4e/bf/88ad23efc08708bda9a2647169828e3553bb2093a473801db61f75356395/kaitaistruct-0.10-py2.py3-none-any.whl",
+   "bytes": 7013,
+   "sha256": "a97350919adbf37fda881f75e9365e2fb88d04832b7a4e57106ec70119efb235"
+  },
+  {
+   "name": "ldap3",
+   "version": "2.9.1",
+   "file": "ldap3-2.9.1-py2.py3-none-any.whl",
+   "path": "packages/4e/f6/71d6ec9f18da0b2201287ce9db6afb1a1f637dedb3f0703409558981c723/ldap3-2.9.1-py2.py3-none-any.whl",
+   "bytes": 432192,
+   "sha256": "5869596fc4948797020d3f03b7939da938778a0f9e2009f7a072ccf92b8e8d70"
+  },
+  {
+   "name": "loguru",
+   "version": "0.7.2",
+   "file": "loguru-0.7.2-py3-none-any.whl",
+   "path": "packages/03/0a/4f6fed21aa246c6b49b561ca55facacc2a44b87d65b8b92362a8e99ba202/loguru-0.7.2-py3-none-any.whl",
+   "bytes": 62549,
+   "sha256": "003d71e3d3ed35f0f8984898359d65b79e5b21943f78af86aa5491210429b8eb"
+  },
+  {
+   "name": "markdown-it-py",
+   "version": "4.3.0",
+   "file": "markdown_it_py-4.3.0-py3-none-any.whl",
+   "path": "packages/c9/31/5f0ac2f1a1c67423c995c731a11cd4ad05d081a2be969d74f868bdb9cc70/markdown_it_py-4.3.0-py3-none-any.whl",
+   "bytes": 96951,
+   "sha256": "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa"
+  },
+  {
+   "name": "MarkupSafe",
+   "version": "3.0.4",
+   "file": "markupsafe-3.0.4-cp312-cp312-win_amd64.whl",
+   "path": "packages/3f/bf/62495e180b7000aaf30000fff849e933f74264638057176cf46852500adc/markupsafe-3.0.4-cp312-cp312-win_amd64.whl",
+   "bytes": 14303,
+   "sha256": "11935df9bf455ed0c04eb87bcd720f02b1fe5e02128a9430f23aed6f93336fc7"
+  },
+  {
+   "name": "mdurl",
+   "version": "0.1.2",
+   "file": "mdurl-0.1.2-py3-none-any.whl",
+   "path": "packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl",
+   "bytes": 9979,
+   "sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+  },
+  {
+   "name": "mitmproxy",
+   "version": "10.1.6",
+   "file": "mitmproxy-10.1.6-py3-none-any.whl",
+   "path": "packages/83/51/31ed7b2352777f873a06c111383688ab4b4bb6fb4dc0e51259b949622a4b/mitmproxy-10.1.6-py3-none-any.whl",
+   "bytes": 1623516,
+   "sha256": "ff620351c243419a5677940f405c868d2f4dcb6f410c5949444013f4bafdbc82"
+  },
+  {
+   "name": "mitmproxy_rs",
+   "version": "0.4.1",
+   "file": "mitmproxy_rs-0.4.1-cp310-abi3-win_amd64.whl",
+   "path": "packages/0b/61/04a8eb437b642430cf59447336c9751ae3f0210a679c2dd952c62e420001/mitmproxy_rs-0.4.1-cp310-abi3-win_amd64.whl",
+   "bytes": 1058495,
+   "sha256": "037f627ae08ca62af50e62e8915b6563a3a8b55313e5aa2266406a0a27b19092"
+  },
+  {
+   "name": "mitmproxy-windows",
+   "version": "0.4.1",
+   "file": "mitmproxy_windows-0.4.1-py3-none-any.whl",
+   "path": "packages/51/52/e2a6e9049e6e057b663a14e51b23871c2c60b7f73fd88cbc57401bb0edcd/mitmproxy_windows-0.4.1-py3-none-any.whl",
+   "bytes": 491827,
+   "sha256": "1a9c8e024d1b2e5544cc81bfb95bf2e713260191e64523e1c5b3bef98ad960ab"
+  },
+  {
+   "name": "msgpack",
+   "version": "1.0.8",
+   "file": "msgpack-1.0.8-cp312-cp312-win_amd64.whl",
+   "path": "packages/72/5c/5facaa9b5d1b3ead831697daacf37d485af312bbe483ac6ecf43a3dd777f/msgpack-1.0.8-cp312-cp312-win_amd64.whl",
+   "bytes": 75348,
+   "sha256": "74398a4cf19de42e1498368c36eed45d9528f5fd0155241e82c4082b7e16cffd"
+  },
+  {
+   "name": "msvc_runtime",
+   "version": "14.51.36231",
+   "file": "msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl",
+   "path": "packages/98/33/be9ef68901200813fc174a06758b4ae48ca4eb58fa783280dd879d5fd048/msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl",
+   "bytes": 2052033,
+   "sha256": "89f70d1a37bb64164cdb09d02dd82d6b1400e1310be2995b4ed5a9f23efe2222"
+  },
+  {
+   "name": "numpy",
+   "version": "2.2.6",
+   "file": "numpy-2.2.6-cp312-cp312-win_amd64.whl",
+   "path": "packages/36/fa/8c9210162ca1b88529ab76b41ba02d433fd54fecaf6feb70ef9f124683f1/numpy-2.2.6-cp312-cp312-win_amd64.whl",
+   "bytes": 12614190,
+   "sha256": "c1f9540be57940698ed329904db803cf7a402f3fc200bfe599334c9bd84a40b2"
+  },
+  {
+   "name": "onnxruntime",
+   "version": "1.23.2",
+   "file": "onnxruntime-1.23.2-cp312-cp312-win_amd64.whl",
+   "path": "packages/c0/b4/569d298f9fc4d286c11c45e85d9ffa9e877af12ace98af8cab52396e8f46/onnxruntime-1.23.2-cp312-cp312-win_amd64.whl",
+   "bytes": 13470528,
+   "sha256": "25de5214923ce941a3523739d34a520aac30f21e631de53bba9174dc9c004435"
+  },
+  {
+   "name": "packaging",
+   "version": "26.4",
+   "file": "packaging-26.4-py3-none-any.whl",
+   "path": "packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+   "bytes": 140049,
+   "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+  },
+  {
+   "name": "passlib",
+   "version": "1.7.4",
+   "file": "passlib-1.7.4-py2.py3-none-any.whl",
+   "path": "packages/3b/a4/ab6b7589382ca3df236e03faa71deac88cae040af60c071a78d254a62172/passlib-1.7.4-py2.py3-none-any.whl",
+   "bytes": 525554,
+   "sha256": "aa6bca462b8d8bda89c70b382f0c298a20b5560af6cbfa2dce410c0a2fb669f1"
+  },
+  {
+   "name": "protobuf",
+   "version": "4.25.1",
+   "file": "protobuf-4.25.1-cp310-abi3-win_amd64.whl",
+   "path": "packages/fe/6b/7f177e8d6fe4caa14f4065433af9f879d4fab84f0d17dcba7b407f6bd808/protobuf-4.25.1-cp310-abi3-win_amd64.whl",
+   "bytes": 413407,
+   "sha256": "3497c1af9f2526962f09329fd61a36566305e6c72da2590ae0d7d1322818843b"
+  },
+  {
+   "name": "publicsuffix2",
+   "version": "2.20191221",
+   "file": "publicsuffix2-2.20191221-py2.py3-none-any.whl",
+   "path": "packages/9d/16/053c2945c5e3aebeefb4ccd5c5e7639e38bc30ad1bdc7ce86c6d01707726/publicsuffix2-2.20191221-py2.py3-none-any.whl",
+   "bytes": 89033,
+   "sha256": "786b5e36205b88758bd3518725ec8cfe7a8173f5269354641f581c6b80a99893"
+  },
+  {
+   "name": "pyasn1",
+   "version": "0.6.5",
+   "file": "pyasn1-0.6.5-py3-none-any.whl",
+   "path": "packages/19/1f/3eefd5c84c35cae44549ce1c7f7e58f7945b34f5a6bce07a135438522073/pyasn1-0.6.5-py3-none-any.whl",
+   "bytes": 84807,
+   "sha256": "4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587"
+  },
+  {
+   "name": "pyasn1_modules",
+   "version": "0.4.2",
+   "file": "pyasn1_modules-0.4.2-py3-none-any.whl",
+   "path": "packages/47/8d/d529b5d697919ba8c11ad626e835d4039be708a35b0d22de83a269a6682c/pyasn1_modules-0.4.2-py3-none-any.whl",
+   "bytes": 181259,
+   "sha256": "29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a"
+  },
+  {
+   "name": "pycparser",
+   "version": "3.12",
+   "file": "pycparser-3.12-py3-none-any.whl",
+   "path": "packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl",
+   "bytes": 62600,
+   "sha256": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e"
+  },
+  {
+   "name": "pydivert",
+   "version": "2.1.0",
+   "file": "pydivert-2.1.0-py2.py3-none-any.whl",
+   "path": "packages/ca/8f/86d7931c62013a5a7ebf4e1642a87d4a6050c0f570e714f61b0df1984c62/pydivert-2.1.0-py2.py3-none-any.whl",
+   "bytes": 104718,
+   "sha256": "382db488e3c37c03ec9ec94e061a0b24334d78dbaeebb7d4e4d32ce4355d9da1"
+  },
+  {
+   "name": "Pygments",
+   "version": "2.21.0",
+   "file": "pygments-2.21.0-py3-none-any.whl",
+   "path": "packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl",
+   "bytes": 1250147,
+   "sha256": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+  },
+  {
+   "name": "pylsqpack",
+   "version": "0.3.24",
+   "file": "pylsqpack-0.3.24-cp310-abi3-win_amd64.whl",
+   "path": "packages/0d/22/adbce7adfb41b8f5f222195f7f4f5e58655aa3e83f525bc5f3882b07d6e8/pylsqpack-0.3.24-cp310-abi3-win_amd64.whl",
+   "bytes": 156145,
+   "sha256": "c3e2327af25ee616ce4483a8748f0957cf017cbca82d58ed15efea68f70f94ff"
+  },
+  {
+   "name": "pyOpenSSL",
+   "version": "23.3.0",
+   "file": "pyOpenSSL-23.3.0-py3-none-any.whl",
+   "path": "packages/db/de/007b832ad7a95e6a73745609bbe123c407aa2c46bb0b8f765c8718294e7f/pyOpenSSL-23.3.0-py3-none-any.whl",
+   "bytes": 58812,
+   "sha256": "6756834481d9ed5470f4a9393455154bc92fe7a64b7bc6ee2c804e78c52099b2"
+  },
+  {
+   "name": "pyparsing",
+   "version": "3.1.4",
+   "file": "pyparsing-3.1.4-py3-none-any.whl",
+   "path": "packages/e5/0c/0e3c05b1c87bb6a1c76d281b0f35e78d2d80ac91b5f8f524cebf77f51049/pyparsing-3.1.4-py3-none-any.whl",
+   "bytes": 104100,
+   "sha256": "a6a7ee4235a3f944aa1fa2249307708f893fe5717dc603503c6c7969c070fb7c"
+  },
+  {
+   "name": "PyYAML",
+   "version": "6.0.2",
+   "file": "PyYAML-6.0.2-cp312-cp312-win_amd64.whl",
+   "path": "packages/0c/e8/4f648c598b17c3d06e8753d7d13d57542b30d56e6c2dedf9c331ae56312e/PyYAML-6.0.2-cp312-cp312-win_amd64.whl",
+   "bytes": 156338,
+   "sha256": "7e7401d0de89a9a855c839bc697c079a4af81cf878373abd7dc625847d25cbd8"
+  },
+  {
+   "name": "requests",
+   "version": "2.32.2",
+   "file": "requests-2.32.2-py3-none-any.whl",
+   "path": "packages/c3/20/748e38b466e0819491f0ce6e90ebe4184966ee304fe483e2c414b0f4ef07/requests-2.32.2-py3-none-any.whl",
+   "bytes": 63902,
+   "sha256": "fc06670dd0ed212426dfeb94fc1b983d917c4f9847c863f313c9dfaaffb7c23c"
+  },
+  {
+   "name": "rich",
+   "version": "13.7.0",
+   "file": "rich-13.7.0-py3-none-any.whl",
+   "path": "packages/be/be/1520178fa01eabe014b16e72a952b9f900631142ccd03dc36cf93e30c1ce/rich-13.7.0-py3-none-any.whl",
+   "bytes": 240632,
+   "sha256": "6da14c108c4866ee9520bbffa71f6fe3962e193b7da68720583850cd4548e235"
+  },
+  {
+   "name": "ruamel.yaml",
+   "version": "0.18.17",
+   "file": "ruamel_yaml-0.18.17-py3-none-any.whl",
+   "path": "packages/af/fe/b6045c782f1fd1ae317d2a6ca1884857ce5c20f59befe6ab25a8603c43a7/ruamel_yaml-0.18.17-py3-none-any.whl",
+   "bytes": 121594,
+   "sha256": "9c8ba9eb3e793efdf924b60d521820869d5bf0cb9c6f1b82d82de8295e290b9d"
+  },
+  {
+   "name": "ruamel.yaml.clib",
+   "version": "0.2.15",
+   "file": "ruamel_yaml_clib-0.2.15-cp312-cp312-win_amd64.whl",
+   "path": "packages/b3/e5/8925a4208f131b218f9a7e459c0d6fcac8324ae35da269cb437894576366/ruamel_yaml_clib-0.2.15-cp312-cp312-win_amd64.whl",
+   "bytes": 119013,
+   "sha256": "2b216904750889133d9222b7b873c199d48ecbb12912aca78970f84a5aa1a4bc"
+  },
+  {
+   "name": "service-identity",
+   "version": "24.2.0",
+   "file": "service_identity-24.2.0-py3-none-any.whl",
+   "path": "packages/08/2c/ca6dd598b384bc1ce581e24aaae0f2bed4ccac57749d5c3befbb5e742081/service_identity-24.2.0-py3-none-any.whl",
+   "bytes": 11364,
+   "sha256": "6b047fbd8a84fd0bb0d55ebce4031e400562b9196e1e0d3e0fe2b8a59f6d4a85"
+  },
+  {
+   "name": "sortedcontainers",
+   "version": "2.4.0",
+   "file": "sortedcontainers-2.4.0-py2.py3-none-any.whl",
+   "path": "packages/32/46/9cb0e58b2deb7f82b84065f37f3bffeb12413f947f9388e4cac22c4621ce/sortedcontainers-2.4.0-py2.py3-none-any.whl",
+   "bytes": 29575,
+   "sha256": "a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0"
+  },
+  {
+   "name": "tornado",
+   "version": "6.6.2",
+   "file": "tornado-6.6.2-cp311-abi3-win_amd64.whl",
+   "path": "packages/f7/36/b803e8e9a05eeea529d3f9928c304dce55e11d5cd09f35ee9cea66c15717/tornado-6.6.2-cp311-abi3-win_amd64.whl",
+   "bytes": 543928,
+   "sha256": "a45c671e60d7332b5ee722f49b6ae30d343ffb371902b8b56f544676bf2fcaf5"
+  },
+  {
+   "name": "urllib3",
+   "version": "2.8.1",
+   "file": "urllib3-2.8.1-py3-none-any.whl",
+   "path": "packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl",
+   "bytes": 137362,
+   "sha256": "12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435"
+  },
+  {
+   "name": "Werkzeug",
+   "version": "3.1.9",
+   "file": "werkzeug-3.1.9-py3-none-any.whl",
+   "path": "packages/a1/38/df03f564f43cec2684823f3cccae1a652ee7face1cbaa76fb223096e64d7/werkzeug-3.1.9-py3-none-any.whl",
+   "bytes": 228700,
+   "sha256": "6392e50c78460ba618e5b21f08a71f59c99ce99cdc6cf6e3dd7e6ccca8754fab"
+  },
+  {
+   "name": "win32_setctime",
+   "version": "1.2.1",
+   "file": "win32_setctime-1.2.1-py3-none-any.whl",
+   "path": "packages/bd/df/5593480bc1e932eeae28e4fa182ab68174edd0d77409ced3b6491d02d1d5/win32_setctime-1.2.1-py3-none-any.whl",
+   "bytes": 4215,
+   "sha256": "a9edc685b35414bec69392c866ed82456ad125ac4a6a4b703ec1d8b462d4f477"
+  },
+  {
+   "name": "wsproto",
+   "version": "1.2.0",
+   "file": "wsproto-1.2.0-py3-none-any.whl",
+   "path": "packages/78/58/e860788190eba3bcce367f74d29c4675466ce8dddfba85f7827588416f01/wsproto-1.2.0-py3-none-any.whl",
+   "bytes": 24226,
+   "sha256": "b9acddd652b585d75b20477888c56642fdade28bdfd3579aa24a4d2c037dd736"
+  },
+  {
+   "name": "zstandard",
+   "version": "0.22.0",
+   "file": "zstandard-0.22.0-cp312-cp312-win_amd64.whl",
+   "path": "packages/b6/91/15feaf0d389f7d696ed0fbd75b51c6cbc04e9b8b474292a3bb2b5157e093/zstandard-0.22.0-cp312-cp312-win_amd64.whl",
+   "bytes": 511809,
+   "sha256": "de20a212ef3d00d609d0b22eb7cc798d5a69035e81839f549b538eff4105d01c"
+  }
+ ]
+}

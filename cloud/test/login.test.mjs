@@ -1,0 +1,290 @@
+// 在本机真实的 workerd + SQLite Durable Object 上跑，不连云端。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { webcrypto as crypto, randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+const ec = { name: "ECDSA", namedCurve: "P-256" };
+const pair = await crypto.subtle.generateKey(ec, true, ["sign", "verify"]);
+const KEY = randomBytes(32).toString("hex");
+const GROUP = "TESTGROUP_0000000001", BOT = randomBytes(32).toString("hex");
+const ORIGIN = "http://127.0.0.1";
+const SRC = fileURLToPath(new URL("../src", import.meta.url));
+const mf = new Miniflare(convertV4MiniflareOptions({
+  modulesRoot: SRC,
+  modules: [["ESModule", "worker.js"], ["ESModule", "board.js"], ["Text", "admin.html"]].map(([type, name]) => ({ type, path: join(SRC, name), contents: readFileSync(join(SRC, name), "utf8") })),
+  compatibilityDate: "2026-12-14",
+  durableObjects: { LEDGER: { className: "Ledger", useSQLite: true }, BOARD: { className: "Board", useSQLite: true } },
+  bindings: {
+    SIGNING_PKCS8: Buffer.from(await crypto.subtle.exportKey("pkcs8", pair.privateKey)).toString("base64"),
+    SUBJECT_PEPPER: randomBytes(32).toString("hex"),
+    ADMIN_KEY: KEY, PACK_SECRET: "11",
+    QQ_GROUP_OPENID: GROUP, QQ_BOT_INGRESS_KEY: BOT,
+  },
+}));
+test.after(() => mf.dispose());
+
+const post = (path, value, headers = {}) => mf.dispatchFetch(ORIGIN + path, {
+  method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
+});
+const admin = async (op, value = {}) => {
+  const r = await post("/admin/api/" + op, value, { Authorization: "Bearer " + KEY });
+  return { status: r.status, ...(await r.json()) };
+};
+const device = () => randomBytes(16).toString("hex");
+async function login(qq, dev = device(), ip = "198.51.100.1", version = "0.7.0") {
+  const nonce = device();
+  const r = await post("/v1/login", { qq, device: dev, nonce, version }, { "CF-Connecting-IP": ip });
+  assert.equal(r.status, 200);
+  const { body, signature } = await r.json();
+  assert.ok(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pair.publicKey, Buffer.from(signature, "hex"), Buffer.from(body)), "签名有效");
+  const v = JSON.parse(body);
+  assert.equal(v.nonce, nonce); assert.equal(v.device, dev); assert.equal(v.qq, qq);
+  return v;
+}
+
+test("加进名单就能登录，删掉就不能，再加回来资料还是同一份", async () => {
+  assert.equal((await login("10001")).status, "unknown");
+  assert.deepEqual((await admin("add", { text: "10001", note: "小明" })).added, ["10001"]);
+  const first = await login("10001");
+  assert.equal(first.status, "ok");
+  assert.match(first.subject, /^[0-9a-f]{64}$/);
+  assert.equal(first.lease, 600);
+  assert.equal((await admin("remove", { qq: "10001" })).ok, true);
+  const gone = await login("10001");
+  assert.deepEqual([gone.status, gone.subject, gone.lease], ["unknown", "", 0]);
+  await admin("add", { text: "10001" });
+  assert.equal((await login("10001")).subject, first.subject);
+});
+
+test("停用后不能登录，启用后恢复", async () => {
+  await admin("add", { text: "20002" });
+  const dev = device();
+  assert.equal((await login("20002", dev)).status, "ok");
+  await admin("set", { qq: "20002", enabled: false });
+  assert.equal((await login("20002", dev)).status, "disabled");
+  await admin("set", { qq: "20002", enabled: true });
+  assert.equal((await login("20002", dev)).status, "ok");
+});
+
+test("一次粘贴多个：去重、识别已有的、挑出不合格的", async () => {
+  const r = await admin("add", { text: "30001, 30002\n30003 30001\t012345 abc 123", note: " 群友 " });
+  assert.deepEqual(r.added, ["30001", "30002", "30003"]);
+  assert.deepEqual(r.invalid, ["012345", "abc", "123"]);
+  assert.deepEqual((await admin("add", { text: "30001 30009" })).existed, ["30001"]);
+  const { users } = await admin("list");
+  assert.equal(users.find(u => u.qq === "30002").note, "群友");
+});
+
+test("名单里能看到设备数、在线数和没添加的 QQ", async () => {
+  await admin("add", { text: "40001" });
+  const dev = device();
+  await login("40001", dev); await login("40001", dev); await login("40001");
+  await login("40404"); await login("40404");
+  let v = await admin("list");
+  const u = v.users.find(x => x.qq === "40001");
+  assert.deepEqual([u.devices, u.online, u.enabled], [2, 2, 1]);
+  assert.ok(u.lastLogin > 0);
+  assert.equal(v.refused.find(x => x.qq === "40404").tries, 2);
+  await admin("add", { text: "40404" });
+  v = await admin("list");
+  assert.ok(!v.refused.some(x => x.qq === "40404"));
+  assert.ok(v.log.some(l => l.action === "add" && l.qq === "40404"));
+});
+
+test("同一网络乱试太多次会被暂停，但名单里的人不受影响", async () => {
+  await admin("add", { text: "50001" });
+  const ip = "203.0.113.7";
+  for (let i = 0; i < 20; i++) assert.equal((await login(String(600000 + i), device(), ip)).status, "unknown");
+  assert.equal((await login("699999", device(), ip)).status, "locked");
+  assert.equal((await login("50001", device(), ip)).status, "ok");
+  assert.equal((await login("699998")).status, "unknown", "别的网络不受影响");
+});
+
+test("管理接口：没有密钥、错的密钥、别的网站都进不来", async () => {
+  assert.equal((await post("/admin/api/list", {})).status, 401);
+  assert.equal((await post("/admin/api/list", {}, { Authorization: "Bearer " + "0".repeat(64) })).status, 401);
+  assert.equal((await post("/admin/api/list", {}, { Authorization: "Bearer " + KEY, Origin: "https://evil.example" })).status, 403);
+});
+
+test("登录链接只能用一次，换来的浏览器会话可用、可退出", async () => {
+  const { code } = await admin("code");
+  const own = { Origin: ORIGIN };
+  const r = await post("/admin/api/enter", { code }, own);
+  assert.equal(r.status, 200);
+  const set = r.headers.get("set-cookie");
+  assert.match(set, /HttpOnly/); assert.match(set, /Secure/); assert.match(set, /SameSite=Strict/);
+  assert.equal((await post("/admin/api/enter", { code }, own)).status, 401);
+  const Cookie = set.split(";")[0];
+  assert.equal((await post("/admin/api/list", {}, { ...own, Cookie })).status, 200);
+  assert.equal((await post("/admin/api/list", {}, { Cookie })).status, 401, "没有 Origin 的 cookie 请求不认");
+  await post("/admin/api/leave", {}, { ...own, Cookie });
+  assert.equal((await post("/admin/api/list", {}, { ...own, Cookie })).status, 401);
+});
+
+test("格式不对的登录请求被拒绝；管理页能打开", async () => {
+  for (const bad of [{ qq: "123" }, { qq: "0123456" }, { qq: 10001 }, { qq: "1e9" }, {}])
+    assert.equal((await post("/v1/login", { device: device(), nonce: device(), ...bad })).status, 400);
+  assert.equal((await mf.dispatchFetch(ORIGIN + "/v1/login")).status, 404);
+  const page = await mf.dispatchFetch(ORIGIN + "/admin");
+  assert.equal(page.status, 200);
+  assert.ok(!(await page.text()).includes("{{nonce}}"));
+});
+
+test("脚本密钥只给登录成功的人，每个版本不同", async () => {
+  assert.equal((await login("70001")).key, "");
+  await admin("add", { text: "70001" });
+  const a = await login("70001"), b = await login("70001", device(), undefined, "1.0.0");
+  assert.match(a.key, /^[0-9a-f]{64}$/); assert.match(b.key, /^[0-9a-f]{64}$/);
+  assert.notEqual(a.key, b.key);
+  await admin("set", { qq: "70001", enabled: false });
+  assert.equal((await login("70001")).key, "");
+});
+
+test("设备数满了新电脑进不来，清空后可以；旧电脑不受影响", async () => {
+  await admin("add", { text: "80001" });
+  const devs = [device(), device(), device(), device(), device()];
+  for (const d of devs) assert.equal((await login("80001", d)).status, "ok");
+  const extra = device();
+  const no = await login("80001", extra);
+  assert.deepEqual([no.status, no.key], ["devices", ""]);
+  assert.equal((await login("80001", devs[0])).status, "ok");
+  await admin("forget", { qq: "80001" });
+  assert.equal((await login("80001", extra)).status, "ok");
+  assert.equal((await admin("rules", { devices: 0, min: "" })).devices, 0);
+  for (let i = 0; i < 5; i++) assert.equal((await login("80001")).status, "ok");
+  assert.equal((await admin("rules", { devices: -1, min: "" })).status, 400);
+});
+
+const digest = async b => Buffer.from(await crypto.subtle.digest("SHA-256", b)).toString("hex");
+/** 照 tools/seal.py 的格式做一个签过名的程序，再切块上传。skip 里的块不传 */
+async function build(version, size = 1000, skip = []) {
+  const body = randomBytes(size), inner = await digest(body);
+  const mark = Buffer.from(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, Buffer.from(`mahjongtech-app\n${version}\n${inner}`)));
+  const file = Buffer.concat([body, Buffer.from("MTSEAL1\0" + version.padEnd(16, "\0")), mark]), sha256 = await digest(file);
+  const put = n => admin("part", { sha: sha256, n, data: file.subarray(n * 900_000, (n + 1) * 900_000).toString("base64") });
+  for (let n = 0; n * 900_000 < file.length; n++) if (!skip.includes(n)) await put(n);
+  return { file, put, info: { version, sha256, inner, seal: mark.toString("hex"), bytes: file.length, notes: "说明 " + version } };
+}
+const boardNow = async () => JSON.parse((await (await mf.dispatchFetch(ORIGIN + "/v1/board")).json()).body);
+
+test("低于最低版本的要先更新", async () => {
+  await admin("add", { text: "90001" });
+  assert.equal((await admin("rules", { devices: 0, min: "0.10.0" })).status, 409, "还没有新版可更新时不能设");
+  await admin("build-add", (await build("0.10.0")).info);
+  assert.equal((await admin("build-publish", { version: "0.10.0", must: true })).ok, true);
+  assert.equal((await login("90001", device(), undefined, "0.9.9")).status, "outdated");
+  assert.equal((await login("90001", device(), undefined, "0.10.0")).status, "ok");
+  const v = (await admin("list")).versions;
+  assert.deepEqual(v.find(x => x.version === "0.10.0"), { version: "0.10.0", n: 1 });
+  // 停止发放时一起解除，不然没更新的人登不进来也更新不了
+  await admin("build-stop");
+  assert.equal((await admin("list")).rules.min, "");
+  assert.equal((await login("90001", device(), undefined, "0.9.9")).status, "ok");
+});
+
+test("补丁：上传后先存着，确认后才发放", async () => {
+  const a = await build("1.2.3", 2_100_000, [1]);
+  assert.equal((await admin("build-add", a.info)).error, "parts");
+  await a.put(1);
+  assert.equal((await admin("build-add", { ...a.info, seal: "0".repeat(128) })).error, "seal", "没签名的不收");
+  assert.equal((await admin("build-add", { ...a.info, version: "1.2.4" })).error, "seal", "版本号对不上签名的不收");
+  assert.equal((await admin("build-add", a.info)).ok, true);
+  assert.equal((await boardNow()).release, null, "没确认前用户看不到");
+  assert.equal((await admin("build-publish", { version: "9.9.9" })).status, 404);
+  assert.equal((await admin("build-publish", { version: "1.2.3" })).ok, true);
+  let b = await boardNow();
+  assert.deepEqual([b.release.version, b.release.notes, b.history[0].version], ["1.2.3", "说明 1.2.3", "1.2.3"]);
+  const r = await mf.dispatchFetch(ORIGIN + "/v1/app/" + a.info.sha256);
+  assert.equal(r.headers.get("content-length"), String(a.file.length));
+  assert.ok(a.file.equals(Buffer.from(await r.arrayBuffer())));
+  await admin("build-edit", { version: "1.2.3", notes: "改过" });
+  assert.equal((await boardNow()).release.notes, "改过");
+  assert.equal((await admin("build-add", (await build("1.2.3")).info)).error, "same", "发过的版本号不能换内容");
+  assert.equal((await admin("build-drop", { version: "1.2.3" })).status, 404, "正在发放的不能删");
+  // 下一个补丁发放后，上一个变成发过的，可以再发回去
+  const c = await build("1.3.0"); await admin("build-add", c.info);
+  await admin("build-publish", { version: "1.3.0", must: true });
+  const state = async () => Object.fromEntries((await admin("board")).builds.map(x => [x.version, x.state]));
+  assert.deepEqual([(await state())["1.3.0"], (await state())["1.2.3"]], ["live", "past"]);
+  await admin("build-publish", { version: "1.2.3" });
+  assert.equal((await admin("list")).rules.min, "", "发回旧版时解除更高的最低版本");
+  assert.equal((await mf.dispatchFetch(ORIGIN + "/v1/app/" + c.info.sha256)).status, 200);
+  assert.equal((await admin("build-drop", { version: "1.3.0" })).ok, true);
+  assert.equal((await mf.dispatchFetch(ORIGIN + "/v1/app/" + c.info.sha256)).status, 404);
+  await admin("build-stop");
+  assert.equal((await boardNow()).release, null);
+  assert.equal((await post("/admin/api/build-publish", { version: "1.2.3" })).status, 401);
+});
+
+const apply = async (qq, member, extra = {}, key = BOT) => {
+  const r = await post("/v1/qq-group/application", { group: GROUP, member: "member_" + String(member).padStart(16, "x"), qq, ...extra }, { Authorization: "Bearer " + key });
+  return { http: r.status, ...(await r.json()) };
+};
+test("群申请：提交后要通过才能登录，重复的号码和换号都不收", async () => {
+  assert.equal((await apply("7000001", "a")).status, "pending");
+  assert.equal((await login("7000001")).status, "unknown");
+  assert.equal((await apply("7000001", "b")).status, "exists");
+  assert.equal((await apply("7000002", "a")).status, "one_each");
+  const mine = (await admin("list")).applications.filter(a => a.qq === "7000001");
+  assert.equal(mine.length, 1);
+  assert.deepEqual((await admin("group-decision", { id: mine[0].id, decision: "approve" })).done, ["7000001"]);
+  assert.equal((await login("7000001")).status, "ok");
+  assert.equal((await admin("group-decision", { id: mine[0].id, decision: "approve" })).status, 404);
+  assert.equal((await apply("7000001", "c")).status, "exists");
+  assert.equal((await apply("7000002", "a")).status, "one_each");
+  await admin("remove", { qq: "7000001" });
+  assert.equal((await apply("7000001", "a")).status, "pending");
+});
+test("群申请：只收 5 到 12 位纯数字，别的群和错的密钥进不来", async () => {
+  for (const qq of ["1234", "1234567890123", "012345", "12345a", "12345 ", "12345\n", "１２３４５", "-12345", "1e5", "https://a.cn", "12345;DROP TABLE users", "12345' OR 1=1", "", null, 12345, ["12345"], { a: 1 }])
+    assert.equal((await apply(qq, "z")).http, 400, JSON.stringify(qq));
+  assert.equal((await apply("7100001", "z", { group: "OTHERGROUP_000000001" })).http, 400);
+  assert.equal((await apply("7100001", "z", { member: "1234567890123456789" })).http, 400);
+  assert.equal((await apply("7100001", "z", {}, "0".repeat(64))).http, 401);
+  assert.equal((await apply("7100001", "z", {}, KEY)).http, 401);
+  assert.equal((await post("/admin/api/list", {}, { Authorization: "Bearer " + BOT })).status, 401, "机器人的密钥进不了管理接口");
+});
+test("全部通过只处理传来的那几条；拒绝后一天内不能再申请；刷屏会被挡住", async () => {
+  for (let i = 0; i < 4; i++) await apply("720000" + i, "m" + i);
+  const ids = (await admin("list")).applications.filter(a => /^720000[0-2]$/.test(a.qq)).map(a => a.id);
+  await apply("7200009", "late");
+  assert.deepEqual((await admin("group-decision", { ids, decision: "approve" })).done.sort(), ["7200000", "7200001", "7200002"]);
+  const left = (await admin("list")).applications.map(a => a.qq);
+  assert.ok(left.includes("7200003") && left.includes("7200009"));
+  const bad = (await admin("list")).applications.find(a => a.qq === "7200003");
+  assert.deepEqual((await admin("group-decision", { ids: [bad.id], decision: "reject" })).done, ["7200003"]);
+  assert.equal((await apply("7200003", "m3")).status, "denied");
+  assert.equal((await admin("group-decision", { ids: ["x"], decision: "approve" })).status, 400);
+  let r; for (let i = 0; i < 6; i++) r = await apply("7200009", "spam");
+  assert.equal(r.http, 429);
+});
+
+test("支持作者：图片要先传上来，打开后用户才看得到", async () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+  const { sha } = await admin("image", { data: png.toString("base64") });
+  const page = { on: false, title: "支持作者", text: "谢谢\n大家", link: "", linkText: "", pics: [{ sha, label: "微信" }] };
+  assert.equal((await admin("support", { ...page, pics: [{ sha: "0".repeat(64), label: "" }] })).status, 409);
+  assert.equal((await admin("support", { ...page, link: "javascript:alert(1)" })).status, 400);
+  assert.equal((await admin("support", { ...page, on: true, text: "", pics: [] })).status, 400);
+  assert.equal((await admin("support", page)).status, 200);
+  assert.equal((await boardNow()).support, null);
+  assert.equal((await admin("board")).support.text, page.text);
+  assert.equal((await admin("support", { ...page, on: true })).status, 200);
+  const s = (await boardNow()).support;
+  assert.deepEqual([s.title, s.text, s.pics[0].label, s.on], ["支持作者", "谢谢\n大家", "微信", undefined]);
+  assert.equal((await mf.dispatchFetch(ORIGIN + "/v1/img/" + sha)).status, 200);
+});
+
+test("操作记录能取到最近 1000 条，改联系方式和翻译设置也会记下来", async () => {
+  await admin("settings", { contact: "QQ 1", group: "", adHint: "" });
+  assert.equal((await admin("translator", { models: ["@cf/meta/llama-3.3-70b-instruct-fp8-fast"] })).models.length, 1);
+  assert.equal((await admin("translator", { models: ["evil"] })).status, 400);
+  const { log } = await admin("log");
+  assert.ok(log.length > 2 && log.length <= 1000 && log[0].at >= log.at(-1).at);
+  assert.deepEqual(log.slice(0, 2).map(l => l.action), ["translator", "settings"]);
+  assert.equal((await mf.dispatchFetch(ORIGIN + "/admin/api/log", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 401);
+});

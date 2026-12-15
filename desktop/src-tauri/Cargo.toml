@@ -1,0 +1,25 @@
+[package]
+name = "mahjongtech-consumer"
+version = "1.1.0"
+description = "麻将科技"
+edition = "2021"
+rust-version = "1.80"
+
+[features]
+default = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+crc32fast = "1"
+serde_json = "1"
+sha2 = "=0.11.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+aes-gcm = "0.10.3"
+
+[profile.release]
+strip = true
+opt-level = "s"

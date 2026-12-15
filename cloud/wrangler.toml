@@ -1,0 +1,30 @@
+# 麻将科技登录服务。部署：.\deploy.ps1
+name = "mahjongtech-login"
+main = "src/worker.js"
+account_id = "cee89e9a52dea7f2d9642512e031d4c6"
+compatibility_date = "2026-12-14"
+workers_dev = true
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "LEDGER"
+class_name = "Ledger"
+
+[[durable_objects.bindings]]
+name = "BOARD"
+class_name = "Board"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Ledger"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Board"]
+
+# 新闻和公告的翻译，用免费额度；用完当天就只显示原文
+[ai]
+binding = "AI"
+
+# 密钥用 wrangler secret 保存，不写在这里：SIGNING_PKCS8、SUBJECT_PEPPER、ADMIN_KEY、PACK_SECRET；
+# 群机器人用的 QQ_GROUP_OPENID、QQ_BOT_INGRESS_KEY

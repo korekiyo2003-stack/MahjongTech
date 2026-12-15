@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-piece"
+description = "Enables the piece command without any pre-configured scope."
+commands.allow = ["piece"]
+
+[[permission]]
+identifier = "deny-piece"
+description = "Denies the piece command without any pre-configured scope."
+commands.deny = ["piece"]

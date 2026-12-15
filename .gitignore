@@ -1,0 +1,35 @@
+# Dependencies & build outputs
+node_modules/
+**/node_modules/
+target/
+**/target/
+dist/
+**/dist/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Secrets, local env, Wrangler & runtime caches
+.env
+.env.*
+.dev.vars
+.wrangler/
+**/.wrangler/
+*.pem
+*.key
+*.pfx
+*.p12
+login-service.json
+
+# Generated encrypted pack & legacy / publisher-only binaries
+desktop/src-tauri/runtime/app.bin
+admin/MahjongAdmin.exe
+release/旧版/
+
+# Backups & logs
+*.bak
+*.bak-*
+*.log
+.DS_Store
+Thumbs.db

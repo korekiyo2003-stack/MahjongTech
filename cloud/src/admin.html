@@ -1,0 +1,938 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>管理后端</title>
+<meta name="page" content="{{page}}">
+<link rel="icon" href="data:image/webp;base64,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">
+<meta name="theme-color" content="#1a1d29">
+<style nonce="{{nonce}}">
+:root{--bg:#1a1d29;--panel:#222635;--line:#343a4f;--ink:#e4e7f2;--dim:#9aa3bd;--accent:#6366f1;--accent-ink:#f3f3ff;--ok:#5fd0a5;--warn:#e7b566;--bad:#f08d86}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI Variable","Microsoft YaHei UI","PingFang SC",sans-serif}
+body::before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(60% 45% at 12% 0%,#6366f133,transparent 70%),radial-gradient(50% 40% at 95% 8%,#38bdf822,transparent 70%),radial-gradient(#ffffff12 1px,transparent 1.4px) 0 0/22px 22px}
+#app{display:grid;grid-template-columns:216px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) 38px;height:100vh}
+aside{grid-row:1/4;display:flex;flex-direction:column;gap:4px;padding:16px 12px 14px;background:#151823cc;border-right:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:11px;padding:0 6px 18px}.brand>*{pointer-events:none}.brand b{display:block;font-size:17px;line-height:1.3;font-weight:650}.brand span{font-size:12px;color:var(--dim)}
+aside .foot{margin-top:auto;display:grid;gap:8px;font-size:12.5px;color:var(--dim);padding:0 8px}
+#newPage{width:100%;background:#1f3a35;border-color:#2f6457;color:var(--ok)}
+#page{overflow:auto;padding:4px 24px 40px;scrollbar-gutter:stable}#page>div{max-width:1120px;margin:0 auto}
+*{scrollbar-width:thin;scrollbar-color:#414962 transparent}
+#win{position:fixed;top:0;right:0;z-index:30;display:flex}#win button{width:46px;height:36px;padding:0;border:0;border-radius:0;background:transparent;display:grid;place-items:center;color:var(--dim)}
+#win button:hover{background:#ffffff14;color:var(--ink)}#win button:last-child:hover{background:#e5484d;color:#fff}#win svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.1}
+.shell #app header{padding-right:152px}.shell #gate{margin-top:20vh}
+#nowApp{margin-top:12px}.ver{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline}.ver strong{font-size:30px;line-height:1.2;font-weight:650;font-variant-numeric:tabular-nums}
+.notes{margin:10px 0 0;padding:10px 14px;background:#181b26;border:1px solid #2c3145;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}
+.spread{display:grid;gap:8px;margin-top:14px}.spread>div{display:grid;grid-template-columns:74px 1fr 60px;gap:12px;align-items:center;font-size:13.5px;font-variant-numeric:tabular-nums}
+.spread i{display:block;height:8px;border-radius:9px;background:#4b5474;min-width:4px}.spread i.new{background:linear-gradient(90deg,#34d399,#5fd0a5)}.spread u{display:block;background:#181b26;border-radius:9px;text-decoration:none}
+.two-col{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}.two-col section{height:100%;margin:0}.two-col{margin-bottom:16px}
+.found{display:flex;align-items:center;gap:12px;padding:10px 14px;margin-top:10px;border:1px solid #2f6457;background:#1c2f2e;border-radius:10px;font-size:14px}.found button{margin-left:auto}
+.meter{height:8px;border-radius:9px;background:#181b26;overflow:hidden;margin-top:12px}.meter i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.pack{padding:14px 4px;border-bottom:1px solid #2c3145}.pack:last-child{border-bottom:0}.pack .top{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}.pack .top b{font-size:17px;font-variant-numeric:tabular-nums}.pack .act{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pack textarea{margin-top:10px;min-height:72px}.tag.wait{background:#3d3524;color:var(--warn)}.tag.old{background:#2d3347;color:var(--dim)}
+.mark{width:44px;height:44px;flex:none;border-radius:13px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.stat{background:linear-gradient(160deg,#2a2f42,#20243299);border:1px solid var(--line);border-radius:14px;padding:13px 16px}
+.stat b{display:block;font-size:26px;line-height:1.25;font-weight:650;font-variant-numeric:tabular-nums}.stat span{font-size:13px;color:var(--dim)}
+.stat.hot{border-color:#e7b56688;cursor:pointer}.stat.hot b{color:var(--warn)}.stat.live b{color:var(--ok)}
+.who{display:flex;align-items:center;gap:11px}
+.face{position:relative;width:36px;height:36px;flex:none;border-radius:50%;display:grid;place-items:center;font-size:13px;font-weight:600;color:#fff;background:linear-gradient(135deg,#6366f1,#38bdf8);user-select:none}
+.face img{position:absolute;inset:0;width:100%;height:100%;border-radius:50%;object-fit:cover}
+.face i{position:absolute;right:-1px;bottom:-1px;width:11px;height:11px;border-radius:50%;background:#6b7390;border:2px solid var(--panel)}.face i.on{background:#34d399}.face.off{filter:grayscale(1);opacity:.6}
+#users tbody tr{transition:background .15s}#users tbody tr:hover{background:#ffffff08}
+#bar{display:flex;align-items:center;gap:6px 18px;height:38px;padding:0 18px;background:#181b26e8;border-top:1px solid var(--line);backdrop-filter:blur(10px);font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden}
+#bar .end{margin-left:auto;display:flex;align-items:center;gap:18px}
+#bar .dot::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:#34d399;box-shadow:0 0 7px #34d399}
+#bar .dot.warn::before{background:var(--warn);box-shadow:0 0 7px var(--warn)}#bar .dot.bad::before{background:var(--bad);box-shadow:0 0 7px var(--bad)}
+.desk{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:22px;align-items:start}
+.view{position:sticky;top:14px}.view h3{margin:14px 0 8px;font-size:13px;font-weight:500;color:var(--dim)}
+.banner{position:relative;height:224px;border-radius:14px;overflow:hidden;background:radial-gradient(90% 130% at 0 0,#fbbf2455,transparent 62%),#222635;border:1px solid var(--line)}
+.banner img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.banner .shade{position:absolute;inset:0;background:linear-gradient(to top,#080a12f2 8%,#080a1299 42%,transparent 78%)}
+.banner .cap{position:absolute;left:12px;top:10px;background:#0008;border-radius:8px;padding:2px 9px;font-size:12px;font-weight:600;color:#fff}
+.banner .words{position:absolute;inset:auto 16px 14px;color:#fff}.banner .words b{display:block;font-size:18px;line-height:1.35;overflow-wrap:anywhere}
+.banner .words p{margin:5px 0 0;font-size:13px;line-height:1.6;color:#ffffffd0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.banner .kind{display:inline-block;font-size:12px;border-radius:99px;padding:1px 9px;margin-bottom:6px;background:#0a0c14aa}
+.drop{border:1.5px dashed #4b5474;border-radius:12px;padding:16px;text-align:center;color:var(--dim);font-size:14px;transition:.15s;cursor:pointer;background:#181b2699}
+.drop:hover,.drop.over{border-color:#8f92ff;background:#6366f11f;color:var(--ink)}.drop b{display:block;color:var(--ink);font-weight:600;margin-bottom:2px}
+.urlrow{display:flex;gap:8px;margin-top:8px}.urlrow input{flex:1}
+.crop canvas{width:100%;border-radius:10px;display:block;cursor:grab;touch-action:none;background:#000}.crop canvas:active{cursor:grabbing}
+.crop .two{margin-top:10px}.crop input[type=range]{flex:1;min-width:120px;padding:0;height:24px;accent-color:var(--accent)}
+.seg{display:inline-flex;background:#181b26;border:1px solid #414962;border-radius:9px;padding:3px}.seg button{border:0;background:transparent;padding:4px 11px;color:var(--dim)}.seg button.on{background:var(--accent);color:#fff}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:14px 24px 12px}header>:not(button){pointer-events:none}header button{padding:6px 12px;font-size:14px}
+h1{font-size:20px;font-weight:650;margin:0 6px 0 0}
+h2{font-size:16px;font-weight:600;margin:0}
+#count{color:var(--dim)}
+.push{margin-left:auto}
+section{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin-bottom:16px;box-shadow:0 1px 0 #ffffff0d inset,0 14px 34px -24px #000}
+button,input,textarea{font:inherit;color:inherit}
+button{background:#2d3347;border:1px solid #414962;border-radius:8px;padding:7px 13px;cursor:pointer;white-space:nowrap}
+button:hover:enabled{background:#384059}
+button:disabled{opacity:.55;cursor:default}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+button.main:hover:enabled{background:#5558e0}
+button.bad{color:var(--bad)}
+button.arm,button.arm:hover:enabled{background:#8f3a3a;border-color:#a94848;color:#fde9e7}
+input,textarea{background:#181b26;border:1px solid #414962;border-radius:8px;padding:8px 11px;width:100%}
+textarea{resize:vertical;min-height:44px;display:block}
+:is(button,input,textarea):focus-visible{outline:2px solid #8f92ff;outline-offset:2px}
+::placeholder{color:#7a839e}
+form{display:grid;grid-template-columns:1fr 220px auto;gap:10px;align-items:start;margin-top:12px}
+form button{height:44px}form input{height:44px}
+.bar{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.bar input{width:230px;margin-left:auto}
+table{width:100%;border-collapse:collapse}
+th{font-weight:500;color:var(--dim);font-size:13px;text-align:left;padding:6px 10px;border-bottom:1px solid var(--line)}
+td{padding:8px 10px;border-bottom:1px solid #2c3145;vertical-align:middle}
+tr:last-child td{border-bottom:0}
+td.qq{font-variant-numeric:tabular-nums;font-size:16px;user-select:all}
+td.act{text-align:right;white-space:nowrap}td.act button{margin-left:6px}
+td input{background:transparent;border-color:transparent;padding:5px 8px}
+td input:hover{border-color:#414962}td input:focus{background:#181b26;border-color:#414962}
+.tag{display:inline-block;border-radius:99px;padding:2px 10px;font-size:13px;background:#2b3a3b;color:var(--ok)}
+.tag.off{background:#3d3230;color:var(--warn)}
+.dim{color:var(--dim)}
+.empty{color:var(--dim);padding:14px 4px}
+#say{position:fixed;z-index:9;left:50%;bottom:52px;transform:translateX(-50%);background:#2f3650;border:1px solid #4a5374;border-radius:10px;padding:10px 18px;max-width:min(90vw,640px);box-shadow:0 8px 30px #0008}
+#say.bad{background:#4a2d30;border-color:#7a4548}
+#gate{max-width:460px;margin:14vh auto 0}
+#gate p{color:var(--dim)}
+details summary{cursor:pointer;font-weight:600;font-size:16px}
+#log{font-size:14px}
+.guide{margin:0 auto 14px!important;color:var(--dim);font-size:14px}.bar select{padding:7px 10px}.bar input+select,.bar select+select{margin-left:0}
+nav i.calm{background:#3a4260;color:var(--dim)}
+.more{margin-top:8px;padding:10px 12px;background:#181b26;border:1px solid #2c3145;border-radius:10px;font-size:13.5px;overflow-wrap:anywhere}.more div{margin:2px 0}
+.trial{display:grid;gap:8px;margin-top:12px}
+#log div{display:grid;grid-template-columns:150px 120px 130px 1fr;gap:10px;padding:7px 10px;border-bottom:1px solid #2c3145}#log div:last-child{border-bottom:0}
+nav{display:grid;gap:3px}
+nav button{display:flex;align-items:center;gap:11px;width:100%;text-align:left;padding:10px 12px;background:transparent;border-color:transparent;border-radius:11px;color:var(--dim)}
+nav button:hover:enabled{color:var(--ink);background:#ffffff0a}nav svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+nav button[aria-selected=true]{background:linear-gradient(90deg,#6366f13d,#6366f114);border-color:#6366f155;color:var(--ink);font-weight:600}nav button[aria-selected=true] svg{color:#a5a8ff}
+nav i{margin-left:auto;min-width:20px;padding:0 6px;border-radius:99px;background:#e7b566;color:#2a2110;font:600 12px/20px "Segoe UI Variable",sans-serif;text-align:center}
+.pics{display:grid;gap:8px;margin-top:8px}.pics>div{display:grid;grid-template-columns:56px 1fr auto auto;gap:8px;align-items:center}.pics img{width:56px;height:56px;object-fit:contain;background:#fff;border-radius:8px}
+.sup h3{margin:10px 0 6px;font-size:17px}.sup p{margin:0 0 12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.7;color:var(--dim)}.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-bottom:12px}.shots figure{margin:0;text-align:center;font-size:13px;color:var(--dim)}.shots img{width:100%;max-height:240px;object-fit:contain;background:#fff;border-radius:10px}.shots figcaption{margin-top:4px}
+.edit{display:grid;grid-template-columns:124px 1fr;gap:10px 12px;margin-top:14px;align-items:center}
+.edit>label{color:var(--dim);font-size:14px}.edit textarea{min-height:110px}
+.edit input,.edit select{height:40px}.edit .two{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.edit .two>*{width:auto}
+select{font:inherit;color:inherit;background:#181b26;border:1px solid #414962;border-radius:8px;padding:8px 11px}
+input[type=checkbox]{width:18px;height:18px;padding:0;accent-color:var(--accent);vertical-align:-3px}
+.item{display:grid;grid-template-columns:132px 1fr auto;gap:14px;align-items:center;padding:12px 4px;border-bottom:1px solid #2c3145}
+.item:last-child{border-bottom:0}.item img,.item .noimg{width:132px;height:62px;border-radius:8px;object-fit:cover;background:#181b26;display:block}
+.item .noimg{display:grid;place-items:center;color:var(--dim);font-size:13px}.item b{font-weight:600}.item .act{display:flex;gap:6px}
+.item.plain{grid-template-columns:1fr auto}.item.off b,.item.off .dim{opacity:.55}
+.linkbtn{display:inline-block;padding:7px 14px;border:1px solid var(--line);border-radius:8px;color:inherit;text-decoration:none;font-size:14px}
+.line{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
+@media(max-width:960px){.desk{grid-template-columns:1fr}.view{position:static}}
+@media(max-width:1000px){.two-col{grid-template-columns:1fr}}
+@media(max-width:780px){
+  #app{display:block;height:auto}aside{position:sticky;top:0;z-index:6;padding:10px 10px 8px;background:#151823f2;border:0;border-bottom:1px solid var(--line)}.brand{padding:0 4px 8px}.brand .mark{width:32px;height:32px}.brand span,aside .foot{display:none}
+  nav{display:flex;overflow-x:auto}nav button{width:auto;padding:8px 12px}#page{overflow:visible;padding:0 12px 30px}header{padding:12px}
+  .shell .brand{margin-right:140px}.shell #app header{padding-right:12px}
+}
+@media(max-width:720px){
+  .stats{grid-template-columns:1fr 1fr}#bar .wide{display:none}
+  .edit{grid-template-columns:1fr}.item{grid-template-columns:1fr}
+  form{grid-template-columns:1fr}.bar{flex-wrap:wrap}.bar input{width:100%;margin:0}.push{margin-left:0}
+  #users thead,#refused thead,#applies thead{display:none}
+  #users tr,#refused tr,#applies tr{display:grid;grid-template-columns:1fr auto;border-bottom:1px solid var(--line);padding:8px 0}
+  #users td,#refused td,#applies td{border:0;padding:4px 6px}#users td.note,#users td.act,#refused td.act,#applies td.act{grid-column:1/-1}td.act{text-align:left}td.act button{margin:0 6px 0 0}
+  td input{border-color:#414962}#log div{grid-template-columns:1fr 1fr}
+}
+</style>
+</head>
+<body>
+<div id="win" hidden></div>
+<main id="gate" hidden>
+  <section>
+    <h1>管理后端</h1>
+    <p id="why">请在电脑上双击桌面的「管理后端」打开。</p>
+    <p id="gatePhone">手机上使用：先在电脑上打开管理后端，点右上角「手机登录链接」，把链接发到手机打开。</p>
+    <button id="again" class="main" type="button" hidden>重新登录</button>
+  </section>
+</main>
+<div id="app" hidden>
+  <aside>
+    <div class="brand" data-tauri-drag-region><img class="mark" alt="" src="data:image/webp;base64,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"><div><b>管理后端</b><span>Q群592911491</span></div></div>
+    <nav id="tabs" role="tablist" aria-label="页面">
+      <button type="button" role="tab" data-tab="people"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.600 3.200-5.500 6.500-5.500s5.900 1.900 6.500 5.500M16 4.800a3.500 3.500 0 0 1 0 6.400M18 14.800c2 .8 3.200 2.600 3.500 5.200"/></svg>用户<i id="nPeople" hidden></i></button>
+      <button type="button" role="tab" data-tab="refused"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/></svg>被拒登录<i id="nRefused" class="calm" hidden></i></button>
+      <button type="button" role="tab" data-tab="app"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4.500-4.500M12 15l-4.500-4.500M4 17v2.500A1.500 1.500 0 0 0 5.500 21h13a1.500 1.500 0 0 0 1.500-1.500V17"/></svg>软件更新<i id="nApp" hidden></i></button>
+      <button type="button" role="tab" data-tab="notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4h3l7 4V6l-7 4H4ZM17.500 9a4 4 0 0 1 0 6"/></svg>公告</button>
+      <button type="button" role="tab" data-tab="ad"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="m4 16 5-5 4 4 3-3 4.500 4.500"/><circle cx="15.500" cy="9" r="1.300"/></svg>广告位</button>
+      <button type="button" role="tab" data-tab="models"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.500v9L12 21l-8-4.500v-9L12 3ZM4 7.500l8 4.500 8-4.500M12 12v9"/></svg>免费模型</button>
+      <button type="button" role="tab" data-tab="support"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7.500-4.600-7.500-10A4.200 4.200 0 0 1 12 7.500 4.200 4.200 0 0 1 19.500 10c0 5.400-7.500 10-7.500 10Z"/></svg>支持作者</button>
+      <button type="button" role="tab" data-tab="news"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h13v14H5.500A1.500 1.500 0 0 1 4 17.500V5ZM17 9h3v8.500a1.500 1.500 0 0 1-3 0M7.500 9h6M7.500 12.500h6M7.500 16h3.500"/></svg>新闻</button>
+      <button type="button" role="tab" data-tab="log"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.500"/><path d="M12 7v5.300l3.500 2"/></svg>操作记录</button>
+    </nav>
+    <div class="foot"><button id="newPage" type="button" hidden>后台有新版，点这里刷新</button></div>
+  </aside>
+  <header data-tauri-drag-region>
+    <h1 id="title">用户</h1><span id="count"></span>
+    <button id="refresh" class="push" type="button">刷新</button>
+    <button id="export" type="button">导出名单</button>
+    <button id="phone" type="button">手机登录链接</button>
+    <button id="leave" type="button">退出登录</button>
+  </header>
+  <div id="page">
+  <div id="guide" class="guide"></div>
+  <div id="tab-notice" hidden>
+    <section><div class="bar"><h2 id="noticeHead"></h2></div><div id="noticeForm"></div></section>
+    <section><div class="bar"><h2>已发布的公告</h2><input id="noticeFind" class="find" type="search" placeholder="筛选标题或正文" aria-label="筛选标题或正文"><select id="noticeState" aria-label="状态"><option value="">全部</option><option>显示中</option><option>未显示</option><option>已到期</option></select></div><div id="notices"></div></section>
+  </div>
+  <div id="tab-ad" hidden>
+    <section><div class="bar"><h2 id="adHead"></h2><span class="dim">一次拖进多张图，会各存成一条不显示的草稿</span></div><div id="adForm"></div></section>
+    <section><div class="bar"><h2>已有的广告</h2><input id="adFind" class="find" type="search" placeholder="筛选标题或正文" aria-label="筛选标题或正文"><select id="adState" aria-label="状态"><option value="">全部</option><option>显示中</option><option>未显示</option><option>已到期</option></select></div><div id="ads"></div></section>
+    <section><h2>联系方式和招租说明</h2><div id="fixed"></div></section>
+  </div>
+  <div id="tab-models" hidden>
+    <section><div class="bar"><h2 id="modelHead">发布免费模型</h2></div><div id="modelForm"></div></section>
+    <section><div class="bar"><h2>已发布的模型</h2><input id="modelFind" class="find" type="search" placeholder="筛选名称、说明或许可" aria-label="筛选名称、说明或许可"><select id="modelState" aria-label="状态"><option value="">全部</option><option>显示中</option><option>未显示</option><option>已到期</option></select></div><div id="models"></div></section>
+  </div>
+  <div id="tab-support" hidden>
+    <section><div class="bar"><h2>支持作者页面</h2><span id="supState" class="tag"></span></div><div id="supForm"></div></section>
+  </div>
+  <div id="tab-app" hidden>
+    <div class="two-col">
+      <section><h2>正在发放</h2><div id="nowApp"></div></section>
+      <section><h2>上传补丁</h2><div id="appForm"></div></section>
+    </div>
+    <section><h2>所有补丁</h2><div id="packs"></div></section>
+    <section><h2>登录限制</h2><div id="rules"></div></section>
+  </div>
+  <div id="tab-news" hidden>
+    <section><div class="bar"><h2>新闻来源</h2><button id="fetchNews" class="push" type="button">立即更新</button></div><div id="sources"></div></section>
+    <section><div class="bar"><h2>最近的新闻</h2><input id="newsFind" class="find" type="search" placeholder="筛选标题或来源" aria-label="筛选标题或来源"><select id="newsState" aria-label="状态"><option value="">全部</option><option value="on">显示中</option><option value="off">已隐藏</option><option value="raw">还没翻译</option></select></div><div id="newsList"></div></section>
+    <section><div class="bar"><h2>翻译</h2><span id="trState" class="tag"></span></div><div id="trForm"></div></section>
+  </div>
+  <div id="tab-people">
+  <div class="stats" id="stats"></div>
+  <section>
+    <h2>添加 QQ 号</h2>
+    <form id="add">
+      <textarea id="text" rows="1" placeholder="QQ 号，多个用空格、逗号或换行隔开" aria-label="QQ 号" autofocus></textarea>
+      <input id="note" maxlength="100" placeholder="备注（可不填）" aria-label="备注">
+      <button class="main" type="submit">添加</button>
+    </form>
+  </section>
+  <section id="applySec">
+    <div class="bar"><h2>群里的申请</h2><span class="dim" id="applyNote"></span><span class="push" id="applyAll"></span></div>
+    <table id="applies"><thead><tr><th>QQ 号</th><th>申请时间</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="applyNone" class="empty">没有等待通过的申请。群友在群里 @机器人 发自己的 QQ 号，就会出现在这里。</div>
+  </section>
+  <section>
+    <div class="bar"><h2>已添加的用户</h2><input id="find" class="find" type="search" placeholder="搜索 QQ 号或备注" aria-label="搜索"></div>
+    <table id="users"><thead><tr><th>QQ 号</th><th>备注</th><th>状态</th><th>设备</th><th>最近使用</th><th></th></tr></thead><tbody></tbody></table>
+    <div id="none" class="empty"></div>
+  </section>
+  </div>
+  <div id="tab-refused" hidden>
+    <section>
+      <div class="bar"><h2>尝试登录但还没添加</h2><input id="refusedFind" class="find" type="search" placeholder="筛选 QQ 号或地区" aria-label="筛选 QQ 号或地区"></div>
+      <table id="refused"><thead><tr><th>QQ 号</th><th>次数</th><th>地区</th><th>最近一次</th><th></th></tr></thead><tbody></tbody></table>
+      <div id="refusedNone" class="empty"></div>
+    </section>
+  </div>
+  <div id="tab-log" hidden>
+    <section><div class="bar"><h2>最近 1000 条</h2><input id="logFind" class="find" type="search" placeholder="筛选 QQ 号或详情" aria-label="筛选 QQ 号或详情"><select id="logKind" aria-label="操作"><option value="">全部操作</option></select></div><div id="log"></div></section>
+  </div>
+  </div>
+  <div id="bar"><span id="barServer" class="dot">已连接</span><span id="barNews" class="wide"></span><span class="end"><span id="barTr" class="wide"></span><span id="barOnline"></span><span id="barTime"></span></span></div>
+</div>
+<div id="say" role="status" hidden></div>
+<script nonce="{{nonce}}">
+let tab = "people", deck = null;
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+let data = null, sayTimer, loading = 0, working = 0, leaveBy = 0, packing = false;
+
+// 在桌面软件里打开时，窗口没有系统标题栏，右上角的按钮在这里画；还能直接读本机刚打好的包。
+const native = window.__TAURI_INTERNALS__;
+const ask = (cmd, args) => native.invoke(cmd, args);
+if (native) {
+  document.body.classList.add("shell");
+  const draw = (name, label, path) => { const b = el("button", { type: "button", tabIndex: -1, title: label, innerHTML: '<svg viewBox="0 0 12 12"><path d="' + path + '"/></svg>' }); b.setAttribute("aria-label", label); b.onclick = () => ask("plugin:window|" + name, { label: "main" }); return b; };
+  $("win").replaceChildren(draw("minimize", "最小化", "M1.5 6h9"), draw("toggle_maximize", "最大化或还原", "M1.5 1.500h9v9h-9z"), draw("close", "关闭", "m2 2 8 8M10 2l-8 8"));
+  $("win").lastChild.onclick = () => {
+    // 正在传补丁或保存时先拦一下，再点一次才关
+    if ((packing || working) && Date.now() > leaveBy) { leaveBy = Date.now() + 4000; say(packing ? "补丁还没传完，等它传完再关。一定要现在关，就再点一次关闭" : "上一步还没做完，请稍等。一定要现在关，就再点一次关闭", true); return; }
+    ask("plugin:window|close", { label: "main" });
+  };
+  $("win").hidden = false; $("gatePhone").hidden = true; $("again").hidden = false;
+  $("again").onclick = e => run(e.target, () => ask("sign_in").catch(x => { throw new Error(String(x)); }));
+}
+
+const REASON = { signed_out: "登录已失效，请重新打开管理后端。", code: "这个登录链接已经用过或过期了。", bad_input: "内容不正确，请检查后重试。", grab: "这个链接取不到图片。有的网站不让别处取，可以先把图片存下来再拖进来。", min_high: "最低版本不能比正在提供的版本高，否则大家登不进来也更新不了。请先发放新版。", parts: "文件没有传完整，请重新上传。", seal: "这个程序没有签名，或者签名和版本号对不上。请用 build.ps1 编出来的文件。", same: "这个版本号已经发给别人过，内容不能再换。请改大版本号重新打包。", no_build: "这个补丁已经不在了，或者正在发放，已刷新。", no_apply: "这些申请已经处理过了，已刷新。", no_post: "这一条已经不在了，已刷新。", no_user: "这个 QQ 号已经不在名单里，已刷新。", translator: "翻译服务没有回应，或者模型名字不对。请换一个模型再试。", unavailable: "服务暂时不可用，请稍后再试。" };
+function say(text, bad) {
+  $("say").textContent = text; $("say").className = bad ? "bad" : ""; $("say").hidden = false;
+  clearTimeout(sayTimer); sayTimer = setTimeout(() => { $("say").hidden = true; }, bad ? 7000 : 4000);
+}
+async function call(op, args = {}) {
+  let r;
+  try { r = await fetch("/admin/api/" + op, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) }); }
+  catch { linked = false; drawBar(); throw new Error("连不上服务器，请检查网络。"); }
+  linked = true;
+  const v = await r.json().catch(() => ({}));
+  if (r.ok) return v;
+  if (r.status === 401) gate(REASON[v.error]);
+  throw new Error(REASON[v.error] ?? "操作失败（" + (v.error ?? r.status) + "）");
+}
+function gate(why) { $("app").hidden = true; $("gate").hidden = false; if (why) $("why").textContent = why; }
+
+const pad = n => String(n).padStart(2, "0");
+function when(ms) {
+  if (!ms) return "还没登录过";
+  const gap = data.now - ms, d = new Date(ms);
+  if (gap < 60e3) return "刚刚";
+  if (gap < 3600e3) return Math.floor(gap / 60e3) + " 分钟前";
+  if (gap < 86400e3) return Math.floor(gap / 3600e3) + " 小时前";
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+}
+const full = ms => { if (!ms) return "—"; const d = new Date(ms); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()); };
+const stamp = ms => { const d = new Date(ms); return pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()); };
+
+async function run(button, work) {
+  if (button) button.disabled = true;
+  working++;
+  try { await work(); } catch (e) { say(e.message, true); }
+  finally { working--; if (button?.isConnected) button.disabled = false; }
+}
+async function load() {
+  const turn = ++loading, next = await call("list");
+  if (turn !== loading) return;
+  data = next; heard = Date.now();
+  $("gate").hidden = true; $("app").hidden = false;
+  draw(); drawStats(); drawBar(); $("newPage").hidden = !data.page || data.page === document.querySelector("meta[name=page]").content;
+  if (!deck) loadBoard().catch(() => {});
+}
+// 删除要点两下：第一下变成「确定删除」，4 秒不点就还原。
+function confirmButton(label, sure, act) {
+  const b = el("button", { type: "button", className: "bad", textContent: label });
+  let timer;
+  b.onclick = () => {
+    if (b.classList.contains("arm")) { clearTimeout(timer); run(b, act); return; }
+    b.classList.add("arm"); b.textContent = sure;
+    timer = setTimeout(() => { b.classList.remove("arm"); b.textContent = label; }, 4000);
+  };
+  return b;
+}
+// 头像由腾讯按 QQ 号公开提供；取不到时显示号码末两位
+function face(qq, on, enabled = true) {
+  const img = el("img", { alt: "", loading: "lazy", referrerPolicy: "no-referrer", src: "https://q1.qlogo.cn/g?b=qq&nk=" + qq + "&s=100" });
+  img.onerror = () => img.remove();
+  const n = el("span", { className: "face" + (enabled ? "" : " off") }, qq.slice(-2), img);
+  if (on !== undefined) n.append(el("i", { className: on ? "on" : "" }));
+  return n;
+}
+const whoCell = (...a) => el("div", { className: "who" }, face(...a), el("span", { textContent: a[0] }));
+function drawStats() {
+  const day = data.users.filter(u => u.lastLogin > data.now - 86400e3).length, off = data.users.filter(u => !u.enabled).length, online = data.users.filter(u => u.online).length;
+  const tile = (n, text, cls = "") => el("div", { className: "stat " + cls }, el("b", { textContent: n }), el("span", { textContent: text }));
+  const waiting = data.applications.length;
+  document.title = (waiting ? "(" + waiting + ") " : "") + "管理后端";
+  const wait = tile(waiting, "等待通过", waiting ? "hot" : "");
+  wait.onclick = () => { openTab("people"); $("applySec").scrollIntoView({ behavior: "smooth", block: "center" }); };
+  $("stats").replaceChildren(tile(data.users.length, off ? "用户，其中停用 " + off : "用户"), tile(online, "现在在线", online ? "live" : ""), tile(day, "24 小时内用过"), wait);
+  $("nPeople").hidden = !waiting; $("nPeople").textContent = waiting;
+}
+let heard = 0, linked = true;
+function drawBar() {
+  if (!data || $("app").hidden) return;
+  $("barServer").className = "dot" + (linked ? "" : " bad"); $("barServer").textContent = linked ? "登录服务正常" : "连不上登录服务";
+  const n = data.users.filter(u => u.online).length;
+  $("barOnline").textContent = n ? n + " 人在线" : "没有人在线";
+  const s = Math.round((Date.now() - heard) / 1000);
+  $("barTime").textContent = s < 5 ? "刚刚更新" : s < 60 ? s + " 秒前更新" : Math.floor(s / 60) + " 分钟前更新";
+  if (!deck) return;
+  $("barNews").textContent = "新闻更新于 " + (deck.refreshed ? stamp(deck.refreshed) : "—");
+  const t = deck.translator;
+  $("barTr").className = "wide dot" + (t?.error ? " warn" : ""); $("barTr").textContent = t?.error ? "翻译暂停，先显示原文" : deck.pending ? "待翻译 " + deck.pending + " 条" : "翻译已完成"; $("barTr").title = t?.error ?? "";
+}
+setInterval(drawBar, 5000);
+function userRow(u) {
+  const note = el("input", { value: u.note, maxLength: 100, placeholder: "加备注" });
+  note.setAttribute("aria-label", u.qq + " 的备注");
+  note.onkeydown = e => { if (e.key === "Enter") note.blur(); if (e.key === "Escape") { note.value = u.note; note.blur(); } };
+  note.onchange = () => run(null, async () => { await call("set", { qq: u.qq, note: note.value }); u.note = note.value.trim(); say("备注已保存"); });
+  const flip = async () => {
+    await call("set", { qq: u.qq, enabled: !u.enabled });
+    say(u.qq + (u.enabled ? " 已停用，正在使用的最多 10 分钟内退出" : " 已启用")); await load();
+  };
+  const toggle = u.enabled ? confirmButton("停用", "确定停用", flip) : el("button", { type: "button", textContent: "启用" });
+  if (u.enabled) toggle.className = ""; else toggle.onclick = () => run(toggle, flip);
+  const remove = confirmButton("删除", "确定删除", async () => { await call("remove", { qq: u.qq }); say(u.qq + " 已删除，正在使用的最多 10 分钟内退出"); await load(); });
+  const clear = confirmButton("清空设备", "确定清空", async () => { await call("forget", { qq: u.qq }); say(u.qq + " 的设备记录已清空，换了电脑可以重新登录"); await load(); });
+  clear.className = ""; clear.hidden = !u.devices;
+  const devices = u.devices ? u.devices + " 台" + (u.online ? "，" + u.online + " 台在线" : "") : "—";
+  return el("tr", {},
+    el("td", { className: "qq" }, whoCell(u.qq, u.online > 0, u.enabled)), el("td", { className: "note" }, note),
+    el("td", {}, el("span", { className: u.enabled ? "tag" : "tag off", textContent: u.enabled ? "可登录" : "已停用" })),
+    el("td", { className: u.online ? "" : "dim", textContent: devices }), el("td", { className: "dim", textContent: when(u.lastLogin), title: "最近使用 " + full(u.lastLogin) + "\n添加于 " + full(u.created) }),
+    el("td", { className: "act" }, clear, toggle, remove));
+}
+function draw() {
+  const key = $("find").value.trim().toLowerCase();
+  const shown = data.users.filter(u => !key || u.qq.includes(key) || u.note.toLowerCase().includes(key));
+  count();
+  $("users").tBodies[0].replaceChildren(...shown.map(userRow));
+  $("users").hidden = !shown.length;
+  $("none").hidden = !!shown.length;
+  $("none").textContent = data.users.length ? "没有符合的用户。" : "名单还是空的。在上面输入 QQ 号添加，对方马上就能登录。";
+  const list = data.applications, decide = (button, ids, decision, text) => run(button, async () => {
+    try { const r = await call("group-decision", { ids, decision }); say(text(r.done)); } finally { await load(); }
+  });
+  const passed = done => done.length === 1 ? done[0] + " 已通过，现在可以登录" : "已通过 " + done.length + " 个，现在可以登录";
+  $("applies").hidden = !list.length; $("applyNone").hidden = !!list.length;
+  $("applyNote").textContent = list.length ? list.length + " 个等待通过，7 天没处理会自动失效" : "";
+  const all = confirmButton("全部通过", "确定通过 " + list.length + " 个", () => decide(null, list.map(a => a.id), "approve", passed));
+  all.className = "main"; all.id = "passAll";
+  $("applyAll").replaceChildren(...(list.length ? [all] : []));
+  $("applies").tBodies[0].replaceChildren(...list.map(a => {
+    const yes = el("button", { type: "button", className: "main", textContent: "通过" }), no = el("button", { type: "button", textContent: "拒绝" });
+    yes.onclick = () => decide(yes, [a.id], "approve", passed);
+    no.onclick = () => decide(no, [a.id], "reject", () => a.qq + " 已拒绝，一天内不能再申请");
+    return el("tr", {}, el("td", { className: "qq" }, whoCell(a.qq)), el("td", { className: "dim", textContent: when(a.created) }), el("td", { className: "act" }, yes, no));
+  }));
+  drawRefused(); drawLog();
+}
+const has = (id, ...texts) => { const key = $(id).value.trim().toLowerCase(); return !key || texts.some(t => String(t ?? "").toLowerCase().includes(key)); };
+function drawRefused() {
+  const all = data.refused, list = all.filter(r => has("refusedFind", r.qq, r.place));
+  $("nRefused").hidden = !all.length; $("nRefused").textContent = all.length;
+  $("refused").hidden = !list.length; $("refusedNone").hidden = !!list.length;
+  $("refusedNone").textContent = all.length ? "没有符合的记录。" : "没有被拒的登录。不在名单里的 QQ 号尝试登录后，会出现在这里。";
+  $("refused").tBodies[0].replaceChildren(...list.map(r => {
+    const add = el("button", { type: "button", className: "main", textContent: "添加" });
+    add.onclick = () => run(add, async () => { await call("add", { text: r.qq }); say(r.qq + " 已添加，现在可以登录"); await load(); });
+    const skip = el("button", { type: "button", textContent: "忽略" });
+    skip.onclick = () => run(skip, async () => { await call("dismiss", { qq: r.qq }); await load(); });
+    return el("tr", {}, el("td", { className: "qq" }, whoCell(r.qq)), el("td", { className: "dim", textContent: r.tries + " 次" }), el("td", { className: "dim", textContent: r.place || "—" }),
+      el("td", { className: "dim", textContent: when(r.last), title: full(r.last) }), el("td", { className: "act" }, add, skip));
+  }));
+}
+const ACTION = { add: "添加", pass: "通过申请", reject: "拒绝申请", remove: "删除", enable: "启用", disable: "停用", note: "改备注", login: "新设备登录", post: "发布", unpost: "删除发布", forget: "清空设备", devices: "设备数已满", rules: "改登录限制", support: "改支持作者", settings: "改联系方式", hide: "隐藏新闻", show: "恢复新闻", translator: "改翻译设置", release: "软件更新" };
+$("logKind").append(...Object.entries(ACTION).map(([value, textContent]) => el("option", { value, textContent })));
+let history1000 = null;
+async function loadLog() { history1000 = (await call("log")).log; drawLog(); }
+function drawLog() {
+  if (tab !== "log") return;
+  const all = history1000 ?? data.log, kind = $("logKind").value, list = all.filter(l => (!kind || l.action === kind) && has("logFind", l.qq, l.detail, ACTION[l.action] ?? l.action));
+  $("log").replaceChildren(...(list.length ? list.map(l => el("div", {}, el("span", { className: "dim", textContent: full(l.at) }),
+    el("span", { textContent: ACTION[l.action] ?? l.action }), el("span", { textContent: l.qq }), el("span", { className: "dim", textContent: l.detail }))) : [el("p", { className: "empty", textContent: all.length ? "没有符合的记录。" : "还没有记录。" })]));
+}
+$("refusedFind").oninput = drawRefused; $("logFind").oninput = $("logKind").onchange = drawLog;
+
+$("add").onsubmit = e => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) { $("text").focus(); return; }
+  run(e.submitter, async () => {
+    const r = await call("add", { text, note: $("note").value });
+    const parts = [];
+    if (r.added.length) parts.push("已添加 " + (r.added.length === 1 ? r.added[0] : r.added.length + " 个") + "，现在可以登录");
+    if (r.existed.length) parts.push(r.existed.join("、") + " 已经在名单里");
+    if (r.invalid.length) parts.push("不是 QQ 号，没有添加：" + r.invalid.join("、"));
+    say(parts.join("；"), !r.added.length);
+    // 不合格的留在输入框里方便改。
+    $("text").value = r.invalid.join(" ");
+    if (!r.invalid.length) $("note").value = "";
+    await load();
+    $("text").focus();
+  });
+};
+$("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("add").requestSubmit(); } };
+$("find").oninput = draw;
+const onBoard = () => !["people", "refused", "log"].includes(tab);
+$("refresh").onclick = () => run($("refresh"), async () => { await load(); if (tab === "log") await loadLog(); else if (onBoard()) await loadBoard(); });
+// F5 刷新资料而不是整页重开，没保存的内容不会丢；Ctrl+F 跳到这一页的筛选框
+window.addEventListener("keydown", e => {
+  if ($("app").hidden) return;
+  if (e.key === "F5" && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); if (!$("refresh").disabled) $("refresh").click(); }
+  if (e.key.toLowerCase() === "f" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) { const box = document.querySelector("#tab-" + tab + " .find"); if (box) { e.preventDefault(); box.focus(); box.select(); } }
+});
+$("leave").onclick = e => run(e.target, async () => { await call("leave"); data = deck = null; $("app").replaceChildren(); document.title = "管理后端"; gate("已退出，窗口里的资料也清掉了。"); });
+$("phone").onclick = e => run(e.target, async () => {
+  const { code } = await call("code");
+  await navigator.clipboard.writeText(location.origin + "/admin#" + code);
+  say("链接已复制，10 分钟内有效，只能打开一次。不要发给别人。");
+});
+$("export").onclick = () => {
+  const cell = s => '"' + String(s).replace(/^[\s\p{Cf}]*[=+\-@]|^[\t\r\n]/u, "'$&").replaceAll('"', '""') + '"';
+  const rows = [["QQ号", "备注", "状态", "添加时间", "最近使用"], ...data.users.map(u => [u.qq, u.note, u.enabled ? "可登录" : "已停用", new Date(u.created).toLocaleString("zh-CN"), u.lastLogin ? new Date(u.lastLogin).toLocaleString("zh-CN") : ""])];
+  const url = URL.createObjectURL(new Blob(["﻿" + rows.map(r => r.map(cell).join(",")).join("\r\n")], { type: "text/csv" }));
+  const d = new Date();
+  el("a", { href: url, download: "麻将科技用户-" + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + "-" + pad(d.getHours()) + pad(d.getMinutes()) + ".csv" }).click();
+  say("完整名单 " + data.users.length + " 人已存到「下载」文件夹，里面有 QQ 号，请妥善保管");
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+// 每分钟更新一次；正在改备注或确认删除时不打断。
+setInterval(() => {
+  if (!data || document.hidden || $("app").hidden || document.querySelector(".arm") || document.activeElement?.closest("#users")) return;
+  load().catch(() => {});
+}, 60e3);
+
+// ---------- 公告、广告位、免费模型、新闻 ----------
+const NAMES = { people: "用户", app: "软件更新", notice: "公告", ad: "广告位", models: "免费模型", support: "支持作者", news: "新闻", refused: "被拒登录", log: "操作记录" };
+const GUIDE = {
+  people: "添加、停用和导出能登录的 QQ 号，处理群里的申请。",
+  refused: "不在名单里的 QQ 号尝试登录的记录。确认是谁以后再添加。",
+  app: "上传打好的消费端，确认发放后大家才会收到。",
+  notice: "消费端首页的公告，可以设类型、置顶、图片、链接和到期日期。",
+  ad: "消费端首页的广告位。没有广告时显示招租说明和联系方式。",
+  models: "给大家下载的模型。这里只填下载地址和校验信息，模型文件不上传。",
+  support: "消费端的「支持作者」页面，填文字、放图片。",
+  news: "自动收集的新闻：看来源是否正常，隐藏不合适的，换翻译模型。",
+  log: "名单、登录、发布和更新的操作记录，新的在前。",
+};
+function count() { $("count").textContent = tab === "people" && data ? "共 " + data.users.length + " 人" : ""; $("count").className = "dim"; }
+for (const b of $("tabs").children) b.onclick = () => openTab(b.dataset.tab);
+function openTab(name) {
+  tab = name;
+  for (const b of $("tabs").children) { b.setAttribute("aria-selected", b.dataset.tab === name); $("tab-" + b.dataset.tab).hidden = b.dataset.tab !== name; }
+  $("title").textContent = NAMES[name]; $("export").hidden = name !== "people"; $("page").scrollTop = 0; count();
+  $("guide").textContent = GUIDE[name];
+  if (name === "log") { if (data) drawLog(); run(null, loadLog); } else if (onBoard()) run(null, loadBoard);
+}
+async function loadBoard() { deck = await call("board"); drawBoard(); drawBar(); }
+
+const LEVELS = [["info", "公告"], ["update", "更新"], ["warn", "注意"]];
+const pick = (list, value) => { const s = el("select"); s.append(...list.map(([v, t]) => el("option", { value: v, textContent: t }))); s.value = value; return s; };
+const tick = (text, checked) => { const box = el("input", { type: "checkbox", checked }); return [box, el("label", {}, box, " " + text)]; };
+const dayOf = ms => { if (!ms) return ""; const d = new Date(ms); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); };
+const untilOf = v => v ? new Date(v + "T23:59:59").getTime() : 0;
+function rows(...list) {
+  const box = el("div", { className: "edit" });
+  for (const [name, node] of list) { const id = "f" + Math.random().toString(36).slice(2); const first = node.matches?.("input,textarea,select") ? node : null; if (first) first.id = id; box.append(el("label", { textContent: name, htmlFor: id }), node); }
+  return box;
+}
+// ---------- 图片：拖进来、粘贴、选文件或填链接；裁成首页横幅的比例，压缩后再上传 ----------
+const WIDE = 1600, HIGH = 800;
+function openImage(file) {
+  return new Promise((done, bad) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); img.naturalWidth ? done(img) : bad(new Error("这张图片没有尺寸，请换一张。")); };
+    img.onerror = () => { URL.revokeObjectURL(url); bad(new Error("打不开这张图片，请换 JPG、PNG、WebP 或 GIF。苹果手机的 HEIC 照片要先转成 JPG。")); };
+    img.src = url;
+  });
+}
+/** 画成横幅：fill 裁剪铺满，whole 完整显示、四周用模糊的原图垫底 */
+function paint(c, img, v) {
+  const g = c.getContext("2d"), W = c.width, H = c.height, iw = img.naturalWidth, ih = img.naturalHeight;
+  const cover = Math.max(W / iw, H / ih);
+  g.fillStyle = "#12141d"; g.fillRect(0, 0, W, H);
+  if (v.whole) {
+    g.save(); g.filter = "blur(" + W / 45 + "px) brightness(.55)"; g.drawImage(img, (W - iw * cover * 1.15) / 2, (H - ih * cover * 1.15) / 2, iw * cover * 1.15, ih * cover * 1.15); g.restore();
+  }
+  const k = (v.whole ? Math.min(W / iw, H / ih) : cover) * v.zoom, w = iw * k, h = ih * k;
+  const roomX = Math.abs(w - W) / 2, roomY = Math.abs(h - H) / 2;
+  g.imageSmoothingQuality = "high";
+  g.drawImage(img, (W - w) / 2 + v.x * roomX, (H - h) / 2 + v.y * roomY, w, h);
+  return { roomX, roomY, sx: w > W ? 1 : -1, sy: h > H ? 1 : -1 };
+}
+async function send(canvas) {
+  for (let quality = .9; quality > .3; quality -= .1) {
+    const blob = await new Promise(done => canvas.toBlob(done, "image/webp", quality));
+    if (!blob || blob.size > 900_000) continue;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let text = ""; for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return (await call("image", { data: btoa(text) })).sha;
+  }
+  throw new Error("这张图片压缩后还是太大，请换一张。");
+}
+const frame = () => el("canvas", { width: WIDE, height: HIGH });
+async function grab(url) {
+  const r = await call("grab", { url });
+  return new File([Uint8Array.from(atob(r.data), c => c.charCodeAt(0))], "image", { type: r.type });
+}
+const current = {}; // 公告和广告各自的图片区，粘贴时用
+function imagePart(kind, start, changed) {
+  let sha = start, img = null, v = { whole: false, zoom: 1, x: 0, y: 0 }, dirty = false;
+  const file = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
+  const drop = el("div", { className: "drop", tabIndex: 0 }, el("b", { textContent: "拖图片到这里，或点这里选择" }), "也可以直接按 Ctrl+V 粘贴截图。一次多张会批量存成广告草稿");
+  const url = el("input", { placeholder: "图片链接 https://" }), take = el("button", { type: "button", textContent: "导入链接" });
+  const canvas = frame(), zoom = el("input", { type: "range", min: 1, max: 3, step: .01, value: 1 }); zoom.setAttribute("aria-label", "放大");
+  const fill = el("button", { type: "button", textContent: "裁剪铺满" }), whole = el("button", { type: "button", textContent: "完整显示" });
+  const seg = el("div", { className: "seg" }, fill, whole), off = el("button", { type: "button", className: "bad", textContent: "去掉图片" });
+  const tools = el("div", { className: "two" }, seg, zoom), crop = el("div", { className: "crop" }, canvas, tools, el("div", { className: "two" }, off));
+  const preview = () => { try { changed(img ? canvas.toDataURL("image/webp", .7) : sha ? "/v1/img/" + sha : ""); } catch { changed(""); } };
+  let late;
+  const draw = () => {
+    crop.hidden = !img && !sha; canvas.hidden = tools.hidden = !img;
+    fill.className = v.whole ? "" : "on"; whole.className = v.whole ? "on" : "";
+    if (img) paint(canvas, img, v);
+    clearTimeout(late); late = setTimeout(preview, 60);
+  };
+  const use = async f => { img = await openImage(f); v = { whole: img.naturalWidth / img.naturalHeight < 1.2, zoom: 1, x: 0, y: 0 }; zoom.value = 1; dirty = true; draw(); };
+  const many = async list => {
+    const pics = [...list].filter(f => f.type.startsWith("image/"));
+    if (!pics.length) throw new Error("没有找到图片。");
+    if (pics.length === 1) return use(pics[0]);
+    let n = 0; const failed = [];
+    for (const f of pics.slice(0, 20)) {
+      say("正在导入 " + (n + failed.length + 1) + " / " + pics.length);
+      try {
+        const one = await openImage(f), c = frame(); paint(c, one, { whole: one.naturalWidth / one.naturalHeight < 1.2, zoom: 1, x: 0, y: 0 });
+        await call("post", { kind: "ad", title: (f.name.replace(/\.[^.]+$/, "") || "广告").slice(0, 120), image: await send(c), enabled: false }); n++;
+      } catch (e) { failed.push(f.name + "：" + e.message); }
+    }
+    await loadBoard(); openTab("ad");
+    say("已存成 " + n + " 条广告草稿，在「已有的广告」里改好标题和链接再显示" + (failed.length ? "。没导入：" + failed.join("；") : ""), !!failed.length);
+  };
+  file.onchange = () => { const l = [...file.files]; file.value = ""; if (l.length) run(null, () => many(l)); };
+  drop.onclick = () => file.click(); drop.onkeydown = e => { if (e.key === "Enter") file.click(); };
+  for (const t of ["dragenter", "dragover"]) drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); });
+  for (const t of ["dragleave", "drop"]) drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); });
+  const fromUrl = async u => { say("正在取图片"); await use(await grab(u)); say("图片已导入"); };
+  drop.addEventListener("drop", e => {
+    const link = e.dataTransfer.getData("text/uri-list");
+    if (e.dataTransfer.files.length) run(null, () => many(e.dataTransfer.files)); else if (link) run(null, () => fromUrl(link.split("\n")[0].trim()));
+  });
+  take.onclick = () => run(take, async () => { const u = url.value.trim(); if (!/^https:\/\//.test(u)) throw new Error("图片链接要以 https:// 开头。"); await fromUrl(u); url.value = ""; });
+  url.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); take.click(); } };
+  fill.onclick = () => { v = { ...v, whole: false, x: 0, y: 0 }; draw(); }; whole.onclick = () => { v = { ...v, whole: true, x: 0, y: 0 }; draw(); };
+  zoom.oninput = () => { v.zoom = Number(zoom.value); draw(); };
+  canvas.onpointerdown = e => {
+    canvas.setPointerCapture(e.pointerId);
+    const from = { X: e.clientX, Y: e.clientY, ...v }, k = canvas.width / canvas.clientWidth, room = paint(canvas, img, v), keep = n => Math.max(-1, Math.min(1, n));
+    canvas.onpointermove = m => { if (room.roomX > 1) v.x = keep(from.x + (m.clientX - from.X) * k / room.roomX); if (room.roomY > 1) v.y = keep(from.y + (m.clientY - from.Y) * k / room.roomY); draw(); };
+    canvas.onpointerup = canvas.onpointercancel = () => { canvas.onpointermove = null; };
+  };
+  off.onclick = () => { img = null; sha = ""; dirty = false; draw(); };
+  draw();
+  const node = el("div", {}, drop, file, el("div", { className: "urlrow" }, url, take), crop); crop.style.marginTop = "10px";
+  current[kind] = { many: l => run(null, () => many(l)), alive: () => node.isConnected };
+  return { node, save: async () => { if (dirty && img) { say("正在上传图片"); sha = await send(canvas); dirty = false; } return sha; } };
+}
+document.addEventListener("paste", e => {
+  if (tab === "support") { const pics = [...(e.clipboardData?.files ?? [])].filter(f => f.type.startsWith("image/")); if (pics.length) { e.preventDefault(); $("supForm").take?.(pics); } return; }
+  const pics = [...(e.clipboardData?.files ?? [])].filter(f => f.type.startsWith("image/"));
+  if (pics.length && current[tab]?.alive()) { e.preventDefault(); current[tab].many(pics); }
+});
+// 拖到页面别处时不要让浏览器打开那张图
+for (const t of ["dragover", "drop"]) window.addEventListener(t, e => e.preventDefault());
+function postForm(p) {
+  const ad = p.kind === "ad", blank = () => postForm({ kind: p.kind });
+  const level = pick(LEVELS, p.level ?? "info"), title = el("input", { value: p.title ?? "", maxLength: 120 }), text = el("textarea", { value: p.text ?? "", maxLength: 4000 });
+  const link = el("input", { value: p.link ?? "", placeholder: "https://（可不填）", maxLength: 600 }), until = el("input", { type: "date", value: dayOf(p.until) });
+  const [pin, pinBox] = tick("置顶", !!p.rank), [on, onBox] = tick("立即显示", p.enabled !== false);
+  // 右边照消费端首页横幅的样子显示
+  const pic = el("img", { alt: "" }), shade = el("div", { className: "shade" }), cap = el("span", { className: "kind" }), big = el("b"), small = el("p");
+  const banner = el("div", { className: "banner" }, pic, shade, el("span", { className: "cap", textContent: "公告与广告" }), el("div", { className: "words" }, cap, big, small));
+  const words = () => { cap.textContent = ad ? "广告位" : LEVELS.find(l => l[0] === level.value)[1]; big.textContent = title.value || "标题"; small.textContent = text.value; };
+  const image = imagePart(p.kind, p.image ?? "", src => { pic.hidden = shade.hidden = !src; if (src) pic.src = src; });
+  for (const n of [level, title, text]) n.oninput = words; words();
+  const send = el("button", { type: "button", className: "main", textContent: p.id ? "保存修改" : "发布" });
+  send.onclick = () => run(send, async () => {
+    if (!title.value.trim()) { title.focus(); throw new Error("请填标题。"); }
+    if (link.value.trim() && !/^https:\/\//.test(link.value.trim())) { link.focus(); throw new Error("链接要以 https:// 开头。"); }
+    await call("post", { id: p.id, kind: p.kind, level: level.value, title: title.value, text: text.value, link: link.value, image: await image.save(), until: untilOf(until.value), pin: pin.checked, enabled: on.checked });
+    say(on.checked ? "已发布，消费者打开或刷新首页就能看到" : "已保存，暂不显示"); blank(); await loadBoard();
+  });
+  const acts = el("div", { className: "two" }, send);
+  if (p.id) { const stop = el("button", { type: "button", textContent: "取消修改" }); stop.onclick = blank; acts.append(stop); }
+  $(p.kind + "Head").textContent = p.id ? "修改「" + p.title + "」" : ad ? "新建广告" : "新建公告";
+  $(p.kind + "Form").replaceChildren(el("div", { className: "desk" }, rows([ad ? "显示" : "类型", el("div", { className: "two" }, ...(ad ? [] : [level]), pinBox, onBox)], ["标题", title], ["正文", text], ["图片", image.node], ["链接", link], ["到期日期", el("div", { className: "two" }, until, el("span", { className: "dim", textContent: "不填就一直显示" }))], ["", acts]), el("div", { className: "view" }, el("h3", { textContent: "消费端首页的样子" }), banner)));
+}
+/** 大文件分段算 SHA-256，不用整个读进内存 */
+async function hashFile(f, tell) {
+  if (f.size < 64e6) return hash(await f.arrayBuffer());
+  const K = new Uint32Array(64), H = new Uint32Array(8), W = new Uint32Array(64);
+  for (let n = 2, i = 0; i < 64; n++) { let prime = true; for (let d = 2; d * d <= n; d++) if (n % d === 0) { prime = false; break; } if (prime) { if (i < 8) H[i] = (Math.sqrt(n) % 1) * 2 ** 32; K[i++] = (Math.cbrt(n) % 1) * 2 ** 32; } }
+  const eat = v => {
+    for (let at = 0; at < v.byteLength; at += 64) {
+      for (let i = 0; i < 16; i++) W[i] = v.getUint32(at + i * 4);
+      for (let i = 16; i < 64; i++) { const x = W[i - 15], y = W[i - 2]; W[i] = W[i - 16] + W[i - 7] + ((x >>> 7 | x << 25) ^ (x >>> 18 | x << 14) ^ x >>> 3) + ((y >>> 17 | y << 15) ^ (y >>> 19 | y << 13) ^ y >>> 10); }
+      let a = H[0] | 0, b = H[1] | 0, c = H[2] | 0, d = H[3] | 0, e = H[4] | 0, g = H[5] | 0, h = H[6] | 0, j = H[7] | 0;
+      for (let i = 0; i < 64; i++) {
+        const s = j + ((e >>> 6 | e << 26) ^ (e >>> 11 | e << 21) ^ (e >>> 25 | e << 7)) + (e & g ^ ~e & h) + K[i] + W[i] | 0;
+        const t = ((a >>> 2 | a << 30) ^ (a >>> 13 | a << 19) ^ (a >>> 22 | a << 10)) + (a & b ^ a & c ^ b & c) | 0;
+        j = h; h = g; g = e; e = d + s | 0; d = c; c = b; b = a; a = s + t | 0;
+      }
+      H[0] += a; H[1] += b; H[2] += c; H[3] += d; H[4] += e; H[5] += g; H[6] += h; H[7] += j;
+    }
+  };
+  const STEP = 16 * 1024 * 1024;
+  for (let at = 0; at < f.size; at += STEP) {
+    let b = await f.slice(at, at + STEP).arrayBuffer();
+    if (at + STEP >= f.size) { // 最后一段补 0x80、零和总位数
+      const end = new Uint8Array(Math.ceil((b.byteLength + 9) / 64) * 64); end.set(new Uint8Array(b)); end[b.byteLength] = 0x80;
+      const v = new DataView(end.buffer); v.setUint32(end.length - 8, Math.floor(f.size / 2 ** 29)); v.setUint32(end.length - 4, f.size * 8 % 2 ** 32); b = end.buffer;
+    }
+    eat(new DataView(b)); tell(Math.min(100, Math.round((at + STEP) / f.size * 100)));
+    await new Promise(next => setTimeout(next));
+  }
+  return [...H].map(x => x.toString(16).padStart(8, "0")).join("");
+}
+function modelForm(p = {}) {
+  const f = (k, hint = "") => el("input", { value: p[k] ?? "", placeholder: hint });
+  const title = f("title", "例如 Mortal-S42"), version = f("version"), file = f("file", "保存的文件名，例如 mortal-s42.onnx"), sha = f("sha256", "64 位 SHA-256"), bytes = f("bytes", "文件字节数"), license = f("license", "例如 Apache-2.0"), link = f("link", "https://（项目主页，可不填）");
+  const urls = el("textarea", { value: (p.urls ?? []).join("\n"), placeholder: "下载地址，一行一个，最多 4 个，按顺序尝试" }), text = el("textarea", { value: p.text ?? "" });
+  const players = pick([["4", "四人麻将"], ["3", "三人麻将"]], String(p.players ?? 4)), use = pick([["file", "只提供下载"], ["review", "可用于牌谱复盘"]], p.use ?? "file");
+  const [on, onBox] = tick("立即显示", p.enabled !== false);
+  const local = el("input", { type: "file" });
+  local.onchange = () => local.files[0] && run(null, async () => {
+    const v = local.files[0]; if (!v.size || v.size >= 4e9) throw new Error("文件是空的，或者超过 4 GB。");
+    send.disabled = true;
+    try { sha.value = await hashFile(v, n => say("正在计算 " + n + "%")); } finally { send.disabled = false; }
+    bytes.value = v.size; if (!file.value) file.value = v.name.replace(/[^A-Za-z0-9._-]/g, "-"); say("已填好 SHA-256、字节数和文件名。文件没有上传，请把它放到下载地址上");
+  });
+  const send = el("button", { type: "button", className: "main", textContent: p.id ? "保存修改" : "发布" });
+  send.onclick = () => run(send, async () => {
+    if (!title.value.trim() || !urls.value.trim() || !/^[0-9a-f]{64}$/i.test(sha.value.trim()) || !(Number(bytes.value) > 0) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(file.value.trim())) throw new Error("名称、下载地址、文件名、SHA-256 和字节数都要填对。");
+    const from = urls.value.trim().split(/\s+/);
+    if (from.length > 4 || from.some(u => !/^https:\/\/[^\s"<>]+$/.test(u))) throw new Error("下载地址要以 https:// 开头，最多 4 个。");
+    if (file.value.includes("..")) throw new Error("文件名里不能有两个连着的点。");
+    await call("post", { id: p.id, kind: "model", title: title.value, text: text.value, link: link.value, urls: urls.value, sha256: sha.value.trim(), bytes: Number(bytes.value), file: file.value.trim(), version: version.value, players: Number(players.value), license: license.value, use: use.value, enabled: on.checked });
+    say("已发布，消费者刷新后就能下载"); modelForm(); await loadBoard();
+  });
+  const acts = el("div", { className: "two" }, send);
+  if (p.id) { const stop = el("button", { type: "button", textContent: "取消修改" }); stop.onclick = () => modelForm(); acts.append(stop); }
+  $("modelHead").textContent = p.id ? "修改「" + p.title + "」" : "发布免费模型";
+  $("modelForm").replaceChildren(rows(["名称", title], ["版本", version], ["类型", el("div", { className: "two" }, players, use, onBox)], ["说明", text], ["下载地址", urls], ["从文件填写", el("div", { className: "two" }, local, el("span", { className: "dim", textContent: "选本机的模型文件，自动算出下面三项" }))], ["文件名", file], ["SHA-256", sha], ["字节数", bytes], ["许可", license], ["主页", link], ["", acts]));
+}
+const stateOf = p => !p.enabled ? "未显示" : p.until && p.until < deck.now ? "已到期" : "显示中";
+function postRow(p, edit) {
+  const change = el("button", { type: "button", textContent: "修改" });
+  change.onclick = () => { edit(p); $("page").scrollTo({ top: 0, behavior: "smooth" }), window.scrollTo({ top: 0 }); };
+  const drop = confirmButton("删除", "确定删除", async () => { await call("unpost", { id: p.id, title: p.title }); say("已删除"); await loadBoard(); });
+  const flip = el("button", { type: "button", textContent: p.enabled ? "隐藏" : "显示" });
+  flip.onclick = () => run(flip, async () => { await call("post", { ...p, urls: (p.urls ?? []).join("\n"), pin: !!p.rank, enabled: !p.enabled }); say(p.enabled ? "已隐藏，消费端刷新后就看不到" : "已显示"); await loadBoard(); });
+  const state = stateOf(p);
+  const info = p.kind === "model" ? [p.version, p.players === 3 ? "三人" : "四人", (p.bytes / 1048576).toFixed(1) + " MB", p.license, p.use === "review" ? "可用于复盘" : "只供下载"] : [p.kind === "notice" ? LEVELS.find(l => l[0] === p.level)?.[1] + (p.rank ? " · 置顶" : "") : "", p.until ? dayOf(p.until) + " 到期" : "", p.link];
+  const row = el("div", { className: "item" + (p.kind === "model" ? " plain" : "") + (state === "显示中" ? "" : " off") });
+  if (p.kind !== "model") row.append(p.image ? el("img", { src: "/v1/img/" + p.image, alt: "" }) : el("div", { className: "noimg", textContent: "没有图片" }));
+  row.append(el("div", {}, el("b", { textContent: p.title + " " }), el("span", { className: state === "显示中" ? "tag" : "tag off", textContent: state }), el("div", { className: "line", textContent: [...info, stamp(p.updated) + " 修改"].filter(Boolean).join(" · ") }), el("div", { className: "line", textContent: (p.text ?? "").slice(0, 140) })), el("div", { className: "act" }, flip, change, drop));
+  return row;
+}
+function drawBoard() {
+  const fill = (id, list, none) => $(id).replaceChildren(...(list.length ? list : [el("div", { className: "empty", textContent: none })]));
+  const of = k => deck.posts.filter(p => p.kind === k), seen = k => of(k).filter(p => has(k + "Find", p.title, p.text, p.license, p.version) && (!$(k + "State").value || $(k + "State").value === stateOf(p)));
+  fill("notices", seen("notice").map(p => postRow(p, postForm)), of("notice").length ? "没有符合的公告。" : "还没有公告。");
+  fill("ads", seen("ad").map(p => postRow(p, postForm)), of("ad").length ? "没有符合的广告。" : "还没有广告，消费端首页会显示「广告位招租」和下面的联系方式。");
+  fill("models", seen("model").map(p => postRow(p, modelForm)), of("model").length ? "没有符合的模型。" : "还没有模型。");
+  for (const kind of ["notice", "ad"]) if (!$(kind + "Form").hasChildNodes()) postForm({ kind });
+  if (!$("modelForm").hasChildNodes()) modelForm();
+  if (!$("supForm").hasChildNodes()) supportForm();
+  if (!$("fixed").contains(document.activeElement)) {
+    const contact = el("input", { value: deck.settings.contact ?? "", maxLength: 120, placeholder: "例如 QQ 123456" }), group = el("input", { value: deck.settings.group ?? "", maxLength: 120, placeholder: "例如 QQ 群 123456" }), hint = el("input", { value: deck.settings.adHint ?? "", maxLength: 200, placeholder: "例如 这个位置可以放你的广告" });
+    const save = el("button", { type: "button", className: "main", textContent: "保存" });
+    save.onclick = () => run(save, async () => { await call("settings", { contact: contact.value, group: group.value, adHint: hint.value }); say("已保存，消费端刷新后就能看到"); });
+    $("fixed").replaceChildren(rows(["广告联系方式", contact], ["招租说明", hint], ["用户群", group], ["", el("div", { className: "two" }, save)]));
+  }
+  fill("sources", deck.sources.map(s => el("div", { className: "item plain" }, el("div", {}, el("b", { textContent: s.name }), el("div", { className: "line", textContent: s.ok ? "最近成功 " + stamp(s.ok) + "，" + s.count + " 条" : "还没有内容" })), el("span", { className: s.error ? "tag off" : "tag", textContent: s.error ? "上次失败：" + s.error.slice(0, 60) : s.ok ? "正常" : "等待更新" }))), "");
+  drawNews(); drawTranslator(); drawApp();
+}
+// ---------- 支持作者：文字加几张图，图片整张保存不裁剪，收款码缩小后也要扫得出来 ----------
+async function sendWhole(file) {
+  const img = await openImage(file), k = Math.min(1, 1200 / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = el("canvas", { width: Math.round(img.naturalWidth * k), height: Math.round(img.naturalHeight * k) }), g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = "high"; g.drawImage(img, 0, 0, c.width, c.height);
+  return send(c);
+}
+function supportForm() {
+  const s = deck.support ?? { on: false, title: "支持作者", text: "", link: "", linkText: "", pics: [] }, old = !!deck.support;
+  let pics = s.pics.map(p => ({ ...p }));
+  const title = el("input", { value: s.title, maxLength: 40 }), text = el("textarea", { value: s.text, maxLength: 2000, placeholder: "想对用户说的话，可以换行" });
+  const link = el("input", { value: s.link, maxLength: 600, placeholder: "https:// 开头，可以不填" }), linkText = el("input", { value: s.linkText, maxLength: 20, placeholder: "按钮文字，例如 打开赞助页" });
+  const [on, onBox] = tick("在消费端显示「支持作者」", s.on);
+  const file = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
+  const drop = el("div", { className: "drop", tabIndex: 0, role: "button" }, el("b", { textContent: "拖图片到这里，或点这里选择" }), "也可以按 Ctrl+V 粘贴。最多 6 张，原样显示不裁剪");
+  const list = el("div", { className: "pics" }), seen = el("div", { className: "view sup" }), save = el("button", { type: "button", className: "main", textContent: "保存" });
+  const look = () => seen.replaceChildren(el("span", { className: "dim", textContent: "用户看到的样子" }), el("h3", { textContent: title.value || "支持作者" }), el("p", { textContent: text.value || "（还没有写文字）" }),
+    el("div", { className: "shots" }, ...pics.map(p => el("figure", {}, el("img", { src: "/v1/img/" + p.sha, alt: "" }), el("figcaption", { textContent: p.label })))), ...(link.value ? [el("button", { type: "button", disabled: true, textContent: linkText.value || "打开链接" })] : []));
+  const draw = () => {
+    list.replaceChildren(...pics.map((p, i) => {
+      const label = el("input", { value: p.label, maxLength: 40, placeholder: "图片说明，例如 微信" }); label.setAttribute("aria-label", "图片说明"); label.oninput = () => { p.label = label.value; look(); };
+      const up = el("button", { type: "button", textContent: "前移", disabled: !i }); up.onclick = () => { pics.splice(i - 1, 0, pics.splice(i, 1)[0]); draw(); };
+      const off = el("button", { type: "button", className: "bad", textContent: "去掉" }); off.onclick = () => { pics.splice(i, 1); draw(); };
+      return el("div", {}, el("img", { src: "/v1/img/" + p.sha, alt: "" }), label, up, off);
+    }));
+    drop.hidden = pics.length >= 6; look();
+  };
+  const take = files => run(null, async () => {
+    const got = [...files].filter(f => f.type.startsWith("image/"));
+    if (!got.length) throw new Error("请选图片文件。");
+    const extra = got.length - (6 - pics.length);
+    for (const f of got.slice(0, 6 - pics.length)) { say("正在上传图片"); const sha = await sendWhole(f); if (!pics.some(p => p.sha === sha)) pics.push({ sha, label: "" }); draw(); }
+    say(extra > 0 ? "最多 6 张，多出的 " + extra + " 张没有加。点保存后生效" : "图片已上传，点保存后生效");
+  });
+  $("supForm").take = take;
+  drop.onclick = () => file.click(); drop.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); file.click(); } };
+  file.onchange = () => { take(file.files); file.value = ""; };
+  for (const t of ["dragenter", "dragover"]) drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", e => { e.preventDefault(); e.stopPropagation(); drop.classList.remove("over"); take(e.dataTransfer.files); });
+  for (const x of [title, text, link, linkText]) x.oninput = look;
+  save.onclick = () => run(save, async () => {
+    if (on.checked && !text.value.trim() && !pics.length) throw new Error("先写几句话或者加一张图片，再显示给用户。");
+    if (link.value.trim() && !/^https:\/\/\S+$/.test(link.value.trim())) throw new Error("链接要用 https:// 开头。");
+    await call("support", { on: on.checked, title: title.value.trim() || "支持作者", text: text.value, link: link.value, linkText: linkText.value, pics });
+    $("supForm").replaceChildren(); await loadBoard();
+    say(on.checked ? "已保存，用户打开软件或 10 分钟内会看到" : "已保存，现在没有显示给用户");
+  });
+  $("supState").textContent = s.on ? "正在显示" : old ? "没有显示" : "还没有填写"; $("supState").className = s.on ? "tag" : "tag off";
+  $("supForm").replaceChildren(el("div", { className: "desk" }, rows(["标题", title], ["文字", text], ["图片", el("div", {}, drop, file, list)], ["链接", link], ["按钮文字", linkText], ["", el("div", { className: "two" }, onBox)], ["", el("div", { className: "two" }, save)]), seen));
+  draw();
+}
+// ---------- 软件更新：上传补丁 → 确认发放 → 消费端自动或手动更新 ----------
+// 程序末尾带着 build.ps1 签的名，从那里读版本号；签名由登录服务再核对一遍。
+const hash = async b => [...new Uint8Array(await crypto.subtle.digest("SHA-256", b))].map(x => x.toString(16).padStart(2, "0")).join("");
+const mb = n => (n / 1048576).toFixed(1) + " MB";
+const PIECE = 900_000;
+async function readApp(f) {
+  const tail = new Uint8Array(await f.slice(-88).arrayBuffer()), text = new TextDecoder("latin1").decode(tail);
+  const version = text.slice(8, 24).replace(/\0+$/, "");
+  if (f.size < 1e6 || text.slice(0, 8) !== "MTSEAL1\0" || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error("这不是 build.ps1 编出来的麻将科技程序。");
+  if (f.size > 55e6) throw new Error("文件超过 55 MB。");
+  const raw = new Uint8Array(await f.arrayBuffer());
+  return { version, bytes: raw.length, sha256: await hash(raw), inner: await hash(raw.subarray(0, -88)), seal: [...tail.subarray(24)].map(x => x.toString(16).padStart(2, "0")).join(""), piece: n => b64(raw.subarray(n * PIECE, (n + 1) * PIECE)) };
+}
+const b64 = bytes => { let s = ""; for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768)); return btoa(s); };
+const later = (a, b) => { const x = a.split(".").map(Number), y = b.split(".").map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+const STATE = { live: ["tag", "正在发放"], draft: ["tag wait", "等待确认"], past: ["tag old", "发放过"] };
+function drawApp() {
+  const r = deck.release, list = [...(deck.builds ?? [])].sort((a, b) => later(b.version, a.version)), drafts = list.filter(b => b.state === "draft" && (!r || later(b.version, r.version) > 0));
+  $("nApp").hidden = !drafts.length; $("nApp").textContent = drafts.length;
+  const machines = (data.versions ?? []).sort((a, b) => later(b.version, a.version)), all = machines.reduce((n, v) => n + v.n, 0), fresh = machines.filter(v => r && later(v.version, r.version) >= 0).reduce((n, v) => n + v.n, 0);
+  if (r) {
+    const off = confirmButton("停止发放", "确定停止", async () => { await call("build-stop"); say("已停止发放，消费端不再提示更新；已经更新的不受影响"); await load(); await loadBoard(); });
+    $("nowApp").replaceChildren(
+      el("div", { className: "ver" }, el("strong", { textContent: r.version }), el("span", { className: "dim", textContent: stamp(r.at) + " 发放 · " + mb(r.bytes) + (data.rules.min === r.version ? " · 必须更新" : "") })),
+      el("div", { className: "line", textContent: all ? "最近 30 天用过的 " + all + " 台电脑里，" + fresh + " 台已经是这个版本" : "还没有电脑登录过" }),
+      el("div", { className: "spread" }, ...machines.slice(0, 5).map(v => { const i = el("i", { className: later(v.version, r.version) >= 0 ? "new" : "" }); i.style.width = v.n / all * 100 + "%"; return el("div", {}, el("span", { textContent: v.version }), el("u", {}, i), el("span", { className: "dim", textContent: v.n + " 台" })); })),
+      el("div", { className: "two" }, el("a", { href: "/v1/app/" + r.sha256, download: "麻将科技.exe", className: "linkbtn", textContent: "下载这个版本" }), off));
+    $("nowApp").lastChild.style.cssText = "display:flex;gap:10px;margin-top:16px";
+  } else $("nowApp").replaceChildren(el("div", { className: "empty", textContent: "现在没有在发放的版本，消费端不会提示更新。上传补丁后，在下面点「确认发放」。" }));
+  if (!$("packs").contains(document.activeElement) || document.activeElement.tagName !== "TEXTAREA")
+    $("packs").replaceChildren(...(list.length ? list.map(b => packRow(b, r)) : [el("div", { className: "empty", textContent: "还没有上传过补丁。" })]));
+  if (!$("appForm").hasChildNodes()) uploadForm();
+  if (native) findBuilds();
+  if (!$("rules").contains(document.activeElement)) {
+    const devices = el("input", { type: "number", min: 0, max: 50, value: data.rules.devices }), min = el("input", { value: data.rules.min, placeholder: "例如 1.0.0，不填就不限" });
+    const save = el("button", { type: "button", className: "main", textContent: "保存" });
+    save.onclick = () => run(save, async () => { data.rules = await call("rules", { devices: Number(devices.value), min: min.value.trim() }); say("已保存"); });
+    $("rules").replaceChildren(rows(["每个 QQ 最多几台", el("div", { className: "two" }, devices, el("span", { className: "dim", textContent: "30 天内用过的电脑数，0 表示不限。满了可以在用户列表里清空设备" }))], ["最低版本", el("div", { className: "two" }, min, el("span", { className: "dim", textContent: "比这个旧的要先更新才能登录" }))], ["", el("div", { className: "two" }, save)]));
+  }
+}
+function packRow(b, live) {
+  const [cls, name] = STATE[b.state], acts = el("div", { className: "act" }), box = el("div", { className: "pack" });
+  const text = el("div", { className: "notes", textContent: b.notes || "没有写更新说明" });
+  const edit = el("button", { type: "button", textContent: "改说明" });
+  edit.onclick = () => {
+    const area = el("textarea", { value: b.notes, maxLength: 4000 }), ok = el("button", { type: "button", className: "main", textContent: "保存说明" }), no = el("button", { type: "button", textContent: "取消" });
+    ok.onclick = () => run(ok, async () => { await call("build-edit", { version: b.version, notes: area.value }); say("说明已保存"); document.activeElement?.blur(); await loadBoard(); });
+    no.onclick = () => { no.blur(); drawApp(); };
+    text.replaceWith(area); acts.replaceChildren(ok, no); area.focus();
+  };
+  if (b.state !== "live") {
+    const [must, mustBox] = tick("必须更新", false), back = live && later(b.version, live.version) < 0;
+    mustBox.title = "勾上后，比这个旧的版本要先更新才能登录；正在使用的最多 10 分钟内退到登录页";
+    const go = confirmButton(b.state === "draft" ? "确认发放" : "重新发放", "确定发给所有人", async () => {
+      await call("build-publish", { version: b.version, must: must.checked });
+      say(b.version + " 已发放。" + (back ? "已经装了更新版本的人不会退回来" : "自动更新的会在后台下好，手动更新的会看到提示")); await load(); await loadBoard();
+    });
+    go.className = b.state === "draft" ? "main" : "";
+    const drop = confirmButton("删除", "确定删除", async () => { await call("build-drop", { version: b.version }); say("已删除"); await loadBoard(); });
+    acts.append(mustBox, go, edit, drop);
+  } else acts.append(edit);
+  box.append(el("div", { className: "top" }, el("b", { textContent: b.version }), el("span", { className: cls, textContent: name }), el("span", { className: "dim", textContent: (b.at ? stamp(b.at) + " 发放" : stamp(b.uploaded) + " 上传") + " · " + mb(b.bytes) }), acts), text);
+  return box;
+}
+function uploadForm() {
+  const file = el("input", { type: "file", accept: ".exe", hidden: true }), title = el("b", { textContent: "把 麻将科技.exe 拖到这里，或点这里选择" }), hint = el("span", { textContent: "build.ps1 编出来的成品，在 release 文件夹里" });
+  const drop = el("div", { className: "drop", tabIndex: 0 }, title, hint), found = el("div", { id: "found" }), notes = el("textarea", { maxLength: 4000, placeholder: "这一版改了什么，大家更新前会看到" }), fill = el("i"), meter = el("div", { className: "meter", hidden: true }, fill);
+  notes.setAttribute("aria-label", "更新说明"); notes.style.marginTop = "12px"; notes.style.minHeight = "92px";
+  const send = el("button", { type: "button", className: "main", textContent: "上传" }), row = el("div", { className: "two" }, send, el("span", { className: "dim", textContent: "上传后先存着，确认发放才会发给别人" }));
+  row.style.cssText = "display:flex;gap:12px;align-items:center;margin-top:12px";
+  let got = null;
+  const take = v => { got = v; title.textContent = "麻将科技 " + v.version; hint.textContent = mb(v.bytes) + "，签名格式正确"; };
+  const open = f => f && run(null, async () => { got = null; title.textContent = "正在检查"; hint.textContent = f.name; try { take(await readApp(f)); } catch (e) { title.textContent = "把 麻将科技.exe 拖到这里，或点这里选择"; hint.textContent = "build.ps1 编出来的成品，在 release 文件夹里"; throw e; } });
+  file.onchange = () => { open(file.files[0]); file.value = ""; };
+  drop.onclick = () => file.click(); drop.onkeydown = e => { if (e.key === "Enter") file.click(); };
+  for (const t of ["dragenter", "dragover"]) drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); });
+  for (const t of ["dragleave", "drop"]) drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); });
+  drop.addEventListener("drop", e => open(e.dataTransfer.files[0]));
+  send.onclick = () => run(send, async () => {
+    if (!got) throw new Error("请先选程序文件。");
+    const { version, sha256, inner, seal, bytes } = got, n = Math.ceil(bytes / PIECE);
+    if (deck.builds.some(b => b.version === version && b.at && b.sha256 !== sha256)) throw new Error(REASON.same);
+    packing = true; meter.hidden = false; fill.style.width = "0";
+    try {
+      for (let i = 0; i < n; i++) {
+        const data = await got.piece(i);
+        // 断一下网不用从头来，每块最多试三次
+        for (let t = 0; ; t++) { try { await call("part", { sha: sha256, n: i, data }); break; } catch (e) { if (t === 2) throw e; await new Promise(r => setTimeout(r, 1500)); } }
+        fill.style.width = (i + 1) / n * 100 + "%";
+      }
+      await call("build-add", { version, sha256, inner, seal, bytes, notes: notes.value });
+    } finally { packing = false; meter.hidden = true; }
+    say(version + " 已上传，在下面点「确认发放」才会发给别人"); $("appForm").replaceChildren(); await loadBoard();
+    $("packs").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+  $("appForm").replaceChildren(drop, file, found, notes, meter, row); $("appForm").style.marginTop = "12px";
+  uploadForm.take = take;
+}
+/** 桌面软件里：看看 release 文件夹有没有还没上传的新包 */
+async function findBuilds() {
+  const list = await ask("builds").catch(() => []), box = $("found");
+  if (!box || packing) return;
+  const top = deck.release?.version ?? "0.0.0", news = list.filter(b => later(b.version, top) > 0 && !deck.builds.some(x => x.sha256 === b.sha256));
+  box.replaceChildren(...news.slice(0, 3).map(b => {
+    const use = el("button", { type: "button", textContent: "选这个" });
+    use.onclick = () => uploadForm.take({ ...b, piece: n => ask("piece", { version: b.version, n }) });
+    return el("div", { className: "found" }, el("span", {}, el("b", { textContent: "本机有新打好的 " + b.version }), el("div", { className: "dim", textContent: stamp(b.at) + " · " + mb(b.bytes) })), use);
+  }));
+}
+$("newPage").onclick = () => location.reload();
+const CATS = { official: "官方动态", soul: "雀魂", match: "比赛", mahjong: "综合" };
+function drawNews() {
+  const want = $("newsState").value, names = Object.fromEntries(deck.sources.map(s => [s.id, s.name]));
+  const list = deck.news.filter(n => has("newsFind", n.title, n.tr, n.tag, names[n.source]) && (!want || (want === "on" ? !n.hidden : want === "off" ? n.hidden : !n.tr))).map(n => {
+    const flip = el("button", { type: "button", textContent: n.hidden ? "恢复显示" : "隐藏" });
+    flip.onclick = () => run(flip, async () => { await call("hide", { id: n.id, hidden: !n.hidden, title: n.tr || n.title }); n.hidden = !n.hidden; say(n.hidden ? "已隐藏，消费端刷新后就看不到" : "已恢复显示"); drawNews(); });
+    const look = el("button", { type: "button", textContent: "详情" }), more = el("div", { className: "more", hidden: true });
+    look.onclick = () => {
+      more.hidden = !more.hidden; look.textContent = more.hidden ? "详情" : "收起";
+      const copy = el("button", { type: "button", textContent: "复制链接" }); copy.onclick = () => run(copy, async () => { await navigator.clipboard.writeText(n.link); say("链接已复制"); });
+      more.replaceChildren(...[["原标题", n.title], ["译文", n.tr || "还没翻译"], ["来源", names[n.source] ?? n.source], ["时间", full(n.at)], ["原文", n.link]].map(([k, v]) => el("div", {}, el("span", { className: "dim", textContent: k + "　" }), v)), copy);
+    };
+    const a = el("a", { href: n.link, target: "_blank", rel: "noreferrer", textContent: n.tr || n.title }); a.style.color = "inherit";
+    return el("div", { className: "item plain" + (n.hidden ? " off" : "") }, el("div", {}, el("b", {}, a), el("div", { className: "line", textContent: [CATS[n.cat], names[n.source], n.tag, stamp(n.at), n.hidden ? "已隐藏" : "", n.tr ? "" : "还没翻译"].filter(Boolean).join(" · ") }), more), el("div", { className: "act" }, look, flip));
+  });
+  $("newsList").replaceChildren(...(list.length ? list : [el("div", { className: "empty", textContent: deck.news.length ? "没有符合的新闻。" : "没有新闻。" })]));
+}
+$("newsFind").oninput = $("newsState").onchange = drawNews;
+for (const k of ["notice", "ad", "model"]) { $(k + "Find").oninput = drawBoard; $(k + "State").onchange = drawBoard; }
+/** 云端的翻译模型会下架，这里可以换，按顺序尝试 */
+function drawTranslator() {
+  const t = deck.translator;
+  $("trState").className = t?.error ? "tag off" : "tag"; $("trState").textContent = t?.error ? "暂停：" + t.error.slice(0, 80) : deck.pending ? "待翻译 " + deck.pending + " 条" : "已全部翻译"; $("trState").title = t?.error ?? "";
+  if ($("trForm").hasChildNodes()) return;
+  const models = el("textarea", { maxLength: 430, spellcheck: false, placeholder: "@cf/ 开头的模型名，一行一个" }), trial = el("div", { className: "trial" });
+  const read = () => { const l = [...new Set(models.value.split(/\s+/).filter(Boolean))]; if (!l.length || l.length > 5 || l.some(m => !/^@cf\/[\w./-]{3,80}$/.test(m))) throw new Error("请填 1 到 5 个 @cf/ 开头的模型名，一行一个。"); return l; };
+  const save = el("button", { type: "button", className: "main", textContent: "保存" }), test = el("button", { type: "button", textContent: "用最近 5 条试译" });
+  save.onclick = () => run(save, async () => { models.value = (await call("translator", { models: read() })).models.join("\n"); say("已保存，下一批新闻开始用"); });
+  test.onclick = () => run(test, async () => {
+    const list = read(); say("正在试译，可能要半分钟");
+    const r = await call("translator", { models: list, sample: true });
+    trial.replaceChildren(el("div", { className: "dim", textContent: "实际使用 " + r.model + "，只是试一下，没有保存" }), ...r.rows.map(x => el("div", { className: "more" }, el("div", { className: "dim", textContent: x.title }), el("div", { textContent: x.tr?.zh?.[0] ?? "没有译出来" })))); say("试译完成");
+  });
+  const again = confirmButton("全部重新翻译", "确定清掉译文重来", async () => { await call("translator", { retry: true }); say("已清掉旧译文，会分批重新翻译"); await loadBoard(); });
+  $("trForm").replaceChildren(rows(["翻译模型", models], ["", el("div", { className: "dim", textContent: "从上往下尝试，前一个用不了才换下一个。" })], ["", el("div", { className: "two" }, save, test, again)]), trial);
+  call("translator").then(r => { models.value = r.models.join("\n"); }).catch(e => say(e.message, true));
+}
+$("fetchNews").onclick = e => run(e.target, async () => { say("正在更新"); deck = await call("refresh"); drawBoard(); say("已更新，还有 " + deck.pending + " 条等待翻译"); });
+openTab("people");
+
+(async () => {
+  const code = location.hash.slice(1);
+  if (code) history.replaceState(null, "", location.pathname);
+  let first;
+  if (/^[0-9a-f]{64}$/.test(code)) { try { await call("enter", { code }); } catch (e) { first = e; } }
+  try { await load(); } catch (e) { gate((first ?? e).message); } // 链接失效但本来就登录着时，照常打开
+})();
+</script>
+</body>
+</html>

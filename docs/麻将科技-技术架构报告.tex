@@ -1,0 +1,276 @@
+\documentclass[11pt,a4paper]{ctexart}
+
+% ---------- 页面与版式 ----------
+\usepackage[top=2.2cm, bottom=2.1cm, left=2.2cm, right=2.2cm, headheight=22pt]{geometry}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, fit, backgrounds, calc}
+\usepackage[hidelinks, bookmarks=true, pdftitle={麻将科技技术架构报告}, pdfauthor={MahjongTech Project}]{hyperref}
+
+% ---------- 字体（使用 Windows 系统自带标准中英文字体） ----------
+\setCJKmainfont[AutoFakeBold=2.2, ItalicFont=KaiTi]{SimSun}
+\setCJKsansfont[AutoFakeBold=1.8]{Microsoft YaHei}
+\setCJKmonofont{Microsoft YaHei}
+\setmainfont{Calibri}
+\setsansfont{Microsoft YaHei}
+\setmonofont{Consolas}
+
+% ---------- 配色方案（学术克制蓝灰） ----------
+\definecolor{ink}{HTML}{1E293B}
+\definecolor{muted}{HTML}{475569}
+\definecolor{accent}{HTML}{1D4ED8}
+\definecolor{accentSoft}{HTML}{EFF6FF}
+\definecolor{teal}{HTML}{0F766E}
+\definecolor{tealSoft}{HTML}{F0FDFA}
+\definecolor{border}{HTML}{CBD5E1}
+\definecolor{bgSoft}{HTML}{F8FAFC}
+
+\color{ink}
+\linespread{1.38}
+\setlength{\parskip}{0.42em}
+\setlength{\parindent}{0pt}
+
+% ---------- 标题样式（使用 ctexart 原生 ctexset） ----------
+\ctexset{
+  section = {
+    format = {\sffamily\Large\bfseries\color{ink}},
+    nameformat = {\color{accent}},
+    aftername = {\hspace{0.55em}},
+    aftertitle = {\par\vspace{-0.55em}\textcolor{border}{\rule{\linewidth}{0.6pt}}},
+    beforeskip = 1.25em,
+    afterskip = 0.65em,
+  },
+  subsection = {
+    format = {\sffamily\normalsize\bfseries\color{accent}},
+    aftername = {\hspace{0.45em}},
+    beforeskip = 0.85em,
+    afterskip = 0.35em,
+  }
+}
+
+% ---------- 页眉页脚 ----------
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\footnotesize\color{muted}麻将科技（MahjongTech）· 底层原理与系统架构技术报告}
+\fancyhead[R]{\sffamily\footnotesize\color{muted}Technical Overview · v1.1}
+\fancyfoot[C]{\sffamily\footnotesize\color{muted}— \thepage\ —}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{border}\leaders\hrule height \headrulewidth\hfill}}
+
+% ---------- 摘要框（纯 TikZ，零额外宏包依赖） ----------
+\newcommand{\SummaryCard}[2]{%
+  \begin{center}
+  \begin{tikzpicture}
+    \node[draw=border, fill=bgSoft, rounded corners=4pt, line width=0.6pt,
+          inner sep=10pt, text width=\dimexpr\linewidth-22pt\relax, align=justify] (box) {%
+      {\sffamily\bfseries\small\color{accent}#1}\\[4pt]
+      {\small\color{ink}#2}%
+    };
+  \end{tikzpicture}
+  \end{center}
+}
+
+\captionsetup{font={small,sf}, labelfont={bf,color=ink}, textfont={color=muted}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\begin{document}
+
+% ==================== 封面抬头区 ====================
+\thispagestyle{plain}
+\begin{center}
+  {\sffamily\footnotesize\textcolor{accent}{\textbf{TECHNICAL ARCHITECTURE REPORT \quad · \quad 2026 年 12 月}}}\\[0.5em]
+  {\sffamily\LARGE\bfseries\color{ink}麻将科技（MahjongTech）底层原理与系统架构报告}\\[0.45em]
+  {\sffamily\normalsize\color{muted}面向立直麻将的双模态感知、多模型推理与端云协同工程实践}\\[0.9em]
+  \textcolor{accent}{\rule{0.28\linewidth}{1.6pt}}
+\end{center}
+\vspace{0.5em}
+
+\SummaryCard{摘要}{麻将科技（MahjongTech / RIICHI 工程）是一套面向日本立直麻将（Riichi Mahjong）的综合桌面软件与 AI 研究平台，包含面向普通用户的\textbf{消费端}、面向评测与研究的\textbf{开发端}，以及面向社区分发的\textbf{云端管理后端与群自动化系统}。系统采用「协议状态机 + CUDA 计算机视觉」双模态感知机制，在严格遵守开源许可边界的前提下隔离集成多代开源麻将神经网络（Mortal 与 Epsilon-Prism 系列），并叠加个人自研的风险校准、对手预测与条件风格神经网络，实现牌局零上传、本地离线复盘、多模型模拟评测与单文件安全分发。本报告从系统架构、感知原理、神经网络体系及研发边界四个维度作简要技术介绍。}
+
+\vspace{0.2em}
+
+% ==================== 第一节 ====================
+\section{总体系统架构}
+
+为兼顾普通用户的「开箱即用」与研究场景的「多模型可复现评测」，系统采用\textbf{三端解耦、本地隔离推理、云端轻授权}的四层协同架构（图~\ref{fig:arch}）。核心设计遵循三项工程原则：其一，\textbf{计算本地化}，所有牌谱解析、视觉定位与神经网络推理均在用户本机执行，牌局数据不离开本地设备；其二，\textbf{进程与许可隔离}，本地服务仅监听 \texttt{127.0.0.1} 回环地址并受本机防跨站守卫保护，上游开源推理引擎通过独立进程或 IPC 边界调用；其三，\textbf{端到端完整性校验}，模型权重、客户端补丁与社区公告均通过 SHA-256 哈希与非对称数字签名（ECDSA P-256 / Ed25519）核验后加载。
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  layer/.style={draw=border, rounded corners=5pt, fill=bgSoft},
+  own/.style={draw=accent, line width=0.9pt, rounded corners=4pt, fill=white, align=left, inner sep=6pt, text width=4.35cm, minimum height=1.88cm},
+  oss/.style={draw=teal, line width=0.8pt, dashed, rounded corners=4pt, fill=tealSoft, align=left, inner sep=6pt, text width=5.15cm, minimum height=1.88cm},
+  ownMid/.style={draw=accent, line width=0.9pt, rounded corners=4pt, fill=accentSoft, align=left, inner sep=6pt, text width=5.15cm, minimum height=1.88cm},
+  prod/.style={draw=ink!70, line width=0.75pt, rounded corners=4pt, fill=white, align=left, inner sep=5pt, text width=4.45cm, minimum height=1.18cm},
+  arr/.style={-{Stealth[length=2.4mm]}, line width=0.85pt, draw=accent!85},
+  arrM/.style={-{Stealth[length=2.2mm]}, line width=0.75pt, draw=muted}
+]
+  % 背景三列等高分组框（留足垂直间距，零重叠）
+  \draw[layer] (-0.25, -4.95) rectangle (4.65, 0.58);
+  \draw[layer] (5.25, -4.95) rectangle (10.95, 0.58);
+  \draw[layer] (11.55, -4.95) rectangle (16.55, 0.58);
+
+  % 统一水平基线的分组标题
+  \node[anchor=west, font=\sffamily\scriptsize\bfseries, color=accent] at (-0.05, 0.28) {① 双模态感知层};
+  \node[anchor=west, font=\sffamily\scriptsize\bfseries, color=teal] at (5.45, 0.28) {② 神经网络与评测层};
+  \node[anchor=west, font=\sffamily\scriptsize\bfseries, color=ink] at (11.75, 0.28) {③ 桌面产品与交互层};
+
+  % 列 1：感知层
+  \node[own, anchor=north west] (proto) at (0.0, -0.05) {\textbf{确定性协议流解析}\\[3pt]{\scriptsize\color{muted}本地代理 + Protobuf 帧解码}\\{\scriptsize\color{muted}手牌/舍牌 $\to$ 标准 MJAI 状态机}};
+  \node[own, anchor=south west] (cv) at (0.0, -4.70) {\textbf{CUDA 计算机视觉引擎}\\[3pt]{\scriptsize\color{muted}6 通道多尺度特征金字塔}\\{\scriptsize\color{muted}RANSAC 标定 · 形态学 · OCR}};
+
+  % 列 2：神经网络层
+  \node[oss, anchor=north west] (ossnn) at (5.5, -0.05) {\textbf{开源决策主干（进程隔离）}\\[3pt]{\scriptsize\color{muted}Mortal v3 / S42：ResNet + Dueling DQN}\\{\scriptsize\color{muted}Epsilon-Prism：纯自博弈门控评分网络}};
+  \node[ownMid, anchor=south west] (ownnn) at (5.5, -4.70) {\textbf{个人自研辅助与策略网络}\\[3pt]{\scriptsize\color{muted}T2 风险校准 · T4 对手听牌 GRU}\\{\scriptsize\color{muted}M09 条件风格 · 自研 MLP / Transformer}};
+
+  % 列 3：产品层（三个等距卡片）
+  \node[prod, anchor=north west] (p1) at (11.8, -0.05) {\textbf{消费端 · 麻将科技 1.1.0}\\[2pt]{\scriptsize\color{muted}Tauri 2 单文件 · 皮肤 / 复盘 / 资讯}};
+  \node[prod, anchor=west] (p2) at (11.8, -2.38) {\textbf{开发端 · RiichiDesk}\\[2pt]{\scriptsize\color{muted}五环编排 · 策略库 · 1v3 模拟评测}};
+  \node[prod, anchor=south west] (p3) at (11.8, -4.70) {\textbf{独立 HUD + 签名公告台}\\[2pt]{\scriptsize\color{muted}透明悬浮窗 · Ed25519 内容签发}};
+
+  % 底部：云端轻授权层（与顶部总宽精确对齐）
+  \node[draw=ink!55, line width=0.8pt, rounded corners=5pt, fill=white, align=center, inner sep=6.5pt, text width=16.3cm, anchor=north west] (cloud) at (-0.25, -5.65)
+    {\textbf{④ 云端轻授权与社区运营层（Cloudflare Workers + Durable Objects SQLite）}\\[3pt]
+     {\scriptsize\color{muted}ECDSA P-256 离线验签 \quad·\quad 9 页管理后端（MahjongAdmin） \quad·\quad 三语新闻翻译 \quad·\quad 分片签名热更新 \quad·\quad QQ 群审核机器人}};
+
+  % 连线
+  \draw[arr] (proto.east) -- (ossnn.west);
+  \draw[arr] (cv.east) -- (ownnn.west);
+  \draw[arr] (ossnn.east) -- ++(0.35,0) |- (p1.west);
+  \draw[arr] (ossnn.east) -- ++(0.35,0) |- (p2.west);
+  \draw[arrM] (ownnn.east) -- ++(0.35,0) |- (p3.west);
+  \draw[arrM, {Stealth[length=2.2mm]}-{Stealth[length=2.2mm]}] (14.05, -4.95) -- (14.05, -5.65);
+\end{tikzpicture}%
+}
+\caption{麻将科技四层总体架构示意。实线框表示个人自主研发模块，虚线框表示在许可边界内隔离调用的开源模型与推理引擎。}
+\label{fig:arch}
+\end{figure}
+
+% ==================== 第二节 ====================
+\section{底层感知原理：协议状态机与计算机视觉协同}
+
+在立直麻将客户端环境下，单一感知路线存在天然短板：纯屏幕图像识别容易受高动态角色立绘、自定义桌布及非标准缩放干扰；纯网络协议解析则无法直接获取大厅弹窗与交互按钮在屏幕上的像素布局。系统据此采用\textbf{确定性协议流}与\textbf{计算机视觉定位}双模态协同设计。
+
+\subsection{确定性协议状态机}
+牌局复盘与皮肤中继模块在本地通过代理截获客户端通信帧，按 Protobuf 协议结构还原手牌、摸切、副露、立直、宝牌指示与点数变化，并统一转换为学术界通用的 \textbf{MJAI} 标准事件流。该路径具备\textbf{零识牌误判}与毫秒级延迟特征；消费端与开发端主链路默认工作在仅换肤与赛后复盘边界，仅在整局结束后将完整牌谱收录至本机，用于离线对照与战术统计。
+
+\subsection{自研 CUDA 计算机视觉定位引擎}
+面向客户端窗口自适应与研究侧自动化交互场景，项目自主实现了约 4,100 余行的计算机视觉定位引擎（PyTorch CUDA 加速，支持自动降级 CPU），以解决传统固定坐标方案在任意分辨率、DPI 缩放与动态背景下的失效问题。核心流程包含四个环节：
+
+\begin{enumerate}[leftmargin=1.6em, itemsep=2pt, topsep=2pt]
+  \item \textbf{自适应有效画布分割}：从窗口抓帧中自动识别黑边与不对称留白，恢复真实 16:9 渲染边界，摆脱硬编码像素坐标。
+  \item \textbf{GPU 多尺度 6 通道特征金字塔}：区别于易受光照与贴图干扰的 RGB 模板比对，引擎基于 \texttt{F.conv2d} 在 $0.55\times$--$1.50\times$ 尺度空间并行构造 6 通道表征——归一化局部亮度对比度、Sobel 方向梯度 $(G_x, G_y)$、边缘幅值，以及光照不变拮抗色度通道（$R-G$ 与 $\frac{R+G}{2}-B$），并结合抛物线亚像素精修与关键点相似性 \textbf{RANSAC} 剔除误匹配。
+  \item \textbf{前景形态学分割与仿射标定}：利用连通域形态学提取变暗遮罩上的前景弹窗与高亮按钮，由已验证的视觉地标经 RANSAC 拟合连续仿射变换 $(s_x, s_y, t_x, t_y)$，实现全屏元素鲁棒映射。
+  \item \textbf{牌面定位与背景不变 OCR}：结合象牙白牌面色度分布、垂直边缘周期性与摸切间隙定位手牌区域；大厅与段位界面辅以 Windows 原生 WinRT OCR、繁简异体字归一化表及零均值归一化互相关（ZNCC）校验，免疫动态角色皮肤背景干扰。
+\end{enumerate}
+
+\clearpage
+% ==================== 第三节 ====================
+\section{神经网络体系：开源主干与自研模型}
+
+立直麻将属于典型的\textbf{非完全信息随机博弈}（不公开他家手牌与未知牌山，同时存在复杂的听牌、打点与顺位权衡）。本系统在神经网络层采用「开源强决策主干 + 自研任务专精网络」的混合架构。
+
+\subsection{开源决策主干（多路线统一评测）}
+本地模型库（\texttt{RIICHI-MODELS}）通过统一封装接口接入了\textbf{人类高段牌谱监督/离线强化学习}与\textbf{纯自我对局}两条代表性技术路线的 4 个开源模型（表~\ref{tab:models}），支持在离线复盘与 1v3 同牌山模拟中自由切换并量化对比风格差异。
+
+\begin{table}[htbp]
+\centering
+\caption{系统集成的代表性开源麻将神经网络对比}
+\label{tab:models}
+\renewcommand{\arraystretch}{1.24}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{} >{\raggedright\arraybackslash}p{2.7cm} Y r >{\raggedright\arraybackslash}p{3.4cm} >{\raggedright\arraybackslash}p{3.3cm} @{}}
+\toprule
+\textbf{模型名称} & \textbf{网络结构与核心原理} & \textbf{参数量} & \textbf{训练范式} & \textbf{许可与运行边界} \\
+\midrule
+Mortal v3\newline(b40c192) & 40 块残差卷积（ResNet）+ 通道注意力 + Dueling DQN；配听牌与终局顺位辅助网络 & 1,131 万 & 19.1 万局天凤凤凰桌牌谱 & AGPL-3.0，独立进程 ONNX 隔离 \\
+Mortal-S42\newline(v4) & Mortal v4 架构（40 块 ResNet + Dueling DQN，1012$\times$34 观测张量） & 1,084 万 & 110.6 万局天凤 + 26.8 万局离线 CQL & 权重 Apache-2.0，本机 PyTorch / ONNX \\
+Epsilon-Prism\newline4P (v760) & 门控前馈候选手评分网络（depth=2，hidden=256，gate=256） & 194 万 & 4,860 万半庄纯自我对局（PRISM） & 权重 MIT / 运行时 GPL-3.0（Java 21） \\
+Epsilon-Prism\newline3P (u3-v413) & 分类型编码网络（tile / context / candidate，depth=3） & 489 万 & 5,180 万三麻半庄纯自我对局 & 权重 MIT / 运行时 GPL-3.0（Java 21） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+在特征表征上，Mortal 系列借鉴计算机视觉的残差卷积范式，将 34 种麻将牌映射为一维空间轴，把历史舍牌、副露、宝牌与场况堆叠为近千通道特征图，通过深层残差块提取局部搭子形态与全局攻守关联，再经 Dueling DQN 分离状态价值与动作优势；Epsilon-Prism 则放弃人类先验，从零开始通过大规模牌山副本对每个候选手回归无偏期望顺位差，参数更精简而攻守风格迥异。
+
+\subsection{个人自研辅助网络与 CUDA 训练框架}
+在开源决策主干之上，项目在 \texttt{RIICHI-LAB} 中面向细分决策子任务自研并训练了一组轻量级 PyTorch CUDA 模型（冻结交付于 \texttt{AI-RELEASES/release-v2.0.0-konten}）：
+
+\begin{itemize}[leftmargin=1.5em, itemsep=2.5pt, topsep=2pt]
+  \item \textbf{放铳风险概率校准网络（T2 / \texttt{DealInRiskNet}）}：面向切牌点炮风险估计的二元交叉熵校准网络。验证集 Brier Score 降至 \textbf{0.0299}（规则基线 0.0346），期望校准误差 ECE 降至 \textbf{0.0062}（规则基线 0.0285），显著改善防守风险提示的置信度可靠性。
+  \item \textbf{对手听牌时序预测网络（T4 / \texttt{OpponentGRUModel}）}：基于 GRU 循环神经网络按巡目编码对手舍牌与副露序列，输出他家听牌后验概率，验证集准确率达 \textbf{81.63\%}。
+  \item \textbf{条件风格策略网络（M09 / \texttt{ConditionalPolicyNet}）}：采用共享主干与风格编码器（\texttt{SharedBackbone + StyleEncoder}）的条件注入结构，支持 7 种实战风格倾向的策略实验切换，并辅以残差价值网络与信念估计器。
+  \item \textbf{双架构策略--价值训练框架}：提供端到端 JSONL 数据管线，支持分别训练 440 维平铺特征的 \textbf{Residual MLP} 与 38-Token（34 牌 Token + 4 全局上下文 Token）的 \textbf{Transformer Encoder} 策略/价值双头网络。
+\end{itemize}
+
+% ==================== 第四节 ====================
+\section{开源技术底座与个人研发边界}
+
+为保证技术披露清晰得体，表~\ref{tab:ownership} 明确区分了项目所依托的开源生态组件与个人自主研发的工程内容。剔除全部上游仓库源码、第三方依赖、构建产物及自动生成的协议绑定后，本工程包含约 \textbf{7--9 万行}个人自研有效代码（覆盖 Rust、TypeScript/React、Python 与 Cloudflare Worker）。
+
+\begin{table}[htbp]
+\centering
+\caption{开源底座与个人自主研发内容划分}
+\label{tab:ownership}
+\renewcommand{\arraystretch}{1.22}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}l Y Y@{}}
+\toprule
+\textbf{系统维度} & \textbf{采用的开源模型 / 框架（边界明确）} & \textbf{个人端到端自主研发内容} \\
+\midrule
+算法与规则底座 & Mortal / Mortal-S42、Epsilon-Prism、RiichiEnv / libriichi、Akagi 与 TanyaoDojo 评测范式参考 & T2 风险校准、T4 对手 GRU、M09 条件风格网络、Transformer/MLP 训练管线、多模型统一调度与 1v3 评测系统 \\
+感知与交互底层 & mitmproxy、PyTorch / CUDA、ONNX Runtime、DJL / LibTorch、SciPy & 4,160 行 CUDA 多尺度特征金字塔与 RANSAC 视觉定位引擎、WinRT OCR 融合、本机防跨站安全守卫、独立透明 HUD 外壳 \\
+桌面软件产品 & Tauri 2（Rust + WebView2）、Electron、React 19、Tailwind CSS v4 & 消费端单文件桌面程序（一键环境配置、换肤控制、牌谱拖拽复盘、战术雷达图、HUD 皮肤库、热更新与开始菜单自登记）；开发端五环编排与策略分析台；Ed25519 签名公告台 \\
+云端与社区运营 & Cloudflare Workers、Durable Objects SQLite、Koishi 机器人框架 & ECDSA P-256 离线签名登录协议、9 页一体化管理后端、多源三语 AI 自动翻译看板、分片签名补丁分发、7$\times$24 自愈守护 QQ 群审核机器人 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{总体定位}：本项目不重复消耗千万局级算力去从零训练通用麻将主干，而是合理站在顶级开源麻将模型与现代跨端框架的肩膀上，将个人研发重心聚焦于\textbf{工程级双模态感知、风险/对手/风格专精神经网络、多模型统一离线评测平台，以及从单文件桌面交付到云端签名授权与群自动化运营的完整产品闭环}。
+
+\clearpage
+% ==================== 第五节 ====================
+\section{产品形态概览}
+
+图~\ref{fig:ui} 展示了消费端与开发端的核心界面形态。消费端面向社区用户提供零配置上手体验，整合公告资讯、一键启动、皮肤控制、牌谱复盘与战术画像；开发端面向研究与维护场景，集中呈现五环服务链路、多模型策略库、策略一致率与 $\Delta Q$ 分析，并与云端管理后端无缝联动。
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[t]{0.485\linewidth}
+  \centering
+  \includegraphics[width=\linewidth]{imgs/c_home.png}
+  \caption{消费端 · 首页公告与三语自动翻译资讯}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.485\linewidth}
+  \centering
+  \includegraphics[width=\linewidth]{imgs/c_tactics.png}
+  \caption{消费端 · 离线牌谱战术画像与核心指标}
+\end{subfigure}
+
+\vspace{0.6em}
+
+\begin{subfigure}[t]{0.485\linewidth}
+  \centering
+  \includegraphics[width=\linewidth]{imgs/d_models.png}
+  \caption{开发端 · 多路线 AI 策略库与用途切换}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.485\linewidth}
+  \centering
+  \includegraphics[width=\linewidth]{imgs/d_strategy.png}
+  \caption{开发端 · 决策一致率、向听分解与倾向偏差}
+\end{subfigure}
+\caption{麻将科技消费端（上）与开发端（下）核心界面预览（数据已脱敏）。}
+\label{fig:ui}
+\end{figure}
+
+\end{document}

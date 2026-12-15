@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-builds"
+description = "Enables the builds command without any pre-configured scope."
+commands.allow = ["builds"]
+
+[[permission]]
+identifier = "deny-builds"
+description = "Denies the builds command without any pre-configured scope."
+commands.deny = ["builds"]
