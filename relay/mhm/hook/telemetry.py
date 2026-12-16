@@ -107,7 +107,7 @@ class ConsumerTelemetryHook(Hook):
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         with self._hist_lock:
             if method == ".lq.FastTest.authGame":
-                if msg_type == 1:
+                if msg_type == 2:  # MsgType.Req
                     self._auth_msgs = [payload]
                     self._kyoku_msgs.clear()
                 else:
