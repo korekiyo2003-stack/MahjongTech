@@ -51,8 +51,33 @@ def sync_live_flags() -> None:
             setattr(config.base, key, bool(base[key]))
             logger.info(f"[Skins] live flag {key}={bool(base[key])}")
 from mhm.hook import Hook
-from mhm.proto import MsgManager, MsgType
+from mhm.proto import MsgManager, MsgType, encode_varint_fields
 from mhm.resource import ResourceManager
+
+
+def _notify_account_update(
+    mger: MsgManager,
+    data: dict,
+    *,
+    main_character: tuple[int, int] | None = None,
+) -> None:
+    """Emit .lq.NotifyAccountUpdate, attaching 4.x AccountUpdate.main_character (field 18) when supported."""
+    if main_character and main_character[0] > 0 and main_character[1] > 0:
+        overrides = {
+            ("update",): {
+                18: encode_varint_fields({1: int(main_character[0]), 2: int(main_character[1])}),
+            }
+        }
+        try:
+            mger.notify(
+                method=".lq.NotifyAccountUpdate",
+                data=data,
+                unknown_overrides=overrides,
+            )
+            return
+        except TypeError:
+            pass
+    mger.notify(method=".lq.NotifyAccountUpdate", data=data)
 
 
 class KinHook(Hook):
@@ -99,6 +124,7 @@ class KinHook(Hook):
         @self.bind(MsgType.Res, ".lq.Lobby.login")
         @self.bind(MsgType.Res, ".lq.Lobby.emailLogin")
         @self.bind(MsgType.Res, ".lq.Lobby.oauth2Login")  # login
+        @self.bind(MsgType.Res, ".lq.Lobby.fastLogin")
         def _(mger: MsgManager):
             account = mger.data.get("account")
             if not isinstance(account, dict):
@@ -380,15 +406,21 @@ class KinHook(Hook):
                         character["level"] = 5
                         character["is_upgraded"] = True
                         mSkin.save()
-                        mger.notify(
-                            method=".lq.NotifyAccountUpdate",
-                            data={"update": {"character": {"characters": [character]}}},
+                        mc_sync = (
+                            (char_id, int(character.get("skin") or req_skin or 0))
+                            if int(char_id) == int(mSkin.main_character_id)
+                            else None
+                        )
+                        _notify_account_update(
+                            mger,
+                            {"update": {"character": {"characters": [character]}}},
+                            main_character=mc_sync,
                         )
             mger.respond()
 
         @self.bind(MsgType.Req, ".lq.Lobby.changeCharacterView")
         def _(mger: MsgManager):
-            # 角色专属装扮/特效槽位本地保存并刷新，绝不上传服务器（避免 2201）
+            # 角色专属装扮/特效槽位本地保存并刷新，绝不上传服务器（避免 2201）；item_id<=0 表示卸下该槽位
             if mSkin := self._ensure_skin_for_member(mger.member):
                 char_id = int(mger.data.get("character_id") or 0)
                 slot_id = int(mger.data.get("slot") or 0)
@@ -396,23 +428,26 @@ class KinHook(Hook):
                 character = self._ensure_character_entry(mSkin, char_id) if char_id else None
                 if isinstance(character, dict):
                     views = list(character.get("views") or [])
-                    updated = False
-                    for entry in views:
-                        if int(entry.get("slot", -1)) == slot_id:
-                            entry["item_id"] = item_id
-                            entry["type"] = 0
-                            entry["item_id_list"] = []
-                            updated = True
-                            break
-                    if not updated:
-                        views.append({"slot": slot_id, "item_id": item_id, "type": 0, "item_id_list": []})
+                    if item_id <= 0:
+                        views = [entry for entry in views if int(entry.get("slot", -1)) != slot_id]
+                    else:
+                        updated = False
+                        for entry in views:
+                            if int(entry.get("slot", -1)) == slot_id:
+                                entry["item_id"] = item_id
+                                entry["type"] = 0
+                                entry["item_id_list"] = []
+                                updated = True
+                                break
+                        if not updated:
+                            views.append({"slot": slot_id, "item_id": item_id, "type": 0, "item_id_list": []})
                     character["views"] = views
                     character["level"] = 5
                     character["is_upgraded"] = True
                     mSkin.save()
-                    mger.notify(
-                        method=".lq.NotifyAccountUpdate",
-                        data={"update": {"character": {"characters": [character]}}},
+                    _notify_account_update(
+                        mger,
+                        {"update": {"character": {"characters": [character]}}},
                     )
             mger.respond()
 
@@ -458,9 +493,10 @@ class KinHook(Hook):
                         character["level"] = 5
                         character["is_upgraded"] = True
                         mSkin.save()
-                        mger.notify(
-                            method=".lq.NotifyAccountUpdate",
-                            data={"update": {"character": {"characters": [character]}}},
+                        _notify_account_update(
+                            mger,
+                            {"update": {"character": {"characters": [character]}}},
+                            main_character=(int(char_id), int(avatar_id)),
                         )
             mger.respond()
 
@@ -561,15 +597,16 @@ class KinHook(Hook):
 
         @self.bind(MsgType.Notify, ".lq.NotifyAccountUpdate")
         def _(mger: MsgManager):
-            # 防止服务器推送的原始未契约/默认角色数据覆盖本地皮肤与动态状态
+            # 防止服务器推送的原始未契约/默认角色数据及 4.x main_character(field 18) 覆盖本地皮肤、主页特效与语音
             update = mger.data.get("update")
             if not isinstance(update, dict):
                 return
-            char_upd = update.get("character")
-            if not isinstance(char_upd, dict):
+            mSkin = self._ensure_skin_for_member(mger.member)
+            if not mSkin:
                 return
-            if mSkin := self._ensure_skin_for_member(mger.member):
-                changed = False
+            changed = False
+            char_upd = update.get("character")
+            if isinstance(char_upd, dict):
                 chars = char_upd.get("characters")
                 if isinstance(chars, list) and chars:
                     patched = []
@@ -582,8 +619,23 @@ class KinHook(Hook):
                 if isinstance(char_upd.get("skins"), list) and char_upd["skins"]:
                     char_upd["skins"] = list(self.charinfo_view(mSkin).get("skins", []))
                     changed = True
-                if changed:
-                    mger.amend()
+            # Majsoul 4.x AccountUpdate.main_character (field 18): {1: character_id, 2: skin_id}
+            msg_obj = getattr(mger, "m", None)
+            if msg_obj is not None and hasattr(msg_obj, "get_unknown_field"):
+                raw_mc = msg_obj.get_unknown_field(("update",), 18)
+                if raw_mc is not None:
+                    msg_obj.set_unknown_field(
+                        ("update",),
+                        18,
+                        encode_varint_fields({1: int(mSkin.main_character_id), 2: int(mSkin.avatar_id)}),
+                    )
+                    changed = True
+                    logger.info(
+                        f"[Skins] NotifyAccountUpdate main_character overridden locally: "
+                        f"member={mger.member}, char={mSkin.main_character_id}, skin={mSkin.avatar_id}"
+                    )
+            if changed:
+                mger.amend()
 
         @self.bind(MsgType.Notify, ".lq.NotifyGameFinishReward")
         @self.bind(MsgType.Notify, ".lq.NotifyGameFinishRewardV2")
@@ -799,6 +851,27 @@ class Skin:
             if key in self.keys:
                 setattr(self, key, player[key])
 
+    def effective_views_for(self, character: dict | None = None) -> list[dict]:
+        """合并全局装扮预设与当前角色专属装扮槽位（角色槽位优先生效）。"""
+        merged: dict[int, dict] = {}
+        for slot in self.views:
+            merged[int(slot["slot"])] = dict(slot)
+        ch = character if isinstance(character, dict) else self.character
+        for cv in (ch or {}).get("views") or []:
+            if not isinstance(cv, dict):
+                continue
+            item_id = int(cv.get("item_id") or 0)
+            if item_id <= 0:
+                continue
+            slot_id = int(cv.get("slot") or 0)
+            merged[slot_id] = {
+                "type": 0,
+                "slot": slot_id,
+                "item_id_list": [],
+                "item_id": item_id,
+            }
+        return [merged[k] for k in sorted(merged)]
+
     def update_player(
         self,
         player: dict,
@@ -826,7 +899,7 @@ class Skin:
             if "character" not in exclude and self.character is not None:
                 player["character"] = dict(self.character)
             if "views" not in exclude:
-                player["views"] = self.views
+                player["views"] = self.effective_views_for(self.character)
 
     def save(self):
         with open(self.path, "w", encoding="utf-8") as f:

@@ -74,17 +74,21 @@ class Skins(unittest.TestCase):
         self.assertTrue(len(self.men) > 30 and len(self.women) > 60)
         flags()
         everyone, wardrobe = self.seen()
-        self.assertEqual((len(everyone), len(wardrobe)), (129, 528))
+        total_chars = len(self.hook.resger.character_rows)
+        total_skins = len(self.hook.resger.skin_rows)
+        self.assertGreaterEqual(total_chars, 131)
+        self.assertGreaterEqual(total_skins, 539)
+        self.assertEqual((len(everyone), len(wardrobe)), (total_chars, total_skins))
         flags(hide_male=True)
         chars, skins = self.seen()
         self.assertFalse(chars & self.men)
-        self.assertTrue(self.women <= chars and len(skins) < 528)
+        self.assertTrue(self.women <= chars and len(skins) < total_skins)
         flags(hide_female=True)
         chars, _ = self.seen()
         self.assertEqual(chars & self.women, {200001})  # 当前使用的角色始终保留
         self.assertTrue(self.men <= chars)
         flags()
-        self.assertEqual(len(self.seen()[0]), 129)
+        self.assertEqual(len(self.seen()[0]), total_chars)
 
     def test_random_disabled_never_switches(self):
         self.skin.characterinfo["character_sort"] = [200011, 200002, 200003]
@@ -461,6 +465,79 @@ class SkinProtocolStressTest(unittest.TestCase):
                 self.assertIn(res_acc.data["account"]["avatar_frame"], (305521, 305552))
                 self.assertEqual(hook.mapSkin[17111680].main_character_id, 20000114)
                 self.assertEqual(hook.mapSkin[17111680].avatar_id, 40011402)
+
+    def test_4052_unknown_fields_and_main_character_override(self):
+        from mhm.hook.skins import KinHook
+        from mhm.proto import (
+            Msg,
+            MsgType,
+            Tool,
+            _iter_unknown_fields,
+            _msg_to_dict,
+            encode_varint_fields,
+            liqi_pb2 as pb,
+        )
+
+        # 1) Unknown 4.x fields on Account (e.g. field 38 faith) survive ParseDict amend
+        acc_raw = (
+            Tool.toVarint((1 << 3) | 0) + Tool.toVarint(17111680)
+            + Tool.toVarint((13 << 3) | 0) + Tool.toVarint(400101)
+            + Tool.toVarint((38 << 3) | 0) + Tool.toVarint(98765)
+        )
+        login_raw = (
+            Tool.toVarint((2 << 3) | 0) + Tool.toVarint(17111680)
+            + Tool.toVarint((3 << 3) | 2) + Tool.toVarint(len(acc_raw)) + acc_raw
+        )
+        p_login = pb.ResLogin.FromString(login_raw)
+        m = Msg(proto=p_login, type=MsgType.Res, method=".lq.Lobby.oauth2Login", data=_msg_to_dict(p_login), id=10)
+        m.data["account"]["avatar_id"] = 40011402
+        res_bytes = [b["data"] for b in Tool.fromProtobuf(m.compose[3:]) if b["id"] == 2][0]
+        p_check = pb.ResLogin.FromString(res_bytes)
+        self.assertEqual(p_check.account.avatar_id, 40011402)
+        unk = {u.field_number: u.data for u in _iter_unknown_fields(p_check.account)}
+        self.assertEqual(unk.get(38), 98765)
+
+        # 2) Server NotifyAccountUpdate field 18 (main_character) is cleanly overridden to local char/skin
+        res = relay.load_resource()
+        with tempfile.TemporaryDirectory() as td:
+            hook = KinHook(res, account_dir=Path(td))
+            class _M:
+                def __init__(self):
+                    self.member = 17111680
+                    self.m = None
+                    self.amended = False
+                @property
+                def data(self): return self.m.data
+                @data.setter
+                def data(self, v): self.m.data = v
+                def amend(self): self.amended = True
+                def respond(self, d=None): pass
+                def notify(self, method, data, unknown_overrides=None): pass
+
+            mg = _M()
+            mg.m = Msg(proto=pb.ResLogin(), type=MsgType.Res, method=".lq.Lobby.fastLogin",
+                       data={"account_id": 17111680, "account": {"account_id": 17111680, "avatar_id": 400101}})
+            hook.apply(mg)
+            self.assertTrue(mg.amended)
+            skin = hook.mapSkin[17111680]
+            skin.main_character_id = 20000114
+            skin.character_of(20000114)["skin"] = 40011402
+            skin.save()
+
+            mc_bytes = encode_varint_fields({1: 200001, 2: 400101})
+            upd_bytes = Tool.toVarint((18 << 3) | 2) + Tool.toVarint(len(mc_bytes)) + mc_bytes
+            na_bytes = Tool.toVarint((1 << 3) | 2) + Tool.toVarint(len(upd_bytes)) + upd_bytes
+            p_na = pb.NotifyAccountUpdate.FromString(na_bytes)
+            mg.amended = False
+            mg.m = Msg(proto=p_na, type=MsgType.Notify, method=".lq.NotifyAccountUpdate", data=_msg_to_dict(p_na))
+            hook.apply(mg)
+            self.assertTrue(mg.amended)
+            na_inner = [b["data"] for b in Tool.fromProtobuf(mg.m.compose[1:]) if b["id"] == 2][0]
+            p_na2 = pb.NotifyAccountUpdate.FromString(na_inner)
+            unk18 = [u.data for u in _iter_unknown_fields(p_na2.update) if u.field_number == 18]
+            self.assertEqual(len(unk18), 1)
+            mc_parsed = {b["id"]: b["data"] for b in Tool.fromProtobuf(unk18[0])}
+            self.assertEqual(mc_parsed, {1: 20000114, 2: 40011402})
 
 
 unittest.main(verbosity=1)

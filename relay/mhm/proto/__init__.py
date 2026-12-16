@@ -5,12 +5,16 @@ import inspect
 import logging
 import struct
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal
 
 from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.message import Message
+try:
+    from google.protobuf.unknown_fields import UnknownFieldSet as _UnknownFieldSet
+except ImportError:  # pragma: no cover
+    _UnknownFieldSet = None
 try:
     from loguru import logger
 except ImportError:  # pragma: no cover - fallback when imported outside 1728729701 venv
@@ -40,6 +44,176 @@ def _msg_to_dict(proto_obj: Message) -> dict:
     )
 
 
+def encode_varint_fields(fields_map: dict[int, int]) -> bytes:
+    """Encode a flat protobuf message of uint32/int32 varint fields (e.g. MainCharacterUpdate)."""
+    out = bytearray()
+    for field_num in sorted(fields_map):
+        val = int(fields_map[field_num])
+        if val < 0:
+            val &= (1 << 64) - 1
+        out.extend(Tool.toVarint((int(field_num) << 3) | 0))
+        out.extend(Tool.toVarint(val))
+    return bytes(out)
+
+
+def _encode_unknown_entry(field_number: int, wire_type: int, data) -> bytes:
+    tag = Tool.toVarint((int(field_number) << 3) | int(wire_type))
+    if wire_type == 0:  # varint
+        v = int(data)
+        if v < 0:
+            v &= (1 << 64) - 1
+        return tag + Tool.toVarint(v)
+    if wire_type == 1:  # fixed64
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else struct.pack("<Q", int(data))
+        return tag + raw
+    if wire_type == 2:  # length-delimited
+        raw = bytes(data)
+        return tag + Tool.toVarint(len(raw)) + raw
+    if wire_type == 5:  # fixed32
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else struct.pack("<I", int(data))
+        return tag + raw
+    return b""
+
+
+def _iter_unknown_fields(proto_obj: Message):
+    if _UnknownFieldSet is not None:
+        try:
+            return _UnknownFieldSet(proto_obj)
+        except Exception:
+            pass
+    try:
+        return proto_obj.UnknownFields()
+    except Exception:
+        return ()
+
+
+def _encode_unknown_fields(proto_obj: Message, exclude_numbers: set[int] | None = None) -> bytes:
+    """Serialize all unknown fields on proto_obj back to wire bytes, optionally omitting specific field numbers."""
+    unk = _iter_unknown_fields(proto_obj)
+    if not unk:
+        return b""
+    out = bytearray()
+    for item in unk:
+        fnum = int(item.field_number)
+        if exclude_numbers and fnum in exclude_numbers:
+            continue
+        out.extend(_encode_unknown_entry(fnum, int(item.wire_type), item.data))
+    return bytes(out)
+
+
+def _submsg_identity(sub: Message, idx: int) -> tuple[str, int]:
+    for attr in ("account_id", "charid", "id", "slot", "index"):
+        if hasattr(sub, attr):
+            try:
+                val = int(getattr(sub, attr))
+                if val:
+                    return (attr, val)
+            except Exception:
+                pass
+    return ("_idx", idx)
+
+
+def _snapshot_unknown_tree(proto_obj: Message) -> dict:
+    """Recursively snapshot unknown fields on proto_obj and all nested submessages before ParseDict clears them."""
+    snap: dict = {"_raw": _encode_unknown_fields(proto_obj), "fields": {}, "repeated": {}}
+    try:
+        present = proto_obj.ListFields()
+    except Exception:
+        return snap
+    for fd, val in present:
+        if fd.type != fd.TYPE_MESSAGE:
+            continue
+        if fd.label == fd.LABEL_REPEATED:
+            # Map fields also have LABEL_REPEATED + TYPE_MESSAGE; skip map entries
+            if fd.message_type and fd.message_type.GetOptions().map_entry:
+                continue
+            entries: list[tuple[tuple[str, int], dict]] = []
+            for idx, item in enumerate(val):
+                child = _snapshot_unknown_tree(item)
+                if child["_raw"] or child["fields"] or child["repeated"]:
+                    entries.append((_submsg_identity(item, idx), child))
+            if entries:
+                snap["repeated"][fd.name] = entries
+        else:
+            child = _snapshot_unknown_tree(val)
+            if child["_raw"] or child["fields"] or child["repeated"]:
+                snap["fields"][fd.name] = child
+    return snap
+
+
+def _apply_unknown_overrides(
+    proto_obj: Message,
+    path: tuple[str, ...],
+    overrides: dict[tuple[str, ...], dict[int, bytes | None]],
+) -> set[int]:
+    """Merge length-delimited/raw field overrides for the current message path; returns overridden field numbers."""
+    ov = overrides.get(path)
+    if not ov:
+        return set()
+    overridden: set[int] = set()
+    extra = bytearray()
+    for fnum, raw_payload in ov.items():
+        overridden.add(int(fnum))
+        if raw_payload is None:
+            continue
+        extra.extend(_encode_unknown_entry(int(fnum), 2, raw_payload))
+    if extra:
+        proto_obj.MergeFromString(bytes(extra))
+    return overridden
+
+
+def _restore_unknown_tree(
+    proto_obj: Message,
+    snap: dict | None,
+    overrides: dict[tuple[str, ...], dict[int, bytes | None]] | None = None,
+    path: tuple[str, ...] = (),
+) -> None:
+    """Restore snapshotted unknown fields onto proto_obj after ParseDict, applying any explicit overrides."""
+    overrides = overrides or {}
+    overridden = _apply_unknown_overrides(proto_obj, path, overrides)
+    if snap:
+        raw = snap.get("_raw") or b""
+        if raw:
+            if overridden:
+                # Re-filter snapshotted unknown bytes to exclude overridden field numbers
+                tmp = proto_obj.__class__()
+                tmp.MergeFromString(raw)
+                filtered = _encode_unknown_fields(tmp, exclude_numbers=overridden)
+                if filtered:
+                    proto_obj.MergeFromString(filtered)
+            else:
+                proto_obj.MergeFromString(raw)
+        for fname, child_snap in (snap.get("fields") or {}).items():
+            try:
+                if proto_obj.HasField(fname):
+                    _restore_unknown_tree(getattr(proto_obj, fname), child_snap, overrides, path + (fname,))
+            except Exception:
+                pass
+        for fname, entries in (snap.get("repeated") or {}).items():
+            try:
+                rep = getattr(proto_obj, fname)
+            except Exception:
+                continue
+            by_key = {k: v for k, v in entries}
+            for idx, item in enumerate(rep):
+                ident = _submsg_identity(item, idx)
+                child_snap = by_key.get(ident) or by_key.get(("_idx", idx))
+                if child_snap:
+                    _restore_unknown_tree(item, child_snap, overrides, path + (fname,))
+    # Also apply overrides targeting nested singular submessages that had no prior unknown fields
+    for ov_path in list(overrides.keys()):
+        if len(ov_path) == len(path) + 1 and ov_path[: len(path)] == path:
+            fname = ov_path[-1]
+            if snap and fname in (snap.get("fields") or {}):
+                continue
+            try:
+                sub = getattr(proto_obj, fname)
+                if isinstance(sub, Message):
+                    _restore_unknown_tree(sub, None, overrides, ov_path)
+            except Exception:
+                pass
+
+
 class MsgType(Enum):
     """Game websocket message type"""
 
@@ -61,13 +235,45 @@ class Msg:
     id: int = 0
     # Status: "Original", "Droped", "Modified", "To Modified"
     status: Literal["Og", "Dp", "Md", "ToMd"] = "Og"
+    unknown_overrides: dict[tuple[str, ...], dict[int, bytes | None]] = field(default_factory=dict)
+
+    def _resolve_submsg(self, path: tuple[str, ...]) -> Message | None:
+        obj = self.proto
+        if obj is None:
+            return None
+        for part in path:
+            try:
+                if not obj.HasField(part):
+                    return None
+                obj = getattr(obj, part)
+            except Exception:
+                return None
+        return obj
+
+    def get_unknown_field(self, path: tuple[str, ...], field_number: int) -> bytes | None:
+        sub = self._resolve_submsg(path)
+        if sub is None:
+            return None
+        try:
+            for item in _iter_unknown_fields(sub):
+                if int(item.field_number) == int(field_number):
+                    return bytes(item.data) if isinstance(item.data, (bytes, bytearray)) else Tool.toVarint(int(item.data))
+        except Exception:
+            return None
+        return None
+
+    def set_unknown_field(self, path: tuple[str, ...], field_number: int, payload: bytes | None) -> None:
+        self.unknown_overrides.setdefault(tuple(path), {})[int(field_number)] = payload
 
     @property
     def compose(self):
         if self.proto is None:
             raise ValueError(f"Cannot compose schema-less Msg: {self.method}")
         head = self.type.value.to_bytes(length=1, byteorder="little")
-        proto_obj = ParseDict(js_dict=self.data, message=self.proto)
+        unknown_snap = _snapshot_unknown_tree(self.proto)
+        proto_obj = ParseDict(js_dict=self.data, message=self.proto.__class__())
+        _restore_unknown_tree(proto_obj, unknown_snap, self.unknown_overrides)
+        self.proto = proto_obj
 
         data_0 = b"" if self.type == MsgType.Res else self.method.encode()
         data_1 = proto_obj.SerializePartialToString()
@@ -145,6 +351,7 @@ class MsgManager:
             (MsgType.Res, ".lq.Lobby.login"),
             (MsgType.Res, ".lq.Lobby.emailLogin"),
             (MsgType.Res, ".lq.Lobby.oauth2Login"),
+            (MsgType.Res, ".lq.Lobby.fastLogin"),
         ]:
             account_id = gm_msg.data.get("account_id")
             if account_id:
@@ -201,11 +408,20 @@ class MsgManager:
             "inject.websocket", self.flow, True, content, False
         )  # to_client is always true for security reasons
 
-    def notify(self, method: str, data: dict):
+    def notify(
+        self,
+        method: str,
+        data: dict,
+        unknown_overrides: dict[tuple[str, ...], dict[int, bytes | None]] | None = None,
+    ):
         oto = Tool.protoTypeOf(method, MsgType.Notify)
 
         content = Msg(
-            proto=oto(), type=MsgType.Notify, method=method, data=data
+            proto=oto(),
+            type=MsgType.Notify,
+            method=method,
+            data=data,
+            unknown_overrides=unknown_overrides or {},
         ).compose
 
         # inject.websocket flow to_client message is_text
@@ -390,6 +606,8 @@ class Tool:
 
     @staticmethod
     def tryProtoTypeOf(method_name: str, msg_type: MsgType) -> type[Message] | None:
+        if method_name == ".lq.Lobby.fastLogin" and msg_type == MsgType.Res:
+            return getattr(pb, "ResLogin", None)
         try:
             return Tool.protoTypeOf(method_name, msg_type)
         except (KeyError, AttributeError, ValueError):
