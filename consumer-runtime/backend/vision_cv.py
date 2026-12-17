@@ -2216,6 +2216,11 @@ def _read_row(rgb,intent,threshold):
                 ink_ratio = float((bright_ink & dark_rim).mean())
                 if not (0.015 <= ink_ratio <= 0.48):
                     continue
+                if target_key in ('riichi', 'hora'):
+                    # Require crisp white/cream outlined calligraphy (rejects peach/orange anime skin/robes on red mats)
+                    white_ink = float(((txt[:, :, 0] > 205) & (txt[:, :, 1] > 195) & (txt[:, :, 2] > 160) & dark_rim).mean())
+                    if white_ink < 0.015:
+                        continue
                 sc_eff = min(0.92, max(threshold, 0.80 + 0.12 * c_ratio))
                 hit_d = dict(
                     verification_status='verified',
