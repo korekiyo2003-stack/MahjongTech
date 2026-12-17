@@ -1,0 +1,8 @@
+# RIICHI CONSUMER APP Configuration
+service:
+  name: "RIICHI-CONSUMER-APP"
+  host: "127.0.0.1"
+  port: 8780
+  core_runtime_root: "D:/AImajon/RIICHI-LAB"
+  releases_root: "D:/AImajon/AI-RELEASES"
+  user_prefs_file: "user_prefs.json"

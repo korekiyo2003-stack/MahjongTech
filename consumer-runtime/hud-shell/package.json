@@ -1,0 +1,10 @@
+{
+  "name": "riichi-hud-overlay",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Borderless topmost transparent WebView overlay shell for 127.0.0.1:8780/hud/",
+  "main": "main.cjs",
+  "scripts": {
+    "package": "node package.mjs"
+  }
+}

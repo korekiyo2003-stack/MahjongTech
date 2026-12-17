@@ -1,0 +1,175 @@
+{
+  "zh": {
+    "fonts": [
+      "msyhbd.ttc",
+      "msyh.ttc"
+    ],
+    "pass": [
+      "跳过",
+      "跳過",
+      "过",
+      "過",
+      "取消"
+    ],
+    "chi": [
+      "吃"
+    ],
+    "pon": [
+      "碰"
+    ],
+    "kan": [
+      "杠",
+      "明杠",
+      "大明杠",
+      "暗杠",
+      "加杠"
+    ],
+    "riichi": [
+      "立直"
+    ],
+    "hora": [
+      "和",
+      "荣",
+      "荣和",
+      "自摸",
+      "和了"
+    ],
+    "ryukyoku": [
+      "九种九牌",
+      "流局"
+    ],
+    "north": [
+      "拔北",
+      "北拔"
+    ]
+  },
+  "ja": {
+    "fonts": [
+      "meiryob.ttc",
+      "YuGothB.ttc",
+      "msyhbd.ttc"
+    ],
+    "pass": [
+      "スキップ",
+      "パス",
+      "キャンセル",
+      "見送り"
+    ],
+    "chi": [
+      "チー"
+    ],
+    "pon": [
+      "ポン"
+    ],
+    "kan": [
+      "カン",
+      "暗カン",
+      "加カン"
+    ],
+    "riichi": [
+      "リーチ"
+    ],
+    "hora": [
+      "ロン",
+      "ツモ"
+    ],
+    "ryukyoku": [
+      "九種九牌"
+    ],
+    "north": [
+      "北抜き"
+    ]
+  },
+  "en": {
+    "fonts": [
+      "arialbd.ttf",
+      "arial.ttf",
+      "msyhbd.ttc",
+      "meiryob.ttc"
+    ],
+    "pass": [
+      "Pass",
+      "Skip",
+      "Cancel"
+    ],
+    "chi": [
+      "Chi",
+      "Chii"
+    ],
+    "pon": [
+      "Pon"
+    ],
+    "kan": [
+      "Kan",
+      "Ankan",
+      "Kakan",
+      "Daiminkan",
+      "Closed Kan",
+      "Added Kan",
+      "Open Kan"
+    ],
+    "riichi": [
+      "Riichi",
+      "Reach"
+    ],
+    "hora": [
+      "Ron",
+      "Tsumo",
+      "Self Draw",
+      "Self-Draw"
+    ],
+    "ryukyoku": [
+      "Nine Terminals",
+      "Abortive Draw",
+      "Nine Tiles"
+    ],
+    "north": [
+      "Kita",
+      "North",
+      "Nuki"
+    ]
+  },
+  "zh-Hant": {
+    "fonts": [
+      "msjhbd.ttc",
+      "msjh.ttc",
+      "msyhbd.ttc"
+    ],
+    "chi": [
+      "吃"
+    ],
+    "pon": [
+      "碰"
+    ],
+    "kan": [
+      "槓",
+      "暗槓",
+      "明槓",
+      "大明槓",
+      "加槓"
+    ],
+    "riichi": [
+      "立直"
+    ],
+    "hora": [
+      "和",
+      "榮",
+      "榮和",
+      "自摸",
+      "和了"
+    ],
+    "north": [
+      "拔北",
+      "北拔"
+    ],
+    "ryukyoku": [
+      "九種九牌",
+      "流局"
+    ],
+    "pass": [
+      "跳過",
+      "過",
+      "取消"
+    ]
+  }
+}

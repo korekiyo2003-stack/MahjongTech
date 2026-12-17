@@ -1,11 +1,34 @@
-# 麻将科技（消费端、登录服务、管理页）
+# 麻将科技（消费端、一键启动器与实时 HUD 运行时）
 
-给群友免费用的雀魂皮肤、复盘和资讯软件。只有名单里的 QQ 号能登录。群：592911491。
+给群友免费用的雀魂全皮肤装扮、实时 HUD 辅助、牌谱复盘和资讯软件。只有群名单里的 QQ 号能免费登录使用，**交流与免费开通 QQ 群：`592911491`**。
+
+## 快速下载与拉取
+
+- **方式一（推荐，免配置直接运行）**：前往 [GitHub Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 直接下载 `MahjongTech-Consumer.exe`（单文件消费端启动器）或 `MahjongTech-Consumer-v1.2.0-Full.zip`（含启动器 + 完整后端/HUD 运行时）。
+- **方式二（Git 直接拉取仓库，包含启动器与全部所需文件）**：
+  ```powershell
+  git clone https://github.com/korekiyo2003-stack/MahjongTech.git
+  ```
+  拉取后可直接运行：
+  - 消费端启动器：`release\消费端 1.2.0\麻将科技.exe`
+  - 一键部署后端与 HUD 环境：`consumer-runtime\scripts\one_click_deploy.bat`
+- **加群免费开通**：加入 **QQ 群 `592911491`**，在群内 `@机器人 你的QQ号` 即可申请免费使用。
+
+## v1.2.0 最新更新
+
+- **多皮肤独立视觉分支（`skin_profiles.py`）**：隔离原版经典、猫爪鱼鱼 + 二次元插画桌布、星夜城市桌布等皮肤策略，大厅切预设 2 秒内自动热同步，互不干扰。
+- **简中 / 繁中 / 日文 / 英文四语平替识别**：局内吃/碰/杠/立直/和/九种九牌/跳过新增槽位 + 唯一色底 + 描边字形语言无关引擎；自动续局 OCR 四语归一化补齐。
+- **对局与 HUD 稳定性修复**：修复立直宣言切 `5m` 悬停误拒、副露左粘连偏切、白板宝牌反光误拒、和牌与立直色域冲突、错误码 `151` 误拉黑段位及 5 处 HUD 交互/高 DPI 尺寸 Bug。
+
+## 目录结构
 
 | 位置 | 是什么 |
 | --- | --- |
-| `release\消费端 <版本>\麻将科技.exe` | 发给用户的成品，单个文件 |
-| `release\旧版` | 以前的成品 |
+| `release\消费端 1.2.0\麻将科技.exe` | 发给用户的消费端单文件启动器（仓库内可直接拉取） |
+| `consumer-runtime\backend` | 消费端后端核心（多皮肤隔离、四语视觉识别、自动续局与实时监看） |
+| `consumer-runtime\scripts` | 一键部署与启停脚本（`one_click_deploy.bat`、`deploy_consumer_env.py`、`start_consumer.ps1`） |
+| `consumer-runtime\dist-hud` | 最新编译的实时 HUD 前端资源 |
+| `consumer-runtime\hud-shell` | 独立 Electron 悬浮窗外壳源码（支持 1/2/3 窗、置顶、透明度、鼠标穿透） |
 | `检查清单.md` | 发放前自己过一遍的项目 |
 | `desktop` | 消费端源码（Tauri + React） |
 | `cloud` | 登录服务和管理页（Cloudflare Worker），**唯一的正式源码** |

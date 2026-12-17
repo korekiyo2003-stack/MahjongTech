@@ -1,0 +1,95 @@
+{
+  "schema": 1,
+  "fit_mode": "fit_16x9",
+  "borders": {
+    "left": 0.0,
+    "top": 0.0,
+    "right": 0.0,
+    "bottom": 0.0
+  },
+  "status_bar": {
+    "offset_y": 0.0,
+    "height": 56.0
+  },
+  "global": {
+    "offset_x": 0.0,
+    "offset_y": 0.0,
+    "scale_x": 1.0,
+    "scale_y": 1.0
+  },
+  "zones": {
+    "hand": {
+      "offset_x": 0.0,
+      "offset_y": 0.0
+    },
+    "meld": {
+      "offset_x": 0.0,
+      "offset_y": 0.0
+    },
+    "button": {
+      "offset_x": 0.0,
+      "offset_y": 0.0
+    },
+    "river": {
+      "offset_x": 0.0,
+      "offset_y": 0.0
+    }
+  },
+  "resolutions": {
+    "2776x1511": {
+      "fit_mode": "stretch",
+      "offset_x": 0.0,
+      "offset_y": 0.0,
+      "scale_x": 1.0,
+      "scale_y": 1.0,
+      "borders": {
+        "left": 0.0,
+        "top": 0.0,
+        "right": 0.0,
+        "bottom": 0.0
+      },
+      "zones": {
+        "button": {
+          "offset_x": 0.0,
+          "offset_y": 0.0
+        },
+        "meld": {
+          "offset_x": 0.0,
+          "offset_y": 0.0
+        },
+        "hand": {
+          "offset_x": 0.0,
+          "offset_y": 0.0
+        }
+      }
+    },
+    "1920x1080": {
+      "fit_mode": "fit_16x9",
+      "offset_x": 0.0,
+      "offset_y": 0.0,
+      "scale_x": 1.0,
+      "scale_y": 1.0,
+      "borders": {
+        "left": 0.0,
+        "top": 0.0,
+        "right": 0.0,
+        "bottom": 0.0
+      },
+      "zones": {}
+    },
+    "1280x720": {
+      "fit_mode": "fit_16x9",
+      "offset_x": 0.0,
+      "offset_y": 0.0,
+      "scale_x": 1.0,
+      "scale_y": 1.0,
+      "borders": {
+        "left": 0.0,
+        "top": 0.0,
+        "right": 0.0,
+        "bottom": 0.0
+      },
+      "zones": {}
+    }
+  }
+}
