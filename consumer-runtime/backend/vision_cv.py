@@ -1124,7 +1124,10 @@ class InGameBoardVisionLocator:
             strip_ivory=np.where(raised,np.maximum(strip_ivory,alt),strip_ivory)
         strip_edges = vx_edge[ry0:ry1, :].mean(axis=0)
         col_sm = ndimage.uniform_filter1d(strip_ivory.astype(np.float32), size=max(3, int(round(tile_h * 0.18))))
-        col_active = col_sm >= max(0.32, float(col_sm.max()) * 0.40)
+        # Dense-ink tiles (e.g. 8p/1s catpaw/peacock at 1080p) can dip to ~0.31 ivory while white P melds hit 0.96;
+        # keep col_active below 0.30 so a dense tile never splits a short melded hand in half!
+        col_thresh = max(0.26, float(col_sm.max()) * 0.28) if bool(getattr(profile, "use_seam_comb_filter", False)) else max(0.28, float(col_sm.max()) * 0.30)
+        col_active = col_sm >= col_thresh
 
         # Find contiguous tile-strip clusters horizontally (base hand cluster + optional right tsumo tile!)
         lbl_x, n_clusters = ndimage.label(col_active)
