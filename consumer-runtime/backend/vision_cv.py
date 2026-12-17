@@ -2160,7 +2160,15 @@ def _read_row(rgb,intent,threshold):
                 top_s, bot_s = round(cy_s - 54 * sy), round(cy_s + 58 * sy)
                 if left_s < 0 or right_s > w or top_s < 0 or bot_s > h:
                     continue
-                strip = rgb[round(cy_s + 38 * sy) : bot_s, left_s:right_s].astype(np.int16)
+                if target_key == 'pass':
+                    strip = rgb[round(cy_s + 38 * sy) : bot_s, left_s:right_s].astype(np.int16)
+                else:
+                    # Sample inner bottom trapezoid strip (±78*sx, +36..+56*sy) below the white lettering
+                    # and inside the slanted corners so colored tablecloths never bleed in.
+                    strip = rgb[
+                        round(cy_s + 36 * sy) : round(cy_s + 56 * sy),
+                        round(cx_s - 78 * sx) : round(cx_s + 78 * sx),
+                    ].astype(np.int16)
                 if not strip.size:
                     continue
                 R, G, B = strip.transpose(2, 0, 1)
@@ -2183,13 +2191,15 @@ def _read_row(rgb,intent,threshold):
                     if c_ratio < 0.58:
                         continue
                 elif target_key == 'riichi':
-                    c_ratio = float(((R - G > 24) & (G - B > 14)).mean())
-                    if c_ratio < 0.62:
+                    # Saturated orange-amber trapezoid base: excludes both crimson 'hora' (G<=B)
+                    # and low-chroma beige/yellow tablecloth spotlights (R-G<=42 or R-B<=78).
+                    c_ratio = float(((R - G > 42) & (G - B > 12) & (R - B > 78)).mean())
+                    if c_ratio < 0.60:
                         continue
                 elif target_key == 'hora':
-                    # Strict crimson red (excludes orange-gold 'riichi' when both 'tsumo/ron' and 'riichi' appear!)
-                    c_ratio = float(((R - G > 45) & (R - B > 35) & (G < 115)).mean())
-                    if c_ratio < 0.62:
+                    # Strict crimson red (excludes orange-gold 'riichi' where G-B>=12!)
+                    c_ratio = float(((R - G > 45) & (R - B > 35) & (G < 115) & (G - B < 12)).mean())
+                    if c_ratio < 0.60:
                         continue
                 else:
                     continue
