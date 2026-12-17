@@ -930,6 +930,106 @@ def match_template_zncc(
     return None
 
 
+def _detect_rank_certificate_scroll(
+    frame_rgb: np.ndarray,
+    full_text: str = "",
+) -> Optional[Tuple[VisionTarget, Dict[str, Any]]]:
+    """Detect Majsoul's Rank-Up Certificate Scroll ('雀力认定 / 认定书') modal across all 4 languages.
+
+    Visual invariants (resolution-independent):
+      1. Dark dimmed outer backdrop on both left (x=0.00..0.14) and right (x=0.84..1.00) edges (mean luma < 55).
+      2. Vertical navy scroll border on the left side of the scroll (x=0.22..0.27, y=0.18..0.82, navy >= 0.45).
+      3. Warm cream/parchment scroll body in the center (x=0.30..0.72, y=0.20..0.80, parchment >= 0.55).
+      4. Top-right crimson '×' close button in x=0.75..0.81, y=0.10..0.22 (or OCR keyword boost).
+    """
+    fh, fw = int(frame_rgb.shape[0]), int(frame_rgb.shape[1])
+    if fw < 320 or fh < 180:
+        return None
+
+    def _crop_frac(u0: float, v0: float, u1: float, v1: float) -> Tuple[np.ndarray, int, int]:
+        x0 = max(0, min(fw - 1, int(round(fw * u0))))
+        y0 = max(0, min(fh - 1, int(round(fh * v0))))
+        x1 = max(x0 + 1, min(fw, int(round(fw * u1))))
+        y1 = max(y0 + 1, min(fh, int(round(fh * v1))))
+        return frame_rgb[y0:y1, x0:x1], x0, y0
+
+    left_bg, _, _ = _crop_frac(0.00, 0.10, 0.14, 0.90)
+    right_bg, _, _ = _crop_frac(0.84, 0.10, 1.00, 0.90)
+    left_luma = float(np.mean(0.299 * left_bg[:, :, 0] + 0.587 * left_bg[:, :, 1] + 0.114 * left_bg[:, :, 2]))
+    right_luma = float(np.mean(0.299 * right_bg[:, :, 0] + 0.587 * right_bg[:, :, 1] + 0.114 * right_bg[:, :, 2]))
+    if left_luma >= 55.0 or right_luma >= 55.0:
+        return None
+
+    navy_patch, _, _ = _crop_frac(0.22, 0.18, 0.27, 0.82)
+    nr = navy_patch[:, :, 0].astype(np.int16)
+    nb = navy_patch[:, :, 2].astype(np.int16)
+    navy_ratio = float(np.mean(((nb - nr) >= 25) & (nb >= 65)))
+    if navy_ratio < 0.45:
+        return None
+
+    parch_patch, _, _ = _crop_frac(0.30, 0.20, 0.72, 0.80)
+    pr = parch_patch[:, :, 0].astype(np.int16)
+    pg = parch_patch[:, :, 1].astype(np.int16)
+    pb = parch_patch[:, :, 2].astype(np.int16)
+    pluma = 0.299 * pr + 0.587 * pg + 0.114 * pb
+    pchroma = np.maximum(np.maximum(pr, pg), pb) - np.minimum(np.minimum(pr, pg), pb)
+    parch_ratio = float(
+        np.mean((pluma >= 135.0) & (pr >= pg - 4) & (pg >= pb - 4) & ((pr - pb) >= 8) & (pchroma <= 65))
+    )
+    if parch_ratio < 0.55:
+        return None
+
+    red_patch, rx0, ry0 = _crop_frac(0.75, 0.10, 0.81, 0.22)
+    rr = red_patch[:, :, 0].astype(np.int16)
+    rg = red_patch[:, :, 1].astype(np.int16)
+    rb = red_patch[:, :, 2].astype(np.int16)
+    red_mask = ((rr - rg) >= 50) & ((rr - rb) >= 50) & (rr >= 135)
+    ys, xs = np.nonzero(red_mask)
+    red_px = int(len(xs))
+    min_red_px = max(25, int(round(40.0 * (fw * fh) / (1280.0 * 720.0))))
+
+    norm_ft = full_text.lower()
+    ocr_cert_hit = any(kw in norm_ft for kw in ("认定", "認定", "雀力", "鉴于", "鑑於", "certificate"))
+
+    if red_px >= min_red_px:
+        raw_x = float(rx0) + float(xs.mean())
+        raw_y = float(ry0) + float(ys.mean())
+        cx_1280 = raw_x * (1280.0 / float(max(1, fw)))
+        cy_720 = raw_y * (720.0 / float(max(1, fh)))
+        score = 0.97
+        cv_method = "rank_certificate_close"
+    elif ocr_cert_hit:
+        cx_1280, cy_720 = 996.0, 108.0
+        raw_x = cx_1280 * fw / 1280.0
+        raw_y = cy_720 * fh / 720.0
+        score = 0.92
+        cv_method = "rank_certificate_close_ocr"
+    else:
+        return None
+
+    target = VisionTarget(
+        name="dialog_confirm",
+        x_1280=cx_1280,
+        y_720=cy_720,
+        raw_x=raw_x,
+        raw_y=raw_y,
+        score=score,
+        used_template=False,
+        cv_method=cv_method,
+        grounded=True,
+    )
+    meta = {
+        "rank_certificate": True,
+        "left_bg_luma": round(left_luma, 1),
+        "right_bg_luma": round(right_luma, 1),
+        "navy_ratio": round(navy_ratio, 3),
+        "parchment_ratio": round(parch_ratio, 3),
+        "red_close_px": red_px,
+        "ocr_cert_hit": ocr_cert_hit,
+    }
+    return target, meta
+
+
 def _detect_warm_button(frame_rgb: np.ndarray, roi_1280: Optional[Tuple[int, int, int, int]], *, min_pixels: int = 240) -> Optional[VisionTarget]:
     """Detect Majsoul gold/amber action pill via connected-component segmentation (scale-agnostic)."""
     fh, fw = int(frame_rgb.shape[0]), int(frame_rgb.shape[1])
@@ -1315,6 +1415,30 @@ class WindowVisionRecognizer:
         drawer_header_text = "".join(ln["norm"] for ln in drawer_header_lines)
         top_right_text = "".join(ln["norm"] for ln in top_right_lines)
         full_text = "".join(ln["norm"] for ln in lines)
+
+        # Special promotion modal: Majsoul '雀力认定 / 认定书' scroll (has top-right red '×' close button instead of gold '确认')
+        cert_hit = _detect_rank_certificate_scroll(frame_rgb, full_text=full_text)
+        if cert_hit is not None:
+            cert_target, cert_meta = cert_hit
+            targets["dialog_confirm"] = cert_target
+            if isinstance(viewport_transform, dict) and isinstance(viewport_transform.get("crop_rect"), (list, tuple)):
+                ox_c, oy_c, cw_c, ch_c = [float(v) for v in viewport_transform["crop_rect"]]
+                fx_pt = cert_target.raw_x if cert_target.raw_x is not None else (cert_target.x_1280 * fw / 1280.0)
+                fy_pt = cert_target.raw_y if cert_target.raw_y is not None else (cert_target.y_720 * fh / 720.0)
+                cert_target.raw_x = ox_c + (fx_pt / float(max(1, fw))) * cw_c
+                cert_target.raw_y = oy_c + (fy_pt / float(max(1, fh))) * ch_c
+            return VisionAnalysis(
+                screen="dialog",
+                confidence=cert_target.score,
+                targets=targets,
+                locked_tiers=[],
+                details={
+                    "ocr_lines": len(lines),
+                    "ocr_sample": [ln["text"] for ln in lines[:12]],
+                    "dialog_text": "雀力认定书（段位晋升）",
+                    **cert_meta,
+                },
+            )
 
         # Collect landmark correspondences [(canonical_1280_xy, actual_1280_xy)] for live affine fit
         calib_pairs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
