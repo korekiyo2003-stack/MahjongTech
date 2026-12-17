@@ -2219,9 +2219,9 @@ def _read_row(rgb,intent,threshold):
                     if c_ratio < 0.60:
                         continue
                 elif target_key == 'hora':
-                    # Strict bright crimson red (R>115 excludes dark-red tablecloths; G-B<10 excludes orange-gold 'riichi')
-                    c_ratio = float(((R - G > 45) & (R - B > 35) & (R > 115) & (G < 115) & (G - B < 10)).mean())
-                    if c_ratio < 0.60:
+                    # Strict crimson red (R>95 keeps dark-purple-tinted '自摸/荣' >=0.70 while excluding dark-red avatar R~88; G-B<10 excludes orange-gold 'riichi')
+                    c_ratio = float(((R - G > 45) & (R - B > 35) & (R > 95) & (G < 115) & (G - B < 10)).mean())
+                    if c_ratio < 0.56:
                         continue
                 else:
                     continue
