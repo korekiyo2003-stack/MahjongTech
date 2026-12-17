@@ -3581,7 +3581,7 @@ class RealClientExecutor(MajsoulExecutor):
         from backend.vision_cv import _intent
         if _intent(kind) != "pass":
             return
-        if (not hit or hit.get("cv_method") not in ("roi_hsv_edge_hash","row_ncc")
+        if (not hit or hit.get("cv_method") not in ("roi_hsv_edge_hash","row_ncc","row_slot_color_i18n")
                 or hit.get("visual_state") != "pass" or not anchor):
             raise RuntimeError("PASS requires an independently verified label and anchor")
         l,t,r,b = hit["target_bbox"]
@@ -3875,7 +3875,10 @@ class RealClientExecutor(MajsoulExecutor):
                             and fresh.get("verification_status") == "verified"
                             and fresh.get("visual_state") == hit["intent"]
                             and fresh.get("glyph") == hit.get("glyph")
-                            and not (hit.get("cv_method") == "row_ncc" and fresh.get("cv_method") != "row_ncc")
+                            and not (
+                                hit.get("cv_method") in ("row_ncc", "row_slot_color_i18n")
+                                and fresh.get("cv_method") not in ("row_ncc", "row_slot_color_i18n")
+                            )
                             and time.monotonic() - tick < (.45 if kind == "afk_yes" else self.FRAME_TTL)
                         )
                         if same_verified_button and max(abs(x - y) for x, y in zip(hit["client_xy"], fresh["client_xy"])) > tolerance:
