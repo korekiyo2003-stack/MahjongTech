@@ -2200,8 +2200,8 @@ def _read_row(rgb,intent,threshold):
                     if c_ratio < 0.60:
                         continue
                 elif target_key == 'hora':
-                    # Strict crimson red (excludes orange-gold 'riichi' where G-B>=12!)
-                    c_ratio = float(((R - G > 45) & (R - B > 35) & (G < 115) & (G - B < 12)).mean())
+                    # Strict bright crimson red (R>115 excludes dark-red tablecloths; G-B<10 excludes orange-gold 'riichi')
+                    c_ratio = float(((R - G > 45) & (R - B > 35) & (R > 115) & (G < 115) & (G - B < 10)).mean())
                     if c_ratio < 0.60:
                         continue
                 else:

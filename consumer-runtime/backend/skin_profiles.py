@@ -84,6 +84,21 @@ NIGHT_CITY_CLASSIC = SkinVisualProfile(
     drawn_face_half_min=0.12,
 )
 
+RED_WARM_MAT = SkinVisualProfile(
+    profile_id="red_warm_mat",
+    display_name="红/暖色插画桌布（新春红等）",
+    tablecloth_ids=(30580016,),
+    tile_face_ids=(),
+    ivory_luma_min=148.0,
+    ivory_chroma_max=72.0,
+    use_adaptive_valley_split=True,
+    use_seam_comb_filter=True,
+    tsumo_right_bleed_anchor=True,
+    five_variant_policy="both_variants_with_fallback",
+    drawn_face_ivory_min=0.28,
+    drawn_face_half_min=0.12,
+)
+
 ILLUSTRATED_MAT = SkinVisualProfile(
     profile_id="illustrated_mat",
     display_name="亮色插画桌布（自动检测）",
@@ -135,6 +150,7 @@ SKIN_PROFILES: Dict[str, SkinVisualProfile] = {
         CLASSIC_DEFAULT,
         CATPAW_FISH_ANIME,
         NIGHT_CITY_CLASSIC,
+        RED_WARM_MAT,
         ILLUSTRATED_MAT,
         CUSTOM_TILE_FACE,
         DARK_TILE_FACE,
