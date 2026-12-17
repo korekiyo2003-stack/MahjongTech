@@ -1069,24 +1069,38 @@ class InGameBoardVisionLocator:
                 viable = v
                 used_frac = frac
                 break
-        if not viable:
+        if not viable or (bool(getattr(profile, "use_adaptive_valley_split", False)) and len(viable[-1]) > int(round(fh * 0.17))):
             if not bool(getattr(profile, "use_adaptive_valley_split", False)):
                 return None
-            # Bright illustrated tablecloth merged with the hand row across the whole bottom 34%:
-            # isolate the bottom-most hand peak (last 22% of frame) and cut upward at the deepest valley above it.
+            # Bright/pale-gray tablecloth merged with the hand row across the whole bottom 34%
+            # (especially during dimmed riichi): use vertical edge energy (tiles have crisp borders/glyphs,
+            # flat tablecloth does not!) to isolate the exact bottom hand band first.
             bh = int(band.shape[0])
-            bot_start = max(0, bh - int(round(fh * 0.22)))
-            if bh - bot_start < min_tile_h:
-                return None
-            local_peak = bot_start + int(np.argmax(row_sm[bot_start:bh]))
-            search_lo = max(0, local_peak - int(round(fh * 0.16)))
-            valley = search_lo + int(np.argmin(row_sm[search_lo : max(search_lo + 1, local_peak)]))
-            if (bh - valley) > max_tile_h:
-                valley = max(0, bh - int(round(fh * 0.165)))
-            if (bh - valley) < min_tile_h:
-                return None
-            viable = [np.arange(valley, bh, dtype=np.int64)]
-            used_frac = 0.58
+            edge_any = (vx_edge >= 14.0).astype(np.float32)[:, x_mid0:x_mid1].mean(axis=1)
+            edge_sm = ndimage.uniform_filter1d(edge_any, size=ker_h)
+            bot_edge_start = max(0, bh - int(round(fh * 0.20)))
+            edge_pk = float(edge_sm[bot_edge_start:bh].max()) if bh > bot_edge_start else 0.0
+            if edge_pk >= 0.04:
+                e_rows = np.nonzero(edge_sm >= edge_pk * 0.45)[0]
+                if e_rows.size >= min_tile_h:
+                    e_spans = np.split(e_rows, np.flatnonzero(np.diff(e_rows) > 1) + 1)
+                    e_viable = [s for s in e_spans if min_tile_h <= len(s) <= int(round(fh * 0.16)) and int(s[-1]) >= bh - int(round(fh * 0.08))]
+                    if e_viable:
+                        viable = [e_viable[-1]]
+                        used_frac = 0.58
+            if not viable:
+                bot_start = max(0, bh - int(round(fh * 0.22)))
+                if bh - bot_start < min_tile_h:
+                    return None
+                local_peak = bot_start + int(np.argmax(row_sm[bot_start:bh]))
+                search_lo = max(0, local_peak - int(round(fh * 0.16)))
+                valley = search_lo + int(np.argmin(row_sm[search_lo : max(search_lo + 1, local_peak)]))
+                if (bh - valley) > max_tile_h:
+                    valley = max(0, bh - int(round(fh * 0.165)))
+                if (bh - valley) < min_tile_h:
+                    return None
+                viable = [np.arange(valley, bh, dtype=np.int64)]
+                used_frac = 0.58
 
         bottom = viable[-1]
         band_rel0, band_rel1 = int(bottom[0]), int(bottom[-1]) + 1
@@ -1196,8 +1210,8 @@ class InGameBoardVisionLocator:
         if len(base_edge) >= 30:
             sig = base_edge - float(base_edge.mean())
             ac = np.correlate(sig, sig, mode="full")[len(sig) - 1 :]
-            lo_p = max(10, int(round(est_tile_w * 0.70)))
-            hi_p = min(len(ac) - 1, int(round(est_tile_w * 1.38)))
+            lo_p = max(10, min(int(round(est_tile_w * 0.70)), int(round(fw * 0.036))))
+            hi_p = min(len(ac) - 1, max(int(round(est_tile_w * 1.38)), int(round(fw * 0.062))))
             if hi_p > lo_p + 2:
                 best_lag = lo_p + int(np.argmax(ac[lo_p : hi_p + 1]))
                 if best_lag > 0:
@@ -1254,6 +1268,11 @@ class InGameBoardVisionLocator:
             col_ivory = strip_ivory
             s_lo = max(min_x_hand, bx0 - 4)
             s_hi = min(fw - int(round(eff_n * pitch)) - 1, bx1 - int(round(eff_n * pitch)) + 4)
+            if eff_n >= 13 and base_w > (eff_n + 4.0) * pitch:
+                # Full-width pale-gray tablecloth saturation (e.g. dimmed riichi on white/gray mat):
+                # tile[0] left edge of a 13-tile hand is always in [0.10*fw, 0.17*fw], never shifted onto tile[1].
+                s_lo = max(s_lo, int(round(fw * 0.10)))
+                s_hi = min(s_hi, int(round(fw * 0.17)))
             if s_hi > s_lo:
                 best_s = float(bx0)
                 best_sc = -1e9
