@@ -1947,17 +1947,32 @@ class WindowVisionRecognizer:
         tpl_conf = self._try_template("confirm_btn", frame_rgb, (880, 520, 1275, 718), allow_global_fallback=True)
         conf_hit = tpl_conf
         if conf_hit is None and ocr_settle_btn is not None and not ocr_is_lobby and not wrong_sub_name:
-            cx_r, cy_r = _to_frame_xy(ocr_settle_btn["u"], ocr_settle_btn["v"])
-            conf_hit = VisionTarget(
-                name="confirm",
-                x_1280=ocr_settle_btn["u"] * 1280.0,
-                y_720=ocr_settle_btn["v"] * 720.0,
-                raw_x=cx_r,
-                raw_y=cy_r,
-                score=0.96,
-                cv_method="ocr_settlement",
-                grounded=True,
-            )
+            ox_1280, oy_720 = ocr_settle_btn["u"] * 1280.0, ocr_settle_btn["v"] * 720.0
+            if warm_conf is not None and math.hypot(warm_conf.x_1280 - ox_1280, warm_conf.y_720 - oy_720) <= 75.0:
+                conf_hit = VisionTarget(
+                    name="confirm",
+                    x_1280=warm_conf.x_1280,
+                    y_720=warm_conf.y_720,
+                    raw_x=warm_conf.raw_x,
+                    raw_y=warm_conf.raw_y,
+                    score=0.97,
+                    bbox_1280=warm_conf.bbox_1280,
+                    cv_scale=warm_conf.cv_scale,
+                    cv_method="ocr_settlement_pill_fusion",
+                    grounded=True,
+                )
+            else:
+                cx_r, cy_r = _to_frame_xy(ocr_settle_btn["u"], ocr_settle_btn["v"])
+                conf_hit = VisionTarget(
+                    name="confirm",
+                    x_1280=ox_1280,
+                    y_720=oy_720,
+                    raw_x=cx_r,
+                    raw_y=cy_r,
+                    score=0.96,
+                    cv_method="ocr_settlement",
+                    grounded=True,
+                )
         elif conf_hit is None and warm_conf is not None and not ocr_is_lobby and not wrong_sub_name and not in_ranked_drawer and not ocr_tiers and not ocr_modes:
             if (
                 (not has_ocr and expected_phase in ("settling", None))
