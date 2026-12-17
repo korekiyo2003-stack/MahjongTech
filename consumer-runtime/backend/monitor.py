@@ -5673,7 +5673,7 @@ class MonitorController:
                         return "cancelled"
                     continue
 
-                if conf_grounded and settle_confirm_rechecks == 0:
+                if conf_grounded and settle_confirm_rechecks == 0 and settlement_again_attempts == 0:
                     # Wait briefly & re-scan once before clicking 確認 so delayed '再來一場' slide-in is never skipped!
                     settle_confirm_rechecks = 1
                     with self._lock:

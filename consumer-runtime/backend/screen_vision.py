@@ -1999,13 +1999,13 @@ class WindowVisionRecognizer:
         ):
             adj_roi_1280 = (
                 740,
-                max(580, int(round(conf_hit.y_720 - 42))),
+                max(624, int(round(conf_hit.y_720 - 22))),
                 min(1045, int(round(conf_hit.x_1280 - 85))),
-                min(716, int(round(conf_hit.y_720 + 42))),
+                min(716, int(round(conf_hit.y_720 + 26))),
             )
             adj_roi_px = _scale_roi_1280(adj_roi_1280)
             warm_again = _detect_warm_button(frame_rgb, adj_roi_px, min_pixels=240)
-            if warm_again is not None and abs(warm_again.y_720 - conf_hit.y_720) <= 24.0:
+            if warm_again is not None and warm_again.y_720 >= 628.0 and abs(warm_again.y_720 - conf_hit.y_720) <= 14.0:
                 settlement_again_hit = VisionTarget(
                     name="settlement_again",
                     x_1280=warm_again.x_1280,
@@ -2035,7 +2035,7 @@ class WindowVisionRecognizer:
                             bcx_px = float(ax0) + float(xs.mean())
                             bcy_px = float(ay0) + float(ys.mean())
                             bcy_720 = bcy_px * (720.0 / float(max(1, fh)))
-                            if abs(bcy_720 - conf_hit.y_720) <= 24.0:
+                            if bcy_720 >= 628.0 and abs(bcy_720 - conf_hit.y_720) <= 14.0:
                                 settlement_again_hit = VisionTarget(
                                     name="settlement_again",
                                     x_1280=bcx_px * (1280.0 / float(max(1, fw))),
