@@ -7,13 +7,17 @@ set "PORT=%~1"
 if "%PORT%"=="" set "PORT=8780"
 set "SCRIPT_DIR=%~dp0"
 
-REM 普通用户首选：直接启动同目录或上级目录的 麻将科技.exe（内置环境管理中心，无需命令行）
+REM 普通用户首选：直接启动同目录、上级目录或克隆仓库 release 里的 麻将科技.exe（内置环境管理中心，无需命令行）
 if exist "%SCRIPT_DIR%..\..\麻将科技.exe" (
     start "" "%SCRIPT_DIR%..\..\麻将科技.exe"
     exit /b 0
 )
 if exist "%SCRIPT_DIR%..\麻将科技.exe" (
     start "" "%SCRIPT_DIR%..\麻将科技.exe"
+    exit /b 0
+)
+for /f "delims=" %%E in ('dir /b /s "%SCRIPT_DIR%..\..\release\消费端*\麻将科技.exe" 2^>nul') do (
+    start "" "%%E"
     exit /b 0
 )
 

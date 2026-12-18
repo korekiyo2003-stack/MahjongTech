@@ -77,8 +77,25 @@ async fn open_link(target: String) -> Res<()> {
 
 #[tauri::command]
 async fn snapshot() -> Res<Value> {
-    work(|| Ok(json!({"settings": settings::get(), "chain": chain::chain(), "status": chain::status(), "runtime": runtime::state(),
-        "models": feed::models(), "version": env!("CARGO_PKG_VERSION")}))).await
+    work(|| {
+        let mut s = settings::get();
+        if !s.web && s.game.is_empty() {
+            if let Some(found) = game::first().filter(|p| game::check(p).is_ok()) {
+                if let Ok(saved) = settings::patch(json!({ "game": found })) {
+                    s = saved;
+                }
+            }
+        }
+        Ok(json!({
+            "settings": s,
+            "chain": chain::chain(),
+            "status": chain::status(),
+            "runtime": runtime::state(),
+            "models": feed::models(),
+            "version": env!("CARGO_PKG_VERSION")
+        }))
+    })
+    .await
 }
 #[tauri::command]
 async fn refresh() -> Res<Value> {
@@ -348,4 +365,170 @@ pub fn launch() {
             runtime::close_scripts();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct TestRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: isize, nindex: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut TestRect) -> i32;
+    }
+
+    #[test]
+    #[ignore]
+    fn live_hud_window_and_acl() {
+        let port: u16 = std::env::var("MAHJONGTECH_HUD_TEST_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(18783);
+        tray::set_hud_port(port);
+
+        let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_bg = Arc::clone(&err_slot);
+        let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
+            login, board, picture, route, open_link, snapshot, refresh, save, run, read_log,
+            environment, place, recover, game, model, replay, leave, update, open_hud, restart_hud,
+            close_hud, hud_state, hud_overlay_op, hud_prefs_load, hud_prefs_save, env_center_scan,
+            env_center_action, env_center_launch
+        ]);
+
+        let app = tauri::Builder::default()
+            .any_thread()
+            .invoke_handler(move |invoke| handler(invoke))
+            .setup(move |app| {
+                hud_window::open(app.handle(), false).map_err(std::io::Error::other)?;
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    let check = (|| -> Result<(), String> {
+                        // 等 WebView2 加载 http://127.0.0.1:<port>/hud/?pane=all 并挂好 hudOverlay
+                        std::thread::sleep(std::time::Duration::from_millis(2200));
+                        let win = h.get_webview_window("hud-all").ok_or("未创建 hud-all 窗口")?;
+                        let hwnd = win.hwnd().map_err(|e| format!("读取 hwnd 失败: {e}"))?.0 as isize;
+                        let exstyle = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+                        let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+                        if !visible {
+                            return Err("hud-all 窗口不可见".into());
+                        }
+                        // tao/wry 在 Windows 上通过 WM_NCCALCSIZE 实现无边框（保留样式位以支持缩放），真实非客户区尺寸为 0x0
+                        let decorated = win.is_decorated().unwrap_or(true);
+                        let outer = win.outer_size().map_err(|e| format!("读取 outer_size 失败: {e}"))?;
+                        let inner = win.inner_size().map_err(|e| format!("读取 inner_size 失败: {e}"))?;
+                        if decorated {
+                            return Err("hud-all 仍是系统有边框窗口 (is_decorated=true)".into());
+                        }
+                        if outer.width != inner.width || outer.height != inner.height {
+                            return Err(format!(
+                                "hud-all 非客户区边框/标题栏未清零: outer={}x{} vs inner={}x{}",
+                                outer.width, outer.height, inner.width, inner.height
+                            ));
+                        }
+                        if (exstyle & WS_EX_TOPMOST) == 0 {
+                            return Err(format!("hud-all 未置顶 WS_EX_TOPMOST (exstyle={exstyle:#x})"));
+                        }
+
+                        // 从远程 http://127.0.0.1:<port>/hud/ 页面触发 Tauri 2 IPC (capabilities/hud.json ACL 真实校验)
+                        win.eval(
+                            "window.__hudTestPromise = (async () => { \
+                                await window.hudOverlay.getState(); \
+                                await window.hudOverlay.setOpacity(0.77); \
+                                await window.hudOverlay.setMinimized(true); \
+                             })();",
+                        )
+                        .map_err(|e| format!("注入第1段校验脚本失败: {e}"))?;
+
+                        let mut pill_ok = false;
+                        for _ in 0..25 {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            let st = hud_window::debug_state();
+                            let op = st["opacity"].as_f64().unwrap_or(0.0);
+                            let min = st["minimized"].as_bool().unwrap_or(false);
+                            let sf = win.scale_factor().unwrap_or(1.0);
+                            let mut rc = TestRect::default();
+                            unsafe { GetWindowRect(hwnd, &mut rc) };
+                            let lw = ((rc.right - rc.left) as f64) / sf;
+                            let lh = ((rc.bottom - rc.top) as f64) / sf;
+                            if (op - 0.77).abs() < 0.02 && min && lw <= 220.0 && lh <= 70.0 {
+                                pill_ok = true;
+                                println!("HUD_FRAMELESS_PILL_OK ex={exstyle:#x} rect={lw:.0}x{lh:.0} opacity={op}");
+                                break;
+                            }
+                        }
+                        if !pill_ok {
+                            let st = hud_window::debug_state();
+                            return Err(format!("远程 HUD 页面 IPC 或折叠尺寸未生效（可能被 ACL 拦截）: {st}"));
+                        }
+
+                        // 再测试展开与 2 窗拆分，验证多窗无边框 + hud-all 自动回收
+                        win.eval(
+                            "(async () => { \
+                                await window.hudOverlay.setMinimized(false); \
+                                await window.hudOverlay.setWindowLayout(2); \
+                             })();",
+                        )
+                        .map_err(|e| format!("注入第2段校验脚本失败: {e}"))?;
+
+                        let mut split_ok = false;
+                        for _ in 0..25 {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            let st = hud_window::debug_state();
+                            if st["minimized"] == false
+                                && st["windowLayout"] == 2
+                                && h.get_webview_window("hud-all").is_none()
+                                && h.get_webview_window("hud-risk").is_some()
+                                && h.get_webview_window("hud-decision").is_some()
+                            {
+                                let r_win = h.get_webview_window("hud-risk").unwrap();
+                                if r_win.is_decorated().unwrap_or(true) {
+                                    return Err("hud-risk 存在系统装饰边框".into());
+                                }
+                                let r_out = r_win.outer_size().unwrap();
+                                let r_in = r_win.inner_size().unwrap();
+                                if r_out.width != r_in.width || r_out.height != r_in.height {
+                                    return Err(format!("hud-risk 非客户区未清零: {r_out:?} vs {r_in:?}"));
+                                }
+                                split_ok = true;
+                                println!("HUD_LAYOUT2_OK outer==inner={}x{}", r_in.width, r_in.height);
+                                break;
+                            }
+                        }
+                        if !split_ok {
+                            return Err(format!("切换 2 窗布局未生效: {}", hud_window::debug_state()));
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = check {
+                        *err_bg.lock().unwrap() = Some(e);
+                    }
+                    hud_window::close_all(&h);
+                    h.exit(0);
+                });
+                Ok(())
+            })
+            .build(tauri::generate_context!())
+            .expect("build tauri test app");
+
+        let code = app.run_return(|_, _| {});
+        assert_eq!(code, 0);
+        let err = err_slot.lock().unwrap().take();
+        if let Some(e) = err {
+            panic!("{e}");
+        }
+    }
 }

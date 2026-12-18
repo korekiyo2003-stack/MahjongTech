@@ -110,6 +110,11 @@ pub fn hud_port() -> u16 {
     HUD_PORT.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub fn set_hud_port(port: u16) {
+    HUD_PORT.store(port, Ordering::Relaxed);
+}
+
 pub fn is_exiting() -> bool {
     EXITING.load(Ordering::Relaxed)
 }

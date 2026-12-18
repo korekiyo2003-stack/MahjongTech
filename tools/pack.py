@@ -73,7 +73,11 @@ def main():
             info.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(info, p.read_bytes())
     version = json.loads((ROOT / "desktop/package.json").read_text(encoding="utf-8"))["version"]
-    secret = json.loads(SECRETS.read_text())["PACK_SECRET"]
+    secret = os.environ.get("MT_PACK_SECRET", "").strip()
+    if not secret:
+        if not SECRETS.is_file():
+            sys.exit("缺少脚本打包密钥：请设置环境变量 MT_PACK_SECRET，或运行 node cloud\\deploy.mjs keys 生成本机私钥文件")
+        secret = json.loads(SECRETS.read_text(encoding="utf-8"))["PACK_SECRET"]
     key = hmac.new(secret.encode(), f"pack:{version}".encode(), hashlib.sha256).digest()
     nonce = os.urandom(12)
     OUT.write_bytes(nonce + AESGCM(key).encrypt(nonce, plain.getvalue(), None))

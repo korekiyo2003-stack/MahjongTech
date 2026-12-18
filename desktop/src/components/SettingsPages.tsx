@@ -4,7 +4,7 @@ import { api } from "../api";
 import type { RuntimeState, ServiceRow, Settings } from "../types";
 import { btn, formatSize } from "../ui";
 import { EnvCenter } from "./EnvCenter";
-import { IconCheck, IconFolder, IconRefresh, IconX } from "./Icons";
+import { IconCheck, IconFolder, IconRefresh } from "./Icons";
 import { PlacePanel, RecoverPanel } from "./Recovery";
 import { Avatar } from "./StatusBar";
 import { Choice, PageHead, Panel, Seg, Toggle } from "./Parts";
@@ -140,17 +140,10 @@ export function GamePage({ settings, row, onSave, onSettings, onToast }: { setti
 }
 
 // ------------------------------------------------------------------ 运行环境
-const STATE = {
-  ok: { text: "正常", cls: "text-emerald-300", icon: <IconCheck className="size-4 text-emerald-300" /> },
-  missing: { text: "没有安装", cls: "text-ink-3", icon: <IconX className="size-4 text-ink-4" /> },
-  broken: { text: "需要修复", cls: "text-amber-300", icon: <IconX className="size-4 text-amber-300" /> },
-  working: { text: "安装中", cls: "text-accent-soft", icon: <Spinner /> },
-};
-export function EnvPage({ runtime, settings, trusted, locked, onRuntime, onSave, onCert, onModels, onGame, onToast }: {
+export function EnvPage({ runtime, settings, locked, onRuntime, onSave, onCert, onModels, onGame, onToast }: {
   runtime: RuntimeState;
   settings: Settings;
-  /** 证书已经装进系统 */
-  trusted: boolean;
+  trusted?: boolean;
   locked: boolean;
   onRuntime: (r: RuntimeState) => void;
   onSave: Save;
@@ -242,37 +235,6 @@ export function EnvPage({ runtime, settings, trusted, locked, onRuntime, onSave,
         </div>
       )}
       {!runtime.running && runtime.error && <p className="rounded-2xl border-l-2 border-red-400 bg-red-400/8 px-5 py-3 text-sm leading-6 text-red-200 selectable">{runtime.error}</p>}
-
-      <div className="grid gap-3 md:grid-cols-2">
-        {runtime.parts.map((p) => (
-          <article key={p.id} className="card-edge flex items-start gap-3 rounded-2xl px-5 py-4">
-            <span className="mt-0.5">{STATE[p.state].icon}</span>
-            <div className="min-w-0 flex-1">
-              <p className="flex items-baseline gap-2">
-                <span className="text-sm font-semibold text-ink">{p.name}</span>
-                <span className={`ml-auto text-xs ${STATE[p.state].cls}`}>{STATE[p.state].text}</span>
-              </p>
-              <p className="mt-0.5 text-[12.5px] leading-5 text-ink-3">{p.state === "ok" || p.state === "missing" ? p.about : p.detail}</p>
-            </div>
-          </article>
-        ))}
-        <article className="card-edge flex items-start gap-3 rounded-2xl px-5 py-4 md:col-span-2">
-          <span className="mt-0.5">{trusted ? <IconCheck className="size-4 text-emerald-300" /> : <IconX className="size-4 text-ink-4" />}</span>
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold text-ink">本机证书</p>
-            <p className="mt-0.5 text-[12.5px] leading-5 text-ink-3">{settings.web ? "现在用网页版，只有专用的浏览器窗口认这份证书，不用装进系统。" : "皮肤中继要换皮肤，就得看到雀魂的加密连接，所以需要让 Windows 信任一份只在这台电脑生成的证书。不用换皮肤时可以移除。"}</p>
-          </div>
-          {trusted ? (
-            <button className={`${btn.base} ${btn.secondary}`} disabled={off} onClick={() => run("uncert", "证书已移除，中继也停了")}>
-              {busy === "uncert" ? <Spinner /> : "移除证书"}
-            </button>
-          ) : settings.web ? null : (
-            <button className={`${btn.base} ${btn.secondary}`} disabled={off} onClick={onCert}>
-              安装证书
-            </button>
-          )}
-        </article>
-      </div>
 
       <RecoverPanel locked={off} onToast={onToast} onDone={() => void run("check")} />
 

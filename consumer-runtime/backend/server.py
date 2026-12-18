@@ -1538,7 +1538,7 @@ def create_consumer_app() -> FastAPI:
             "status": "ok",
             "product": "mahjongtech-consumer",
             "service": "riichi-consumer-app",
-            "version": os.environ.get("MAHJONGTECH_VERSION", "1.3.0"),
+            "version": os.environ.get("MAHJONGTECH_VERSION", "1.3.3"),
             "pid": os.getpid(),
             "profile": rt.profile,
             "contract_version": CONTRACT_VERSION,

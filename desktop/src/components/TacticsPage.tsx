@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import type { GameTactics, TacticalStats } from "../types";
+import type { ChainState, GameTactics, RuntimeState, Settings, Status, TacticalStats } from "../types";
 import { btn, formatTime } from "../ui";
+import { CaptureReadyBar } from "./CaptureReadyBar";
 import { IconRefresh } from "./Icons";
 import { Empty, Kpi, PageHead, Panel, Seg } from "./Parts";
 import { Spinner } from "./Spinner";
@@ -80,7 +81,23 @@ function Radar({ vals }: { vals: Record<string, number | null> }) {
   );
 }
 
-export function TacticsPage() {
+export function TacticsPage({
+  settings,
+  status,
+  runtime,
+  chain,
+  onPrepareCapture,
+  onOpenEnv,
+  onToast,
+}: {
+  settings: Settings;
+  status: Status;
+  runtime: RuntimeState;
+  chain: ChainState;
+  onPrepareCapture: () => Promise<void>;
+  onOpenEnv: () => void;
+  onToast: (text: string, kind?: "error" | "info") => void;
+}) {
   const [seat, setSeat] = useState(0);
   const [from, setFrom] = useState<"all" | "" | "imported">("all");
   const [data, setData] = useState<TacticalStats | null>(null);
@@ -119,6 +136,18 @@ export function TacticsPage() {
           {busy ? <Spinner /> : <IconRefresh className="size-4" />}
         </button>
       </PageHead>
+
+      <CaptureReadyBar
+        mode="tactics"
+        settings={settings}
+        status={status}
+        runtime={runtime}
+        chain={chain}
+        onPrepareCapture={onPrepareCapture}
+        onOpenEnv={onOpenEnv}
+        onRefresh={load}
+        onToast={onToast}
+      />
 
       {err && <p className="rounded-2xl border-l-2 border-red-400 bg-red-400/8 px-5 py-3 text-sm text-red-200 selectable">{err}</p>}
       {!data && !err && <Empty>{busy ? "读取牌谱…" : "—"}</Empty>}

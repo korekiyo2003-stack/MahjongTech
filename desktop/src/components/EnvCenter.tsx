@@ -135,6 +135,7 @@ export function EnvCenter({
 
   const handleItemAction = (item: EnvCenterItem) => {
     if (item.action === "install_cert") return onCert();
+    if (item.action === "uncert") return void runAction("install_one", "uncert", "已移除本机证书并停止中继");
     if (item.action === "open_models") return onModels();
     if (item.action === "fix_game") {
       return void runAction("install_one", "game", "已自动定位雀魂客户端").catch(() => onGame());
@@ -420,6 +421,8 @@ export function EnvCenter({
                 ? "去下载模型"
                 : it.action === "install_cert"
                   ? "安装证书"
+                  : it.action === "uncert"
+                    ? "移除证书"
                   : it.action === "fix_port"
                     ? "自动换端口"
                     : it.action === "fix_game"

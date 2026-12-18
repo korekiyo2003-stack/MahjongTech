@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, on } from "../api";
 import { spot } from "../design";
-import type { ReplayItem, ReplayList, Review, ReviewDecision, ReviewKyoku } from "../types";
+import type { ChainState, ReplayItem, ReplayList, Review, ReviewDecision, ReviewKyoku, RuntimeState, Settings, Status } from "../types";
 import { btn, formatTime } from "../ui";
+import { CaptureReadyBar } from "./CaptureReadyBar";
 import { IconClose, IconFolder, IconPlay, IconRefresh } from "./Icons";
 import { Seg } from "./Parts";
 import { ReplayHud } from "./ReplayHud";
@@ -333,7 +334,27 @@ function KyokuChart({ ks }: { ks: ReviewKyoku[] }) {
   );
 }
 
-export function ReviewPage({ onToast, onModels, visible }: { onToast: (text: string, kind?: "error" | "info") => void; onModels: () => void; visible: boolean }) {
+export function ReviewPage({
+  onToast,
+  onModels,
+  visible,
+  settings,
+  status,
+  runtime,
+  chain,
+  onPrepareCapture,
+  onOpenEnv,
+}: {
+  onToast: (text: string, kind?: "error" | "info") => void;
+  onModels: () => void;
+  visible: boolean;
+  settings: Settings;
+  status: Status;
+  runtime: RuntimeState;
+  chain: ChainState;
+  onPrepareCapture: () => Promise<void>;
+  onOpenEnv: () => void;
+}) {
   const [list, setList] = useState<ReplayList | null>(null);
   const [listErr, setListErr] = useState<string | null>(null);
   const [folder, setFolder] = useState<string>("");
@@ -557,9 +578,22 @@ export function ReviewPage({ onToast, onModels, visible }: { onToast: (text: str
       </aside>
 
       {/* ------------------------------------------------ 复盘结果 */}
-      <section className="@container min-h-0 overflow-y-auto pr-1">
+      <section className="@container flex min-h-0 flex-col gap-4 overflow-y-auto pr-1">
+        <CaptureReadyBar
+          mode="review"
+          settings={settings}
+          status={status}
+          runtime={runtime}
+          chain={chain}
+          engineName={list?.engine}
+          onPrepareCapture={onPrepareCapture}
+          onOpenEnv={onOpenEnv}
+          onModels={onModels}
+          onRefresh={() => void load()}
+          onToast={onToast}
+        />
         {!sel ? (
-          <div className="card-edge relative grid h-full place-items-center overflow-hidden rounded-2xl p-10 text-center">
+          <div className="card-edge relative grid min-h-[20rem] flex-1 place-items-center overflow-hidden rounded-2xl p-10 text-center">
             <div>
               <div className="mb-7 flex justify-center gap-4" aria-hidden>
                 {[

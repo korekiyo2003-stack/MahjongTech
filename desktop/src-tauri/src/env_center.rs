@@ -127,7 +127,7 @@ out = {
   "onnx_providers": [],
   "numpy_op_ok": False,
 }
-for mod in ["mitmproxy","google.protobuf","yaml","loguru","numpy","onnxruntime","fastapi","uvicorn","pydantic","riichienv","psutil","websockets","requests"]:
+for mod in ["mitmproxy","google.protobuf","yaml","loguru","numpy","onnxruntime","fastapi","uvicorn","pydantic","starlette","httpx","opentelemetry","riichienv","psutil","websockets","requests"]:
     try:
         m = importlib.import_module(mod)
         out["modules"][mod] = getattr(m, "__version__", "ok")
@@ -496,14 +496,55 @@ pub fn scan(app: Option<&AppHandle>, deep: bool) -> Value {
 
     // 6. A类：实时悬浮窗 (HUD) 后端依赖 + 页面资源 (L1-L4)
     let (hud_st, hud_det) = part_state("hud");
-    let hud_imports = py_ok && mod_ok("fastapi") && mod_ok("uvicorn") && mod_ok("pydantic") && mod_ok("riichienv") && mod_ok("psutil");
+    let hud_imports = py_ok
+        && mod_ok("fastapi")
+        && mod_ok("uvicorn")
+        && mod_ok("pydantic")
+        && mod_ok("starlette")
+        && mod_ok("opentelemetry")
+        && mod_ok("riichienv")
+        && mod_ok("psutil");
     let hud_dir = tray::find_consumer_runtime_dir();
     let hud_server_ok = hud_dir.as_ref().is_some_and(|d| d.join("backend/server.py").is_file());
     let hud_vendor_ok = hud_dir.as_ref().is_some_and(|d| d.join("vendor/core/rules/shanten.py").is_file());
     let hud_dist_ok = hud_dir.as_ref().is_some_and(|d| d.join("dist-hud/index.html").is_file());
     let hud_assets_ok = !logged_in || (hud_server_ok && hud_vendor_ok && hud_dist_ok);
-    let hud_ok = hud_st == "ok" && hud_imports && hud_assets_ok;
     let hud_live = tray::probe_backend_health(tray::hud_port()).is_some();
+    let mut hud_import_err: Option<String> = None;
+    if deep && py_ok && hud_imports && logged_in && !hud_live {
+        if let Some(ref cdir) = hud_dir {
+            let vdir = cdir.join("vendor");
+            let code = format!(
+                "import sys; sys.path.insert(0, r'{}'); sys.path.insert(0, r'{}'); import backend.server",
+                vdir.display(),
+                cdir.display()
+            );
+            if let Ok(o) = os::hidden(&runtime::python_exe())
+                .current_dir(cdir)
+                .args(["-c", &code])
+                .env_remove("PYTHONPATH")
+                .env_remove("PYTHONHOME")
+                .env("MAHJONGTECH_HOME", os::home())
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+            {
+                if !o.status.success() {
+                    let msg = String::from_utf8_lossy(&o.stderr)
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("悬浮窗后端模块加载失败")
+                        .trim()
+                        .to_string();
+                    hud_import_err = Some(msg);
+                }
+            }
+        }
+    }
+    let hud_ok = hud_st == "ok" && hud_imports && hud_assets_ok && hud_import_err.is_none();
     items.push(json!({
         "id": "hud",
         "tier": "A",
@@ -513,7 +554,7 @@ pub fn scan(app: Option<&AppHandle>, deep: bool) -> Value {
         "required": true,
         "blocked_by": if !py_ok { "python" } else { "" },
         "status": if hud_st == "working" { "working" } else if hud_ok { "ok" } else { "error" },
-        "level": if hud_live { "L4" } else if hud_ok { "L3" } else { "L1" },
+        "level": if hud_live || (deep && hud_ok) { "L4" } else if hud_ok { "L3" } else { "L1" },
         "installed_version": if hud_imports {
             format!("FastAPI {} · Uvicorn {}", probe["modules"]["fastapi"].as_str().unwrap_or("ok"), probe["modules"]["uvicorn"].as_str().unwrap_or("ok"))
         } else {
@@ -522,11 +563,13 @@ pub fn scan(app: Option<&AppHandle>, deep: bool) -> Value {
         "required_version": format!("FastAPI {} · Uvicorn {} · RiichiEnv {}", lock["versions"]["fastapi"].as_str().unwrap_or(""), lock["versions"]["uvicorn"].as_str().unwrap_or(""), lock["versions"]["riichienv"].as_str().unwrap_or("")),
         "path": hud_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| runtime::scripts_dir().join("consumer-runtime").display().to_string()),
         "bytes": lock["groups"]["hud"]["bytes"],
-        "detail": if hud_ok {
+        "detail": if let Some(ref err) = hud_import_err {
+            format!("悬浮窗后端加载失败：{err}，请点击「下载安装 / 修复」重建")
+        } else if hud_ok {
             if hud_live {
                 format!("依赖与页面完整，悬浮窗服务已在端口 {} 在线（只读安全模式）", tray::hud_port())
             } else {
-                "FastAPI / Uvicorn / RiichiEnv 导入通过，悬浮窗页面与内嵌窗口已就绪".into()
+                "FastAPI / Uvicorn / OpenTelemetry / RiichiEnv 导入通过，悬浮窗页面与内嵌窗口已就绪".into()
             }
         } else if !py_ok {
             "等待先安装上游「Python 3.12.10 独立沙盒」".into()
@@ -536,7 +579,7 @@ pub fn scan(app: Option<&AppHandle>, deep: bool) -> Value {
             "悬浮窗脚本或页面资源缺失，点击「修复」重新解包".into()
         },
         "error_code": if hud_ok { "" } else { "E2030" },
-        "action": if !hud_imports { "install_hud" } else if !hud_assets_ok { "install_scripts" } else { "reinstall_hud" },
+        "action": if !hud_imports { "install_hud" } else if !hud_assets_ok || hud_import_err.is_some() { "install_scripts" } else { "reinstall_hud" },
         "checked_ms": checked_ms,
     }));
 
@@ -586,7 +629,7 @@ pub fn scan(app: Option<&AppHandle>, deep: bool) -> Value {
             "客户端模式尚未安装本机证书，点击「安装证书」先查看说明再授权"
         },
         "error_code": if cert_status == "error" { "E4001" } else { "" },
-        "action": if s.web { "check" } else { "install_cert" },
+        "action": if s.web { "check" } else if trusted { "uncert" } else { "install_cert" },
         "checked_ms": checked_ms,
     }));
 
@@ -884,6 +927,10 @@ pub fn action(app: &AppHandle, op: &str, target: Option<&str>) -> Res<Value> {
                 "scripts" => run_install(Some("scripts"), true)?,
                 "cert" => {
                     cert::install()?;
+                }
+                "uncert" => {
+                    chain::stop();
+                    cert::remove()?;
                 }
                 "ports" => {
                     chain::port()?;

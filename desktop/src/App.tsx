@@ -38,6 +38,7 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [logFor, setLogFor] = useState<StepId | null>(null);
   const [askCert, setAskCert] = useState<Run | null>(null);
+  const [askGameMode, setAskGameMode] = useState<Run | null>(null);
   const [closing, setClosing] = useState(false);
   const [remember, setRemember] = useState(false);
   const [download, setDownload] = useState<Download | null>(null);
@@ -99,17 +100,51 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
   const run = useCallback(
     (op: Run["op"], step?: StepId) => {
       const r = { op, step };
-      // P1-05: 还没找到客户端时先引导选择客户端或免证书网页版，不要先弹系统证书 UAC
+      // P1-05: 新手首次点「全部启动」还没找到客户端时，弹出友好二选一引导，而不是直接报红或强弹 UAC
       if (op === "up" && snap && !snap.settings.web && snap.settings.launch_game && !snap.settings.game && !trusted) {
-        toast("未配置雀魂客户端路径。请先选择游戏客户端，或改用无需安装系统证书的网页版。", "error");
-        setNav("game");
+        setAskGameMode(r);
         return;
       }
       if (needsCert(r) && !trusted) setAskCert(r);
       else go(r);
     },
-    [trusted, snap, go, toast],
+    [trusted, snap, go],
   );
+  const prepareCapture = useCallback(async () => {
+    if (!snap) return;
+    let cur = snap;
+    if (!cur.settings.collect_replays) {
+      const saved = await api.save({ collect_replays: true });
+      cur = { ...cur, settings: saved };
+      put("settings", saved);
+      toast("已开启「收录已结束的四人牌谱」开关", "info");
+    }
+    if (!cur.runtime.parts.every((p) => p.state === "ok")) {
+      const scan = await api.envCenterAction("install_missing");
+      const fresh = await api.snapshot();
+      setSnap(fresh);
+      cur = fresh;
+      if (!fresh.runtime.parts.every((p) => p.state === "ok")) {
+        throw new Error(scan?.summary?.root_causes?.[0] || "部分收录所需组件未能自动装齐，请打开「环境管理中心」查看");
+      }
+      toast("收录与复盘所需运行环境已部署通过", "info");
+    }
+    const curTrusted = cur.settings.web || cur.status.trusted;
+    const relayOn = cur.status.services.find((s) => s.id === "relay")?.status === "running";
+    if (!relayOn) {
+      const r: Run = { op: "up" };
+      if (!cur.settings.web && cur.settings.launch_game && !cur.settings.game && !curTrusted) {
+        setAskGameMode(r);
+        return;
+      }
+      if (!curTrusted) setAskCert(r);
+      else go(r);
+    } else {
+      const st = await api.refresh();
+      put("status", st);
+      toast("数据收录环境已就绪，正在后台监听四人牌谱", "info");
+    }
+  }, [snap, put, go, toast]);
   const save = useCallback(
     (change: Partial<Settings>) => {
       setSnap((s) => s && { ...s, settings: { ...s.settings, ...change } });
@@ -239,7 +274,15 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
       more: runtime.running ? undefined : { text: "换安装位置", run: () => select("env") },
       run: () => {
         select("env");
-        if (!runtime.running) api.environment("fix").then((r) => put("runtime", r), (e) => toast(String(e)));
+        if (!runtime.running) {
+          api.envCenterAction("install_missing").then((scan) => {
+            put("runtime", { ...runtime, running: false });
+            api.snapshot().then(setSnap, () => {});
+            if (scan?.summary?.ready_to_launch) {
+              toast("全部必装运行环境已部署并校验通过", "info");
+            }
+          }, (e) => toast(String(e)));
+        }
       },
     },
     { title: "找到雀魂", text: settings.web ? "现在用网页版，不用找客户端。" : "自动查找 Steam 客户端，也可以手动选择，或者改用网页版。", done: settings.web || !!settings.game, action: "去设置", run: () => select("game") },
@@ -308,7 +351,17 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
         <main ref={main} className={`min-w-0 flex-1 px-6 py-5 ${page === "review" ? "min-h-0" : "overflow-y-auto"}`}>
           {reviewed && (
             <div className={`mx-auto h-full max-w-[110rem] ${page === "review" ? "" : "hidden"}`}>
-              <ReviewPage onToast={toast} onModels={() => select("models")} visible={page === "review"} />
+              <ReviewPage
+                onToast={toast}
+                onModels={() => select("models")}
+                visible={page === "review"}
+                settings={settings}
+                status={status}
+                runtime={runtime}
+                chain={chain}
+                onPrepareCapture={prepareCapture}
+                onOpenEnv={() => select("env")}
+              />
             </div>
           )}
           <div className={`mx-auto max-w-[110rem] ${page === "review" ? "hidden" : ""}`}>
@@ -371,7 +424,17 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
             {page === "hud" && <HudStudioPage onToast={toast} onOpenDesign={() => select("design")} onOpenReview={() => select("review")} hudRunning={hudRunning} />}
             {page === "design" && <DesignPage onToast={toast} onOpenHudStudio={() => select("hud")} />}
             {page === "start" && <StartPage settings={settings} version={snap.version} qq={qq} up={up} onSave={save} onLogout={onLogout} />}
-            {page === "tactics" && <TacticsPage />}
+            {page === "tactics" && (
+              <TacticsPage
+                settings={settings}
+                status={status}
+                runtime={runtime}
+                chain={chain}
+                onPrepareCapture={prepareCapture}
+                onOpenEnv={() => select("env")}
+                onToast={toast}
+              />
+            )}
             {page === "models" && <ModelsPage state={board} installed={models} download={download} onInstalled={(m) => put("models", m)} onDownload={setDownload} onToast={toast} onReview={() => select("review")} />}
             {page === "glossary" && <GlossaryPage />}
             {page === "support" && <SupportPage support={support} onToast={toast} />}
@@ -397,6 +460,63 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
         onLogout={onLogout}
       />
 
+      {askGameMode && (
+        <Modal title="选择游玩方式" onClose={() => setAskGameMode(null)}>
+          <div className="p-6" data-testid="game-mode-dialog">
+            <h2 className="text-base font-semibold text-ink">还没找到雀魂客户端，要用哪种方式游玩？</h2>
+            <p className="mt-2 text-sm leading-6 text-ink-2">请选择你平时打开雀魂的方式；随时可以在「游戏与地址」里更改：</p>
+            <div className="mt-4 grid gap-2.5">
+              <button
+                type="button"
+                className={`${btn.base} ${btn.primary} w-full justify-start !px-4 !py-3 text-left`}
+                onClick={() => {
+                  const r = askGameMode;
+                  setAskGameMode(null);
+                  setSnap((s) => s && { ...s, settings: { ...s.settings, web: true } });
+                  void api.save({ web: true }).then((s) => {
+                    put("settings", s);
+                    go(r);
+                  }, (e) => toast(String(e)));
+                }}
+              >
+                <span>
+                  <span className="block font-semibold">用浏览器网页版游玩（推荐新手，免装系统证书）</span>
+                  <span className="block text-xs font-normal text-white/80">自动在独立浏览器窗口打开雀魂，直接加载全皮肤与实时悬浮窗</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`${btn.base} ${btn.secondary} w-full justify-start !px-4 !py-3 text-left`}
+                onClick={() => {
+                  setAskGameMode(null);
+                  select("game");
+                }}
+              >
+                <span>
+                  <span className="block font-semibold">我有 Steam / 本机雀魂客户端，去查找或选择路径</span>
+                  <span className="block text-xs font-normal text-ink-3">支持全盘自动扫描或手动选中 Jantama_MahjongSoul.exe</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`${btn.base} ${btn.ghost} w-full justify-start !px-4 !py-2.5 text-left`}
+                onClick={() => {
+                  const r = askGameMode;
+                  setAskGameMode(null);
+                  setSnap((s) => s && { ...s, settings: { ...s.settings, launch_game: false } });
+                  void api.save({ launch_game: false }).then((s) => {
+                    put("settings", s);
+                    if (trusted) go(r);
+                    else setAskCert(r);
+                  }, (e) => toast(String(e)));
+                }}
+              >
+                <span>先只启动皮肤中继和悬浮窗（游戏我自己开）</span>
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
       {askCert && (
         <Modal title="安装本机证书" onClose={() => setAskCert(null)}>
           <div className="p-6" data-testid="cert-dialog">

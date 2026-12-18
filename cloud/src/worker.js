@@ -288,7 +288,7 @@ async function runMirrorSync(env) {
   ]);
   const text = JSON.stringify(view);
   const boardEnvelope = JSON.stringify({ body: text, signature: await sign(env, text) });
-  const versions = [...new Set(["1.0.1", "1.1.0", "1.2.0", "1.2.1", "1.2.2", "1.3.0", "1.3.1", "1.3.2", ...builds.map(b => b.version)])];
+  const versions = [...new Set(["1.0.1", "1.1.0", "1.2.0", "1.2.1", "1.2.2", "1.3.0", "1.3.1", "1.3.2", "1.3.3", ...builds.map(b => b.version)])];
   return syncMirror({
     env, boardEnvelope, users, min: rules.min, versions, images,
     packKeyOf: v => packKey(env, v),

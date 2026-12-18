@@ -3281,8 +3281,10 @@ class RealClientExecutor(MajsoulExecutor):
         try:
             from backend.vision_cv import _glyph_bank
             _glyph_bank()
-        except Exception:
-            _logger.exception("Font templates unavailable, native row matcher still enabled")
+        except ImportError:
+            _logger.info("Pillow 未安装，跳过可选字体字模，保留内置原生视觉模板")
+        except Exception as exc:
+            _logger.warning("可选字体字模加载失败，已回退原生视觉模板: %s", exc)
         self.offsets_path = Path(offsets_path) if offsets_path is not None else DEFAULT_COORD_OFFSETS_PATH
         self._last_send_result: Optional[Dict[str, Any]] = None
         self._last_window_size: Optional[Tuple[int, int]] = None

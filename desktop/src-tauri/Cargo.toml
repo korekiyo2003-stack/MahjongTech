@@ -1,6 +1,6 @@
 [package]
 name = "mahjongtech-consumer"
-version = "1.3.2"
+version = "1.3.3"
 description = "麻将科技"
 edition = "2021"
 rust-version = "1.80"

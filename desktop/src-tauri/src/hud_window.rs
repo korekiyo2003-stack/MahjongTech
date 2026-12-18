@@ -458,9 +458,11 @@ fn build_init_script(initial_state_json: &str) -> String {
       if (started) return;
       if (Math.hypot(ev.screenX - sx, ev.screenY - sy) > 4) {{
         started = true;
-        suppressClickUntil = Date.now() + 400;
+        suppressClickUntil = Date.now() + 5000;
         cleanup();
-        window.hudOverlay.startDrag();
+        Promise.resolve(call('start_drag', null)).finally(function() {{
+          suppressClickUntil = Date.now() + 300;
+        }});
       }}
     }}
     function onUp() {{
@@ -812,6 +814,12 @@ pub fn is_open(app: Option<&AppHandle>) -> bool {
         a.get_webview_window(&pane_label(p))
             .is_some_and(|w| w.is_visible().unwrap_or(false))
     })
+}
+
+#[cfg(test)]
+pub fn debug_state() -> Value {
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state_json_for(&st, "all")
 }
 
 pub fn open(app: &AppHandle, reload_existing: bool) -> Result<Value, String> {
