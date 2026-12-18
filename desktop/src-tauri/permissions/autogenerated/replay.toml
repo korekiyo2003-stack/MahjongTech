@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-replay"
+description = "Enables the replay command without any pre-configured scope."
+commands.allow = ["replay"]
+
+[[permission]]
+identifier = "deny-replay"
+description = "Denies the replay command without any pre-configured scope."
+commands.deny = ["replay"]

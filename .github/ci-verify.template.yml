@@ -1,0 +1,99 @@
+name: CI Verify & Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Build sealed exe and upload GitHub Release artifact"
+        required: false
+        default: "false"
+
+jobs:
+  worker-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+      - name: Install cloud dependencies and test
+        working-directory: cloud
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm test
+
+  consumer-build-and-test:
+    runs-on: windows-latest
+    env:
+      MT_PACK_SECRET: ${{ secrets.MT_PACK_SECRET }}
+      MT_SIGNING_PKCS8: ${{ secrets.MT_SIGNING_PKCS8 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check Python syntax and dev-path hygiene
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip cryptography
+          $pyFiles = Get-ChildItem -Recurse -Include *.py consumer-runtime,relay,study,tools | Select-Object -ExpandProperty FullName
+          python -m py_compile @pyFiles
+
+      - name: Build frontend
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) { npm ci } else { npm install }
+          npm run build
+
+      - name: Pack consumer runtime
+        shell: pwsh
+        run: |
+          if (-not $env:MT_PACK_SECRET) {
+            Write-Host "Using ephemeral CI test secret for PR/fork verification."
+            $env:MT_PACK_SECRET = "ci-ephemeral-verification-secret-only"
+          }
+          python tools/pack.py
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        shell: pwsh
+        run: cargo test --bin mahjongtech-consumer
+
+      - name: Build & seal release binary (when signing keys are configured)
+        if: env.MT_SIGNING_PKCS8 != '' && env.MT_PACK_SECRET != ''
+        shell: pwsh
+        run: |
+          .\desktop\build.ps1
+          $ver = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          $exe = "release/消费端 $ver/麻将科技.exe"
+          $env:MT_SEALED = (Resolve-Path $exe).Path
+          Push-Location desktop/src-tauri
+          cargo test --release --bin mahjongtech-consumer sealed_build -- --nocapture
+          Pop-Location
+          Compress-Archive -Path "release/消费端 $ver/*" -DestinationPath "release/麻将科技-消费端-v$ver.zip" -Force
+
+      - name: Upload built consumer bundle
+        if: env.MT_SIGNING_PKCS8 != '' && env.MT_PACK_SECRET != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: mahjongtech-consumer-win-x64
+          path: |
+            release/消费端 */麻将科技.exe
+            release/麻将科技-消费端-v*.zip

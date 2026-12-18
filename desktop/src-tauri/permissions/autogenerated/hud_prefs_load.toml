@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-hud-prefs-load"
+description = "Enables the hud_prefs_load command without any pre-configured scope."
+commands.allow = ["hud_prefs_load"]
+
+[[permission]]
+identifier = "deny-hud-prefs-load"
+description = "Denies the hud_prefs_load command without any pre-configured scope."
+commands.deny = ["hud_prefs_load"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-restart-hud"
+description = "Enables the restart_hud command without any pre-configured scope."
+commands.allow = ["restart_hud"]
+
+[[permission]]
+identifier = "deny-restart-hud"
+description = "Denies the restart_hud command without any pre-configured scope."
+commands.deny = ["restart_hud"]
