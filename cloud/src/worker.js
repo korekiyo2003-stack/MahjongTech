@@ -8,6 +8,7 @@
 // 名单、设备、记录都在 Ledger 这一个 Durable Object 的 SQLite 里；公告和新闻在 Board，见 board.js。
 import { DurableObject } from "cloudflare:workers";
 import { Board } from "./board.js";
+import { syncMirror } from "./mirror.js";
 import PAGE from "./admin.html";
 
 const MIN = 60_000, DAY = 86_400_000;
@@ -68,6 +69,12 @@ async function sealed(env, text, mark) {
   const { x, y } = await crypto.subtle.exportKey("jwk", await crypto.subtle.importKey("pkcs8", unb64(env.SIGNING_PKCS8), ec, true, ["sign"]));
   const key = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x, y }, ec, false, ["verify"]);
   return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, Uint8Array.from(mark.match(/../g), h => parseInt(h, 16)), enc.encode(text));
+}
+/** 核对开发端 package.ps1 签的名。这把是站长公钥，和 riichi_feed.py 里的 OWNER_PUBKEY 一样 */
+const DESK_KEY = "DseyZ8aliCfJmuUPKH8zUmkhQAaD4L+hLgqeUmBqg40=";
+async function deskSealed(env, text, mark) {
+  const key = await crypto.subtle.importKey("raw", unb64(env.DESK_KEY ?? DESK_KEY), { name: "Ed25519" }, false, ["verify"]);
+  return crypto.subtle.verify({ name: "Ed25519" }, key, Uint8Array.from(mark.match(/../g), h => parseInt(h, 16)), enc.encode(text));
 }
 // 同一个 QQ 永远得到同一个 subject，删掉再加回来也能找到本机原来的资料。
 async function subjectOf(env, qq) {
@@ -182,6 +189,7 @@ export class Ledger extends DurableObject {
     };
   }
   history() { return this.all("SELECT at, action, qq, detail FROM log ORDER BY id DESC LIMIT 1000"); }
+  enabledUsers() { return this.all("SELECT qq FROM users WHERE enabled=1 ORDER BY qq").map(r => r.qq); }
   add(list, note) {
     const now = Date.now(), added = [], existed = [];
     this.ctx.storage.transactionSync(() => {
@@ -272,8 +280,26 @@ async function readBoard(env) {
   const text = JSON.stringify(await board(env).view());
   return json({ body: text, signature: await sign(env, text) }, 200, { "Cache-Control": "public, max-age=30" });
 }
+async function runMirrorSync(env) {
+  if (!env.MIRROR_TOKEN) return { ok: true, skipped: true };
+  const db = ledger(env), bd = board(env);
+  const [users, rules, view, builds, images] = await Promise.all([
+    db.enabledUsers(), db.rules(), bd.view(), bd.builds("consumer"), bd.mirrorImages(),
+  ]);
+  const text = JSON.stringify(view);
+  const boardEnvelope = JSON.stringify({ body: text, signature: await sign(env, text) });
+  const versions = [...new Set(["1.0.1", "1.1.0", "1.2.0", "1.2.1", "1.2.2", "1.3.0", "1.3.1", "1.3.2", ...builds.map(b => b.version)])];
+  return syncMirror({
+    env, boardEnvelope, users, min: rules.min, versions, images,
+    packKeyOf: v => packKey(env, v),
+    subjectOf: qq => subjectOf(env, qq),
+    sign: s => sign(env, s),
+  });
+}
 /** 一块一块从存储里取，边取边发，不把整个程序放进内存 */
-async function readApp(env, sha) {
+async function readApp(request, env, sha) {
+  const desk = await board(env).isDesk(sha);
+  if (desk && !(await isAdmin(request, env, ledger(env)))) throw new Fault(404, "not_found");
   const info = await board(env).part(sha, -1);
   if (!info) throw new Fault(404, "not_found");
   let n = 0;
@@ -284,7 +310,7 @@ async function readApp(env, sha) {
     },
   });
   // 长度固定，消费端才能显示进度
-  return new Response(stream.pipeThrough(new FixedLengthStream(info.bytes)), { headers: { "Content-Type": "application/octet-stream", "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" } });
+  return new Response(stream.pipeThrough(new FixedLengthStream(info.bytes)), { headers: { "Content-Type": "application/octet-stream", "Cache-Control": desk ? "private, no-store" : "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" } });
 }
 async function readImage(env, sha) {
   const found = await board(env).image(sha);
@@ -297,8 +323,9 @@ function postOf(q, need) {
   const text = (v, max, must) => { need(v === undefined || typeof v === "string"); const t = (v ?? "").trim(); need(t.length <= max && (!must || t)); return t; };
   const link = v => { const t = text(v, 600); need(!t || /^https:\/\/[^\s"<>]+$/.test(t)); return t; };
   const until = q.until ? Number(q.until) : 0;
-  need(Number.isFinite(until) && ["notice", "ad", "model"].includes(q.kind));
-  const data = { title: text(q.title, 120, true), text: text(q.text, 4000), link: link(q.link), until };
+  const start = q.from ? Number(q.from) : 0;
+  need(Number.isFinite(until) && Number.isFinite(start) && (!until || until > start) && ["notice", "ad", "model"].includes(q.kind));
+  const data = { title: text(q.title, 120, true), text: text(q.text, 4000), link: link(q.link), until, ...(start && { from: start }) };
   if (q.kind !== "model") {
     const image = text(q.image, 64);
     need(!image || /^[0-9a-f]{64}$/.test(image));
@@ -358,6 +385,14 @@ const cookieOf = request => {
 };
 const setCookie = (value, age) => `${COOKIE}=${value}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Strict`;
 
+const APPS = { consumer: "消费端", desk: "开发端" };
+/** 已登录的管理页，或者带着管理密钥的本机程序 */
+async function isAdmin(request, env, db) {
+  const bearer = (request.headers.get("authorization") ?? "").match(/^Bearer ([0-9a-f]{64})$/)?.[1];
+  if (bearer) return (await sha("key:" + bearer)) === (await sha("key:" + env.ADMIN_KEY)) && "key";
+  const cookie = cookieOf(request);
+  return /^[0-9a-f]{64}$/.test(cookie) && await db.session(await sha("session:" + cookie));
+}
 async function admin(request, env, op, origin) {
   const db = ledger(env);
   const q = await body(request, op === "tweets" ? 4_000_000 : op === "image" || op === "part" ? 1_500_000 : 65536);
@@ -372,16 +407,17 @@ async function admin(request, env, op, origin) {
     return json({ ok: true }, 200, { "Set-Cookie": setCookie(token, ADMIN_TTL / 1000) });
   }
 
-  const bearer = (request.headers.get("authorization") ?? "").match(/^Bearer ([0-9a-f]{64})$/)?.[1];
+  // 靠登录状态进来的必须是自己的页面发出的
   const cookie = cookieOf(request);
-  const allowed = bearer
-    ? (await sha("key:" + bearer)) === (await sha("key:" + env.ADMIN_KEY))
-    : /^[0-9a-f]{64}$/.test(cookie) && from === origin && await db.session(await sha("session:" + cookie));
-  if (!allowed) throw new Fault(401, "signed_out");
+  const who = await isAdmin(request, env, db);
+  if (!who || (who !== "key" && from !== origin)) throw new Fault(401, "signed_out");
 
   const need = ok => { if (!ok) throw new Fault(400, "bad_input"); };
   const notesOf = v => { need(v === undefined || typeof v === "string"); return (v ?? "").trim().slice(0, 4000); };
   const noteOf = v => { need(typeof v === "string" && v.length <= 100); return v.trim(); };
+  // 软件更新分消费端和开发端两条线，不写就是消费端
+  const app = q.app ?? "consumer";
+  if (op.startsWith("build-")) need(app === "consumer" || app === "desk");
   switch (op) {
     case "code": {
       const code = random(32);
@@ -441,38 +477,44 @@ async function admin(request, env, op, origin) {
       const v = { version: q.version, sha256: q.sha256, bytes: q.bytes, notes: notesOf(q.notes) };
       need(isVersion(v.version) && isHex64(v.sha256) && isHex64(q.inner) && /^[0-9a-f]{128}$/.test(q.seal ?? "") && Number.isSafeInteger(v.bytes) && v.bytes > 0);
       // 没有 build.ps1 签名的程序消费端不会装，这里先挡住，免得发出去才发现
-      if (!(await sealed(env, `mahjongtech-app\n${v.version}\n${q.inner}`, q.seal))) throw new Fault(409, "seal");
-      const bad = await board(env).addBuild(v);
+      if (!(app === "desk" ? await deskSealed(env, `riichi-desk\n${v.version}\n${q.inner}`, q.seal) : await sealed(env, `mahjongtech-app\n${v.version}\n${q.inner}`, q.seal))) throw new Fault(409, "seal");
+      const bad = await board(env).addBuild(v, app);
       if (bad) throw new Fault(409, bad);
-      await db.note("release", "", "上传 " + v.version);
+      await db.note("release", "", APPS[app] + " 上传 " + v.version);
       return json({ ok: true });
     }
     case "build-edit":
       need(isVersion(q.version));
-      if (!(await board(env).editBuild(q.version, notesOf(q.notes)))) throw new Fault(404, "no_build");
+      if (!(await board(env).editBuild(q.version, notesOf(q.notes), app))) throw new Fault(404, "no_build");
       return json({ ok: true });
     case "build-publish": {
       need(isVersion(q.version) && (q.must === undefined || typeof q.must === "boolean"));
-      if (!(await board(env).publishBuild(q.version))) throw new Fault(404, "no_build");
+      if (!(await board(env).publishBuild(q.version, app))) throw new Fault(404, "no_build");
+      if (app === "desk") { await db.note("release", "", "开发端 发放 " + q.version); return json({ ok: true }); }
       const rules = await db.rules();
       // 最低版本不能高过正在发放的版本，否则大家登不进来也更新不了
       if (q.must) await db.rules({ ...rules, min: q.version });
       else if (rules.min && below(q.version, rules.min)) await db.rules({ ...rules, min: "" });
-      await db.note("release", "", "发放 " + q.version + (q.must ? "，必须更新" : ""));
+      await db.note("release", "", "消费端 发放 " + q.version + (q.must ? "，必须更新" : ""));
       return json({ ok: true });
     }
     case "build-stop": {
-      await board(env).stopBuild();
+      await board(env).stopBuild(app);
+      if (app === "desk") { await db.note("release", "", "开发端 停止发放"); return json({ ok: true }); }
       const rules = await db.rules();
       if (rules.min) await db.rules({ ...rules, min: "" });
-      await db.note("release", "", "停止发放");
+      await db.note("release", "", "消费端 停止发放");
       return json({ ok: true });
     }
     case "build-drop":
       need(isVersion(q.version));
-      if (!(await board(env).dropBuild(q.version))) throw new Fault(404, "no_build");
-      await db.note("release", "", "删除 " + q.version);
+      if (!(await board(env).dropBuild(q.version, app))) throw new Fault(404, "no_build");
+      await db.note("release", "", APPS[app] + " 删除 " + q.version);
       return json({ ok: true });
+    // 开发端定时来问有没有新版，顺便报自己的版本
+    case "desk":
+      need(isVersion(q.version) && isHex32(q.device));
+      return json(await board(env).desk(q.device, q.version));
     case "dismiss":
       need(isQQ(q.qq));
       await db.dismiss(q.qq);
@@ -486,6 +528,11 @@ async function admin(request, env, op, origin) {
       await db.note("post", "", { notice: "公告", ad: "广告位", model: "免费模型" }[q.kind] + "：" + post.data.title);
       return json({ ok: true, id });
     }
+    case "order":
+      need(Array.isArray(q.ids) && q.ids.length > 0 && q.ids.length <= 200 && q.ids.every(x => typeof x === "string" && x.length <= 64));
+      await board(env).orderPosts("ad", q.ids);
+      await db.note("post", "", "调整广告位顺序");
+      return json({ ok: true });
     case "unpost":
       need(typeof q.id === "string");
       if (!(await board(env).removePost(q.id))) throw new Fault(404, "no_post");
@@ -546,6 +593,8 @@ async function admin(request, env, op, origin) {
       if (!(await board(env).hideNews(q.id, q.hidden))) throw new Fault(404, "no_post");
       await db.note(q.hidden ? "hide" : "show", "", String(q.title ?? "").slice(0, 100));
       return json({ ok: true });
+    case "mirror-sync":
+      return json(await runMirrorSync(env));
     case "tweets":
       need(["x-jp", "x-en"].includes(q.source) && typeof q.html === "string");
       return json({ count: await board(env).pushTweets(q.source, q.html) });
@@ -553,16 +602,27 @@ async function admin(request, env, op, origin) {
   throw new Fault(404, "not_found");
 }
 
+const MIRROR_OPS = new Set([
+  "add", "set", "remove", "group-decision", "rules",
+  "build-publish", "build-stop", "post", "order", "unpost",
+  "settings", "support", "refresh", "hide",
+]);
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname;
     try {
       if (path === "/v1/login" && request.method === "POST") return await login(request, env);
       if (path === "/v1/qq-group/application" && request.method === "POST") return await groupApply(request, env);
       if (path === "/v1/board" && request.method === "GET") return await readBoard(env);
       if (/^\/v1\/img\/[0-9a-f]{64}$/.test(path) && request.method === "GET") return await readImage(env, path.slice(8));
-      if (/^\/v1\/app\/[0-9a-f]{64}$/.test(path) && request.method === "GET") return await readApp(env, path.slice(8));
-      if (path.startsWith("/admin/api/") && request.method === "POST") return await admin(request, env, path.slice(11), url.origin);
+      if (/^\/v1\/app\/[0-9a-f]{64}$/.test(path) && request.method === "GET") return await readApp(request, env, path.slice(8));
+      if (path.startsWith("/admin/api/") && request.method === "POST") {
+        const op = path.slice(11);
+        const res = await admin(request, env, op, url.origin);
+        if (res.ok && MIRROR_OPS.has(op) && env.MIRROR_TOKEN) ctx?.waitUntil(runMirrorSync(env).catch(e => console.error("mirror:", e)));
+        return res;
+      }
       if (path === "/admin" && request.method === "GET") {
         const nonce = random(16);
         return new Response(PAGE.replaceAll("{{nonce}}", nonce).replace("{{page}}", await pageMark()), {

@@ -16,9 +16,17 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "desktop/src-tauri/runtime/app.bin"
 SECRETS = Path.home() / ".mahjongtech/login-service.json"
-KINDS = {".py", ".json", ".pyd", ".txt", ""}
+KINDS = {".py", ".json", ".pyd", ".txt", ".yaml", ".yml", ".html", ".js", ".css", ".svg", ".png", ""}
 # 这些名字属于开发端独占模块或个人账号存档，出现了就不打包。
 FOREIGN = ("exec_bridge", "akagi", "majsoul2mjai", "playwright", "mortal_integration", "/account/", "mhmp.yaml")
+CONSUMER_PACK_ALLOW = (
+    "consumer-runtime/backend/",
+    "consumer-runtime/vendor/",
+    "consumer-runtime/dist-hud/",
+    "consumer-runtime/config.yaml",
+    "consumer-runtime/monitor_config.json",
+    "consumer-runtime/coord_offsets.json",
+)
 
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -34,6 +42,30 @@ def main():
             if any(bad in name for bad in FOREIGN) or p.suffix not in KINDS:
                 sys.exit(f"不该打包的文件：{name}")
             files.append((name, p))
+    # P0-02: 同时打包 consumer-runtime（HUD 后端 + 自包含 vendor 模块 + dist-hud 页面），单文件消费端也能完整运行悬浮窗
+    cr = ROOT / "consumer-runtime"
+    if cr.exists():
+        for p in sorted(cr.rglob("*")):
+            if p.is_dir() or "__pycache__" in p.parts or ".bak-" in p.name or p.name.startswith("test_"):
+                continue
+            name = p.relative_to(ROOT).as_posix()
+            if not any(name == a or name.startswith(a) for a in CONSUMER_PACK_ALLOW):
+                continue
+            if p.suffix not in KINDS:
+                continue
+            files.append((name, p))
+    # 硬门禁：严禁任何开发者本机绝对路径被打进消费端 app.bin（防止别人电脑出现找不到作者目录）
+    import re
+    dev_path_re = re.compile(r"(D:[\\/]AImajon|D:[\\/]LocalAI|D:[\\/]Programs|C:[\\/]Users[\\/]PUYU)", re.IGNORECASE)
+    for name, p in files:
+        if p.suffix in {".py", ".yaml", ".yml", ".json"}:
+            for ln, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                s = line.strip()
+                if s.startswith("#"):
+                    continue
+                if dev_path_re.search(s):
+                    sys.exit(f"禁止打包开发者本机绝对路径：{name}:{ln} -> {s[:120]}")
+
     plain = io.BytesIO()
     with zipfile.ZipFile(plain, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name, p in files:

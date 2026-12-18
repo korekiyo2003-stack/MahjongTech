@@ -1,0 +1,19 @@
+{
+  "description": "Frameless transparent HUD overlay windows",
+  "identifier": "hud",
+  "windows": [
+    "hud-all",
+    "hud-risk",
+    "hud-decision",
+    "hud-table"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*/*"
+    ]
+  },
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-start-dragging"
+  ]
+}

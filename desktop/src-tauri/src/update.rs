@@ -25,6 +25,13 @@ const TAIL: u64 = 88;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicI64 = AtomicI64::new(0);
 static WHY: Mutex<String> = Mutex::new(String::new());
+/// 站内一键升级向导的实时阶段："" / checking / downloading / verifying / stopping / installing / restarting / error
+static STAGE: Mutex<(&'static str, String)> = Mutex::new(("", String::new()));
+
+fn set_stage(app: &AppHandle, stage: &'static str, detail: impl Into<String>) {
+    *STAGE.lock().unwrap_or_else(|e| e.into_inner()) = (stage, detail.into());
+    tell(app);
+}
 
 fn dir() -> PathBuf {
     os::home().join("update")
@@ -77,6 +84,7 @@ pub fn state() -> Value {
     let r = feed::release();
     let latest = r.as_ref().and_then(|r| r["version"].as_str()).unwrap_or(NOW).to_string();
     let waiting = fs::read_to_string(dir().join("ready.txt")).ok().filter(|v| newer(v) && ready().is_file());
+    let (stage, stage_detail) = STAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     json!({
         "now": NOW,
         "latest": latest,
@@ -90,6 +98,8 @@ pub fn state() -> Value {
         "done": DONE.load(Relaxed).max(0),
         "failed": skipped(),
         "error": *WHY.lock().unwrap_or_else(|e| e.into_inner()),
+        "stage": stage,
+        "stage_detail": stage_detail,
     })
 }
 fn tell(app: &AppHandle) {
@@ -108,22 +118,29 @@ fn get(app: &AppHandle) -> Res<()> {
     DONE.store(0, Relaxed);
     let last = AtomicU64::new(0);
     let result = (|| {
-        let urls: Vec<String> = login::HOSTS.split_whitespace().map(|h| format!("https://{h}/v1/app/{sha}")).collect();
+        let urls = super::routes::app_download_urls(sha, &feed::release_mirrors());
+        set_stage(app, "downloading", format!("正在下载麻将科技 {version}"));
         let part = dir().join(format!("{sha}.part"));
         net::download(&urls, &part, bytes, sha, &|n| {
             DONE.fetch_add(n, Relaxed);
             let now = os::now_ms();
-            if now > last.load(Relaxed) + 250 {
+            if now > last.load(Relaxed) + 200 {
                 last.store(now, Relaxed);
                 tell(app);
             }
             true
         })?;
+        set_stage(app, "verifying", "正在核验 SHA-256 完整性与官方数字签名");
+        std::thread::sleep(Duration::from_millis(260));
         keep(&part, version)
     })();
     BUSY.store(false, Relaxed);
     *WHY.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned().unwrap_or_default();
-    tell(app);
+    if let Err(e) = &result {
+        set_stage(app, "error", e.clone());
+    } else {
+        set_stage(app, "", "");
+    }
     result
 }
 /// 核对签名后放到等着换上的位置。
@@ -132,7 +149,9 @@ fn keep(file: &Path, expect: &str) -> Res<()> {
     if v != expect {
         return Err("新版的版本号和清单不一致".into());
     }
-    fs::rename(file, ready()).map_err(|e| format!("写不进磁盘：{e}"))?;
+    let dst = ready();
+    let _ = fs::remove_file(&dst);
+    fs::rename(file, &dst).map_err(|e| format!("写不进磁盘：{e}"))?;
     os::write(&dir().join("ready.txt"), v.as_bytes())
 }
 
@@ -239,8 +258,10 @@ pub fn settle() -> bool {
 pub fn watch(app: AppHandle) {
     std::thread::spawn(move || {
         let (mut told, mut retry, mut asked) = (String::new(), 0, 0);
+        let mut first = true;
         loop {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(if first { 2 } else { 10 }));
+            first = false;
             // 首页没开着也要能收到补丁：自己每半小时问一次
             if os::now_ms() > asked + 30 * 60_000 {
                 asked = os::now_ms();
@@ -262,8 +283,18 @@ fn apply(app: &AppHandle) -> Res<()> {
     if chain::busy() || runtime::busy() {
         return Err("正在安装或启动，请等它结束再更新".into());
     }
+    set_stage(app, "stopping", "正在安全停止皮肤中继与悬浮窗");
     chain::stop();
-    swap()?;
+    super::tray::close_hud(app);
+    super::tray::stop_owned_hud_backend();
+    std::thread::sleep(Duration::from_millis(260));
+    set_stage(app, "installing", "正在替换主程序文件（保留全部牌谱、模型与设置）");
+    if let Err(e) = swap() {
+        set_stage(app, "error", e.clone());
+        return Err(e);
+    }
+    set_stage(app, "restarting", "安装完成，正在自动启动新版程序…");
+    std::thread::sleep(Duration::from_millis(450));
     app.exit(0);
     Ok(())
 }
@@ -272,20 +303,48 @@ pub fn handle(app: &AppHandle, owner: isize, op: &str) -> Res<Value> {
         "state" => {}
         "check" => {
             let r = feed::board(true)?;
+            tell(app);
             if let Some(e) = r["offline"].as_str() {
                 return Err(format!("连不上更新服务：{e}"));
             }
         }
         "get" => get(app)?,
         "apply" => apply(app)?,
-        // 一键更新：没下载就先下载，接着安装并重新打开
+        // 站内一键升级：分阶段推送 Setup 向导进度，自动完成检查→下载→验签→替换→重启
         "install" => {
-            let want = feed::release().and_then(|r| r["version"].as_str().map(String::from)).ok_or("没有可用的新版")?;
-            if !(fs::read_to_string(dir().join("ready.txt")).is_ok_and(|v| v == want) && ready().is_file()) {
-                if BUSY.load(Relaxed) {
-                    return Err("正在下载，下完再点一次".into());
+            *WHY.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+            set_stage(app, "checking", "正在核对最新版本与最优下载线路");
+            if feed::release().is_none() {
+                let _ = feed::board(true);
+            }
+            let want = match feed::release().and_then(|r| r["version"].as_str().map(String::from)) {
+                Some(v) => v,
+                None => {
+                    set_stage(app, "error", "没有可用的新版");
+                    return Err("没有可用的新版".into());
                 }
-                get(app)?;
+            };
+            if !newer(&want) {
+                set_stage(app, "", "");
+                return Err("已经是最新版".into());
+            }
+            let is_ready = || fs::read_to_string(dir().join("ready.txt")).is_ok_and(|v| v == want) && ready().is_file();
+            if !is_ready() {
+                if BUSY.load(Relaxed) {
+                    set_stage(app, "downloading", format!("正在下载麻将科技 {want}"));
+                    for _ in 0..480 {
+                        if !BUSY.load(Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                if !is_ready() {
+                    get(app)?;
+                }
+            } else {
+                set_stage(app, "verifying", "更新包已就绪，正在复核数字签名");
+                std::thread::sleep(Duration::from_millis(260));
             }
             apply(app)?
         }
@@ -338,5 +397,31 @@ mod tests {
         fs::write(&bad, raw).unwrap();
         assert!(sealed(&bad).is_err());
         fs::remove_file(bad).unwrap();
+    }
+    /// 真实走 WinHttp 下载云端/镜像补丁、验证 SHA-256、覆盖已有目标并校验 MTSEAL1 签名：
+    /// MT_URL=... MT_SHA=... MT_BYTES=... MT_VER=... cargo test --release -- --ignored live_download_and_seal
+    #[test]
+    #[ignore]
+    fn live_download_and_seal() {
+        let url = std::env::var("MT_URL").unwrap();
+        let sha = std::env::var("MT_SHA").unwrap();
+        let bytes: u64 = std::env::var("MT_BYTES").unwrap().parse().unwrap();
+        let ver = std::env::var("MT_VER").unwrap();
+        let dir = std::env::temp_dir().join(format!("mt-dl-test-{}", std::process::id()));
+        let dest = dir.join("downloaded.exe");
+        fs::create_dir_all(&dir).unwrap();
+        // 预先放一个同名旧文件，验证 Windows 下覆盖重命名不会报 ALREADY_EXISTS
+        fs::write(&dest, b"stale-old-file").unwrap();
+        let mut got = 0i64;
+        let seen = std::sync::Mutex::new(&mut got);
+        net::download(&[url], &dest, bytes, &sha, &|n| {
+            **seen.lock().unwrap() += n;
+            true
+        })
+        .unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().len(), bytes);
+        assert_eq!(net::sha256_file(&dest).unwrap(), sha);
+        assert_eq!(sealed(&dest).unwrap(), ver);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

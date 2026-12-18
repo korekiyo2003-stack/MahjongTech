@@ -1,0 +1,8 @@
+# RIICHI CONSUMER APP Configuration (portable, relative to APP_ROOT / MAHJONGTECH_HOME)
+service:
+  name: "RIICHI-CONSUMER-APP"
+  host: "127.0.0.1"
+  port: 8780
+  core_runtime_root: "vendor"
+  releases_root: "releases"
+  user_prefs_file: "user_prefs.json"

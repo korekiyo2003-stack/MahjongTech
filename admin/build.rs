@@ -10,13 +10,13 @@ fn main() {
         urls.push(format!("\"{u}/*\""));
     }
     let text = format!(
-        r#"{{"identifier":"default","description":"由 build.rs 生成","windows":["main"],"remote":{{"urls":[{}]}},"permissions":["allow-sign-in","allow-builds","allow-piece","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize","core:window:allow-toggle-maximize","core:window:allow-minimize","core:window:allow-close"]}}"#,
+        r#"{{"identifier":"default","description":"由 build.rs 生成","windows":["main"],"remote":{{"urls":[{}]}},"permissions":["allow-sign-in","allow-about","allow-builds","allow-piece","allow-studio-start","allow-studio-open","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize","core:window:allow-toggle-maximize","core:window:allow-minimize","core:window:allow-close"]}}"#,
         urls.join(",")
     );
     let file = "capabilities/default.json";
     if std::fs::read_to_string(file).ok().as_deref() != Some(&text) {
         std::fs::create_dir_all("capabilities").and_then(|_| std::fs::write(file, text)).expect("写不了 capabilities");
     }
-    let app = tauri_build::AppManifest::new().commands(&["sign_in", "builds", "piece"]);
+    let app = tauri_build::AppManifest::new().commands(&["sign_in", "about", "builds", "piece", "studio_start", "studio_open"]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(app)).expect("tauri-build 失败");
 }

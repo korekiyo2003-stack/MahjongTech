@@ -13,4 +13,5 @@ $s.Save()
 Move-Item -LiteralPath $temp -Destination $link -Force
 $old = Join-Path $desktop '麻将科技 用户管理.lnk'
 if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old }
+& (Join-Path (Split-Path $PSScriptRoot) 'tools\start-menu.ps1')   # 放进开始菜单，按 Windows 键能搜到
 $link

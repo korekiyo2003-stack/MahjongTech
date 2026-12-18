@@ -13,6 +13,8 @@ pub struct Settings {
     pub web: bool,
     /// 下载来源：auto / official / cn
     pub mirror: String,
+    /// 登录与看板连接线路：auto / cn_a / cn_b / overseas
+    pub route: String,
     /// 客户端 EXE 的路径；空 = 还没找到
     pub game: String,
     /// 网页版地址
@@ -37,6 +39,7 @@ impl Default for Settings {
             port: 7878,
             web: false,
             mirror: "auto".into(),
+            route: "auto".into(),
             game: String::new(),
             site: super::game::SITES[0].into(),
             launch_game: true,
@@ -83,7 +86,11 @@ pub fn patch(change: Value) -> Res<Settings> {
     if s.port < 1024 {
         return Err("端口请填 1024 到 65535".into());
     }
-    if !["auto", "official", "cn"].contains(&s.mirror.as_str()) || !["ask", "quit", "minimize"].contains(&s.exit.as_str()) || !super::game::SITES.contains(&s.site.as_str()) {
+    if !["auto", "official", "cn"].contains(&s.mirror.as_str())
+        || !["auto", "cn_a", "cn_b", "overseas"].contains(&s.route.as_str())
+        || !["ask", "quit", "minimize"].contains(&s.exit.as_str())
+        || !super::game::SITES.contains(&s.site.as_str())
+    {
         return Err("设置的值不对".into());
     }
     let text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;

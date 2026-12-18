@@ -1,0 +1,234 @@
+# RIICHI AI LAB — Practical Competitive Styles & Beginner Coach Presets
+# All weights satisfy w_i >= 0 and sum(w_i) == 1.0
+# When Mortal v3 Konten+ engine (127.0.0.1:8790) is online, styles shape around Mortal's
+# authentic Tenhou Houou Q-values with double-counting guard to maintain Konten+ strength.
+
+default_preset: "balanced"
+
+presets:
+  # --- Practical Competitive Styles (v2 Roster) ---
+  rank_konten:
+    code: "M06"
+    label: "段位避四流"
+    label_zh: "段位避四流"
+    group: "v2"
+    description: "对标天凤/雀魂段位期望 Pt：强四位回避、南场点差锁位与领先速局消化"
+    weights:
+      model_value: 0.48
+      tile_efficiency: 0.12
+      safety: 0.14
+      rank_value: 0.26
+    style_vector:
+      attack: 0.45
+      defense: 0.72
+      speed: 0.55
+      value: 0.42
+      rank: 0.96
+
+  efficiency_modern:
+    code: "M01"
+    label: "科学牌效流"
+    label_zh: "科学牌效流"
+    group: "v2"
+    description: "现代科学日麻路线：最大化有效进张与两面良形先制立直"
+    weights:
+      model_value: 0.44
+      tile_efficiency: 0.34
+      safety: 0.12
+      rank_value: 0.10
+    style_vector:
+      attack: 0.72
+      defense: 0.40
+      speed: 0.85
+      value: 0.58
+      rank: 0.50
+
+  value_burst:
+    code: "M04"
+    label: "高打点爆发流"
+    label_zh: "高打点爆发流"
+    group: "v2"
+    description: "牌运/高打点爆发路线：强化宝牌、门清高番打点期望与劣势积极追立"
+    weights:
+      model_value: 0.54
+      tile_efficiency: 0.22
+      safety: 0.08
+      rank_value: 0.16
+    style_vector:
+      attack: 0.88
+      defense: 0.22
+      speed: 0.40
+      value: 0.96
+      rank: 0.55
+
+  tempo_call:
+    code: "M05"
+    label: "速攻副露流"
+    label_zh: "速攻副露流"
+    group: "v2"
+    description: "快攻压制路线：食断/役牌高效副露提速，抢先听牌打乱对手门清节奏"
+    weights:
+      model_value: 0.34
+      tile_efficiency: 0.46
+      safety: 0.08
+      rank_value: 0.12
+    style_vector:
+      attack: 0.82
+      defense: 0.25
+      speed: 0.96
+      value: 0.32
+      rank: 0.45
+
+  fortress_defense:
+    code: "M03"
+    label: "铁壁避铳流"
+    label_zh: "铁壁避铳流"
+    group: "v2"
+    description: "防守反击路线：结合十段/校准放铳率，面对立直与多副露严格现物/筋/壁兜牌"
+    weights:
+      model_value: 0.34
+      tile_efficiency: 0.10
+      safety: 0.44
+      rank_value: 0.12
+    style_vector:
+      attack: 0.20
+      defense: 0.96
+      speed: 0.30
+      value: 0.30
+      rank: 0.68
+
+  beginner_coach:
+    code: "M00"
+    label: "新手入门教学流"
+    label_zh: "新手入门教学流"
+    group: "v2"
+    description: "以魂天级推荐为标准答案，每手附带手牌拆解、成役路线、进张对比与防守讲堂"
+    weights:
+      model_value: 0.55
+      tile_efficiency: 0.20
+      safety: 0.15
+      rank_value: 0.10
+    style_vector:
+      attack: 0.55
+      defense: 0.55
+      speed: 0.60
+      value: 0.55
+      rank: 0.55
+
+  # --- Backward-Compatible Core Presets (M01–M06) ---
+  balanced:
+    code: "M01"
+    label: "Balanced"
+    label_zh: "均衡"
+    description: "长期综合收益均衡策略"
+    weights:
+      model_value: 0.40
+      tile_efficiency: 0.25
+      safety: 0.20
+      rank_value: 0.15
+    style_vector:
+      attack: 0.50
+      defense: 0.50
+      speed: 0.50
+      value: 0.50
+      rank: 0.50
+
+  aggressive:
+    code: "M02"
+    label: "Aggressive"
+    label_zh: "进攻"
+    description: "侧重和牌速度与进攻收益，降低弃和倾向"
+    weights:
+      model_value: 0.35
+      tile_efficiency: 0.40
+      safety: 0.10
+      rank_value: 0.15
+    style_vector:
+      attack: 0.90
+      defense: 0.20
+      speed: 0.75
+      value: 0.70
+      rank: 0.40
+
+  defensive:
+    code: "M03"
+    label: "Defensive"
+    label_zh: "防守"
+    description: "严格控制放铳损失，优先选择现物与安全牌"
+    weights:
+      model_value: 0.25
+      tile_efficiency: 0.10
+      safety: 0.50
+      rank_value: 0.15
+    style_vector:
+      attack: 0.20
+      defense: 0.95
+      speed: 0.30
+      value: 0.30
+      rank: 0.60
+
+  high_value:
+    code: "M04"
+    label: "High Value"
+    label_zh: "高打点"
+    description: "追求高打点役种、宝牌与立直收益"
+    weights:
+      model_value: 0.50
+      tile_efficiency: 0.20
+      safety: 0.15
+      rank_value: 0.15
+    style_vector:
+      attack: 0.80
+      defense: 0.30
+      speed: 0.30
+      value: 0.95
+      rank: 0.45
+
+  speed:
+    code: "M05"
+    label: "Speed"
+    label_zh: "速攻"
+    description: "最大化进张与牌效率，尽快听牌和牌"
+    weights:
+      model_value: 0.25
+      tile_efficiency: 0.55
+      safety: 0.10
+      rank_value: 0.10
+    style_vector:
+      attack: 0.75
+      defense: 0.25
+      speed: 0.95
+      value: 0.25
+      rank: 0.35
+
+  rank_master:
+    code: "M06"
+    label: "Rank Master"
+    label_zh: "排名"
+    description: "优化平均顺位及避四，南四局强化点差控制"
+    weights:
+      model_value: 0.30
+      tile_efficiency: 0.15
+      safety: 0.20
+      rank_value: 0.35
+    style_vector:
+      attack: 0.45
+      defense: 0.65
+      speed: 0.55
+      value: 0.40
+      rank: 0.95
+
+meta_controller:
+  hysteresis_margin: 0.12
+  min_hold_turns: 3
+  immediate_reeval_events:
+    - "reach"
+    - "reach_accepted"
+    - "start_kyoku"
+    - "end_kyoku"
+    - "hora"
+    - "ryukyoku"
+  double_counting_guard:
+    enabled: true
+    baseline_safety_discount: 0.35
+    baseline_rank_discount: 0.35

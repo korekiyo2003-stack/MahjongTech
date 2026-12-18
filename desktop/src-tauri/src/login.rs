@@ -22,15 +22,17 @@ pub(super) struct View{
     /// 多少秒后该续期、本次登录还剩多少秒
     beat:u64,
     left:u64,
+    /// 当前命中的线路：overseas / cn_a / cn_b / ""
+    route:&'static str,
 }
-fn out(reason:&'static str,qq:&str)->View{View{state:"out",reason,qq:qq.into(),beat:0,left:0}}
+fn out(reason:&'static str,qq:&str)->View{View{state:"out",reason,qq:qq.into(),beat:0,left:0,route:""}}
 
 struct Session{qq:String,subject:String,key:String,since:Instant,lease:u64,beat:u64}
 impl Session{
     fn left(&self)->u64{self.lease.saturating_sub(self.since.elapsed().as_secs())}
     fn view(&self,reason:&'static str)->View{
         let left=self.left();
-        View{state:if left>0{"in"}else{"wait"},reason,qq:self.qq.clone(),beat:self.beat,left}
+        View{state:if left>0{"in"}else{"wait"},reason,qq:self.qq.clone(),beat:self.beat,left,route:super::routes::active_group()}
     }
 }
 /// epoch 在退出或换人时加一，之前还没回来的请求随之作废。
@@ -139,19 +141,155 @@ struct Reply{
 #[derive(Deserialize)]
 struct Envelope{body:String,signature:String}
 
-fn query(qq:&str,device:&str)->Check<Reply>{
-    let nonce=super::os::token().map_err(|_|"service")?;
-    let ask=serde_json::json!({"qq":qq,"device":device,"nonce":nonce,"version":env!("CARGO_PKG_VERSION")}).to_string();
+#[derive(Deserialize)]
+struct TicketBody{
+    kind:String,
+    id:String,
+    subject:String,
+    #[serde(default)] min:String,
+    exp:u64,
+    #[serde(default)] keys:std::collections::HashMap<String,String>,
+}
+
+fn ver_below(a:&str,b:&str)->bool{
+    let parse=|s:&str|->Option<[u32;3]>{
+        let mut it=s.split('.').map(|x|x.parse().ok());
+        let out=[it.next()??,it.next()??,it.next()??];
+        it.next().is_none().then_some(out)
+    };
+    parse(a).zip(parse(b)).is_some_and(|(x,y)|x<y)
+}
+
+fn query_live(eps:&[super::routes::Endpoint],ask:&[u8],nonce:&str,device:&str,qq:&str)->Check<(Reply,&'static str,String)>{
     let start=Instant::now();
     let mut last="offline";
-    for host in HOSTS.split_whitespace(){
-        // 4：跟随 Windows 的代理设置，开着代理软件也能连。1：直连，代理设置失效时兜底。
+    for ep in eps{
+        let host=ep.base.strip_prefix("https://").unwrap_or(&ep.base).split('/').next().unwrap_or("");
+        if host.is_empty(){continue}
         for access in [4,1]{
-            if start.elapsed()>Duration::from_secs(20){return Err(last)}
-            match post(host,access,ask.as_bytes()).and_then(|raw|open(&raw,&nonce,device,qq)){
-                Ok(reply)=>return Ok(reply),
+            if start.elapsed()>Duration::from_secs(14){return Err(last)}
+            match post(host,access,ask).and_then(|raw|open(&raw,nonce,device,qq)){
+                Ok(reply)=>return Ok((reply,ep.group,ep.base.clone())),
                 Err(reason)=>last=reason,
             }
+        }
+    }
+    Err(last)
+}
+
+fn open_ticket(raw:&[u8],qq:&str,device:&str,ticket_id:&str,box_key:&str)->Check<Reply>{
+    let letter:Envelope=serde_json::from_slice(raw).map_err(|_|"service")?;
+    if !verify(&letter.body,&letter.signature){return Err("service")}
+    let t:TicketBody=serde_json::from_str(&letter.body).map_err(|_|"service")?;
+    if t.kind!="ticket"||t.id!=ticket_id||!hex(&t.subject,64){return Err("service")}
+    if t.exp<super::os::now_ms(){return Err("service")}
+    let cur=env!("CARGO_PKG_VERSION");
+    if !t.min.is_empty()&&ver_below(cur,&t.min){
+        return Ok(Reply{nonce:String::new(),device:device.into(),qq:qq.into(),status:"outdated".into(),subject:String::new(),key:String::new(),lease:0,beat:0});
+    }
+    let sealed=t.keys.get(cur).ok_or("service")?;
+    let key=super::routes::unseal_pack_key(sealed,cur,box_key).ok_or("service")?;
+    Ok(Reply{nonce:String::new(),device:device.into(),qq:qq.into(),status:"ok".into(),subject:t.subject,key,lease:600,beat:240})
+}
+
+fn mirror_board_ok(ep:&super::routes::Endpoint)->bool{
+    let Ok(raw)=super::net::fetch(&super::routes::board_url(ep),4<<20)else{return false};
+    let Ok(letter)=serde_json::from_slice::<Envelope>(&raw)else{return false};
+    verify(&letter.body,&letter.signature)
+}
+
+fn query_mirror(eps:&[super::routes::Endpoint],qq:&str,device:&str,ticket_id:&str,box_key:&str)->Check<(Reply,&'static str,String)>{
+    let start=Instant::now();
+    let mut last="offline";
+    for ep in eps{
+        if start.elapsed()>Duration::from_secs(16){return Err(last)}
+        let url=super::routes::ticket_url(ep,ticket_id);
+        match super::net::fetch_maybe_404(&url,65_536){
+            Ok(Some(raw))=>match open_ticket(&raw,qq,device,ticket_id,box_key){
+                Ok(reply)=>return Ok((reply,ep.group,ep.base.clone())),
+                Err(reason)=>last=reason,
+            },
+            Ok(None)=>{
+                // 404 时核验同镜像的签名 board.json，确认镜像健康而非被劫持/缺文件，再判为未开通
+                if mirror_board_ok(ep){
+                    return Ok((Reply{nonce:String::new(),device:device.into(),qq:qq.into(),status:"unknown".into(),subject:String::new(),key:String::new(),lease:0,beat:0},ep.group,ep.base.clone()));
+                }
+                last="offline";
+            }
+            Err(e)=>{
+                last=if e.contains("安全连接"){"tls"}else{"offline"};
+            }
+        }
+    }
+    Err(last)
+}
+
+fn query(qq:&str,device:&str)->Check<Reply>{
+    let nonce=super::os::token().map_err(|_|"service")?;
+    let ask=serde_json::json!({"qq":qq,"device":device,"nonce":nonce,"version":env!("CARGO_PKG_VERSION")}).to_string().into_bytes();
+    let (ticket_id,box_key)=super::routes::derive_ticket_keys(qq);
+    let mode=super::settings::get().route;
+
+    if mode=="auto"{
+        // 自动模式：三条线路（海外主线 + 国内直连一 + 备用方案二）并发竞速，兼顾国内与海外
+        let (tx,rx)=std::sync::mpsc::channel::<(&'static str,Check<(Reply,&'static str,String)>)>();
+        for group in ["overseas","cn_a","cn_b"]{
+            let tx=tx.clone();
+            let eps=super::routes::endpoints_for(group);
+            let (ask,nonce,device,qq,tid,bk)=(ask.clone(),nonce.clone(),device.to_string(),qq.to_string(),ticket_id.clone(),box_key.clone());
+            std::thread::spawn(move||{
+                let res=if group=="overseas"{query_live(&eps,&ask,&nonce,&device,&qq)}else{query_mirror(&eps,&qq,&device,&tid,&bk)};
+                let _=tx.send((group,res));
+            });
+        }
+        drop(tx);
+        let cn=super::settings::prefer_cn();
+        let mut backup:Option<(Reply,&'static str,String)>=None;
+        let mut last="offline";
+        let deadline=Instant::now()+Duration::from_secs(20);
+        let mut backup_grace:Option<Instant>=None;
+        loop{
+            let now=Instant::now();
+            let until=backup_grace.map_or(deadline,|g|g.min(deadline));
+            if now>=until{break}
+            match rx.recv_timeout(until-now){
+                Ok((group,Ok(hit)))=>{
+                    if group=="overseas"{
+                        super::routes::mark_active(hit.1,&hit.2);
+                        return Ok(hit.0);
+                    }
+                    if cn{
+                        // 国内地区优先立刻放行，不必等被阻断的 overseas 超时
+                        super::routes::mark_active(hit.1,&hit.2);
+                        return Ok(hit.0);
+                    }
+                    if backup.is_none(){
+                        backup=Some(hit);
+                        backup_grace=Some(Instant::now()+Duration::from_millis(1200));
+                    }
+                }
+                Ok((_,Err(e)))=>{last=e;}
+                Err(_)=>break,
+            }
+        }
+        if let Some(hit)=backup{
+            super::routes::mark_active(hit.1,&hit.2);
+            return Ok(hit.0);
+        }
+        return Err(last);
+    }
+
+    // 手动选定某条线路：优先走选定线路，失败自动切到其余两条备用线路，保证不会挂
+    let mut last="offline";
+    for group in super::routes::group_order(){
+        let eps=super::routes::endpoints_for(group);
+        let res=if group=="overseas"{query_live(&eps,&ask,&nonce,device,qq)}else{query_mirror(&eps,qq,device,&ticket_id,&box_key)};
+        match res{
+            Ok(hit)=>{
+                super::routes::mark_active(hit.1,&hit.2);
+                return Ok(hit.0);
+            }
+            Err(e)=>last=e,
         }
     }
     Err(last)

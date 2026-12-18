@@ -242,7 +242,7 @@ export function HudStudioPage({
             <span className="text-accent-soft">~/skin-and-launch</span>
             <span className="text-ink-4"> · </span>
             <span className="text-ink-2">
-              style={prefs.hud_style} layout={layout}x skin={skinMode === "custom" ? previewThemeId : "follow-design"} startup={launch.startup_mode} ({saveSource === "disk" ? "离线直存已就绪" : "实时联动 8780"})
+              {layout} 窗布局 · 仅提示只读安全模式 · {saveSource === "disk" ? "本地配置已同步（下次打开悬浮窗自动生效）" : "已与悬浮窗服务实时同步"}
             </span>
           </span>
         </div>

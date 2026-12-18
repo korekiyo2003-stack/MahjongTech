@@ -71,14 +71,13 @@ export function StatusBar({ ids, rows, chain, checked, now, qq, version, fresh, 
           </button>
         );
       })}
-      <button onClick={() => onSelect("hud")} title={backendRunning ? "HUD 后端 :8780 运行中" : "HUD 后端 :8780 未启动（点全部启动或打开 HUD 将自动拉起）"} className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-raised hover:text-ink">
+      <button onClick={() => onSelect("hud")} title={backendRunning ? "实时悬浮窗 (HUD) 后台服务运行中" : "实时悬浮窗 (HUD) 后台服务未启动（点全部启动或打开悬浮窗将自动拉起）"} className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-raised hover:text-ink">
         <span className={`size-1.5 rounded-full ${DOT[backendRunning ? "running" : "stopped"]}`} />
-        <span className="hidden lg:inline">HUD后端</span>
-        <span className="font-mono text-ink-4">8780</span>
+        <span className="hidden lg:inline">悬浮窗服务</span>
       </button>
-      <button onClick={() => onSelect("hud")} title={hudRunning ? "HUD 悬浮窗运行中" : "HUD 悬浮窗未打开"} className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-raised hover:text-ink">
+      <button onClick={() => onSelect("hud")} title={hudRunning ? "实时悬浮窗 (HUD) 已打开" : "实时悬浮窗 (HUD) 窗口未开启"} className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-raised hover:text-ink">
         <span className={`size-1.5 rounded-full ${DOT[hudRunning ? "running" : "stopped"]}`} />
-        <span className="hidden lg:inline">HUD</span>
+        <span className="hidden lg:inline">悬浮窗</span>
       </button>
       <span className="mx-1 h-4 w-px bg-line" />
       {step ? (
@@ -86,8 +85,8 @@ export function StatusBar({ ids, rows, chain, checked, now, qq, version, fresh, 
           <Spinner />
           <span className="truncate">{step.detail || STEP_META[step.id].name}</span>
         </span>
-      ) : chain.error ? (
-        <span className="min-w-0 truncate text-red-300">{chain.error}</span>
+      ) : chain.error || chain.hud_error ? (
+        <span className="min-w-0 truncate text-red-300" title={chain.hud_error || chain.error || ""}>{chain.hud_error || chain.error}</span>
       ) : (
         <span className="hidden min-w-0 truncate text-ink-4 xl:inline">上次检查 {formatTime(checked)}</span>
       )}

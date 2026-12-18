@@ -36,9 +36,12 @@ pub struct Chain {
     started_ms: u64,
     finished_ms: Option<u64>,
     ok: Option<bool>,
+    partial: bool,
     failed: Option<&'static str>,
     steps: Vec<Step>,
     error: Option<String>,
+    hud_status: Option<String>,
+    hud_error: Option<String>,
 }
 static CHAIN: Mutex<Option<Chain>> = Mutex::new(None);
 
@@ -113,8 +116,16 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
                     Ok("已停止".to_string())
                 }
                 (_, "env") => env(&app),
+                // P1-05: 客户端方式安装系统证书前，先确认本机确实找得到雀魂客户端，避免先弹 UAC 才发现没装客户端
                 (_, "cert") if settings::get().web => cert::pin().map(|_| "只给网页版窗口用，不装进系统".into()),
-                (_, "cert") => cert::install().map(|_| "已安装，只在这台电脑有效".into()),
+                (_, "cert") => {
+                    let s = settings::get();
+                    if s.launch_game && s.game.is_empty() && game::first().is_none() && game::running().is_none() {
+                        Err("没有找到雀魂客户端。请先在「游戏与地址」选择游戏文件，或改用无需安装系统证书的网页版".into())
+                    } else {
+                        cert::install().map(|_| "已安装，只在这台电脑有效".into())
+                    }
+                }
                 (_, "port") => port(),
                 (_, "relay") => relay(&app),
                 _ => play(),
@@ -130,31 +141,60 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
             runtime::log("chain.log", &format!("{} | {op} {id} | {state} | {ms} ms | {text}", os::now_ms()));
             change_step(&app, id, |s| (s.state, s.detail, s.ms) = (state, text.clone(), Some(ms)));
         }
-        change(&app, |c| (c.running, c.finished_ms, c.ok, c.failed) = (false, Some(os::now_ms()), Some(failed.is_none()), failed));
-        let _ = app.emit("status", status());
-        super::tray::refresh(&app);
-        // 独立消费端「全部启动」成功后，自动确保 :8780 HUD 后端就绪并按配置拉起 HUD，无需先开开发端
-        if op == "up" && failed.is_none() {
-            let app_hud = app.clone();
-            thread::spawn(move || {
-                match super::tray::ensure_hud_backend() {
-                    Ok(_) => {
-                        let auto_open = super::tray::hud_prefs_load()
-                            .ok()
-                            .and_then(|v| v.pointer("/preferences/launch/auto_open_with_services").and_then(|b| b.as_bool()))
-                            .unwrap_or(true);
-                        if auto_open {
-                            if let Err(e) = super::tray::open_hud(&app_hud, false) {
-                                runtime::log("chain.log", &format!("auto_open_hud failed: {e}"));
-                            }
+
+        // P1-01: 「全部启动」时同步把已启用的悬浮窗（HUD）纳入真实启动结果，不再把失败吞在 chain.log 里却显示“全部启动完成”
+        let mut hud_status: Option<String> = None;
+        let mut hud_error: Option<String> = None;
+        let mut partial = false;
+        if op == "up" && failed.is_none() && !super::tray::is_exiting() {
+            let auto_open = super::tray::hud_prefs_load()
+                .ok()
+                .and_then(|v| v.pointer("/preferences/launch/auto_open_with_services").and_then(|b| b.as_bool()))
+                .unwrap_or(true);
+            if !auto_open {
+                hud_status = Some("skipped".into());
+            } else {
+                match super::tray::open_hud(&app, false) {
+                    Ok(res) => {
+                        let visible = res.get("visible_windows").and_then(Value::as_u64).unwrap_or(0);
+                        if visible > 0 {
+                            hud_status = Some("ok".into());
+                        } else {
+                            partial = true;
+                            hud_status = Some("failed".into());
+                            hud_error = Some("悬浮窗服务已启动，但窗口未显示。可点击「打开悬浮窗」重试，或前往「环境管理中心」修复。".into());
                         }
                     }
                     Err(e) => {
-                        runtime::log("chain.log", &format!("ensure_hud_backend failed: {e}"));
+                        partial = true;
+                        hud_status = Some("failed".into());
+                        hud_error = Some(e);
                     }
                 }
-            });
+            }
         }
+
+        let err_summary = failed
+            .and_then(|fid| {
+                hold(&CHAIN)
+                    .as_ref()
+                    .and_then(|c| c.steps.iter().find(|s| s.id == fid).map(|s| s.detail.clone()))
+            })
+            .or_else(|| hud_error.clone());
+
+        change(&app, |c| {
+            c.running = false;
+            c.finished_ms = Some(os::now_ms());
+            c.ok = Some(failed.is_none() && !partial);
+            c.partial = partial;
+            c.failed = failed;
+            c.error = err_summary;
+            c.hud_status = hud_status;
+            c.hud_error = hud_error;
+        });
+        let _ = app.emit("status", status());
+        let _ = app.emit("hud-state", super::tray::hud_state_with_app(Some(&app)));
+        super::tray::refresh(&app);
     });
     Ok(())
 }
@@ -284,6 +324,8 @@ fn relay(app: &AppHandle) -> Res<String> {
             None => return Err("已停止".into()),
         };
         if state == "ready" {
+            // P1-07: 中继启动或切端口后，立刻把真实端口同步给悬浮窗后端
+            thread::spawn(super::tray::sync_relay_port_to_backend);
             return Ok(if s.web { format!("网页版代理 127.0.0.1:{port}") } else { "已接管雀魂客户端".into() });
         }
         if state == "failed" || gone {
@@ -383,23 +425,42 @@ pub fn status() -> Value {
     }
 
     let pid = if s.web { None } else { game::running() };
-    let linked = s.web && live.is_some() && hold(&RELAY).as_ref().is_some_and(|r| r.links > 0);
-    let mut play = row("game", on(pid.is_some() || linked), match pid {
-        Some(_) => "客户端正在运行".into(),
-        None if linked => "网页版已连上".into(),
-        None if s.web => format!("网页版 {}", s.site.trim_start_matches("https://").trim_end_matches('/')),
-        None if s.game.is_empty() => "还没有设置客户端位置".into(),
-        None => "没有运行".into(),
-    });
+    let relay_links = hold(&RELAY).as_ref().filter(|_| live.is_some()).map_or(0, |r| r.links);
+    let relay_started = hold(&RELAY).as_ref().filter(|_| live.is_some()).map(|r| r.started_ms);
+    let game_started_before_relay = pid
+        .and_then(os::started_ms)
+        .zip(relay_started)
+        .is_some_and(|(g, r)| g < r)
+        && relay_links == 0;
+    let linked = live.is_some() && relay_links > 0;
+    let mut play = row(
+        "game",
+        if game_started_before_relay {
+            "stopped"
+        } else {
+            on(pid.is_some() || linked)
+        },
+        match pid {
+            Some(_) if game_started_before_relay => "雀魂已打开，但早于中继启动、尚未连接。请本局结束后关掉重开".into(),
+            Some(_) if linked => "客户端已连接".into(),
+            Some(_) => "客户端已打开，等待进入游戏连接".into(),
+            None if linked => "网页版已连接".into(),
+            None if s.web => format!("网页版 {}", s.site.trim_start_matches("https://").trim_end_matches('/')),
+            None if s.game.is_empty() => "还没有设置客户端位置".into(),
+            None => "没有运行".into(),
+        },
+    );
     (play["pid"], play["started_ms"]) = (json!(pid), json!(pid.and_then(os::started_ms)));
 
     json!({
         "services": [
-            row("env", on(env), if env { "Python 沙盒和组件完整".into() } else { "还没装好，启动时会自动安装".into() }),
+            row("env", on(env), if env { "Python 3.12 沙盒与全部运行组件完整".into() } else { "有组件尚未就绪，可在「环境管理中心」一键安装".into() }),
             row("cert", on(trusted || s.web), if s.web { "网页版不用装证书".into() } else if trusted { "已安装，只在这台电脑有效".into() } else { "还没安装".into() }),
             port, relay, play,
         ],
         "trusted": trusted,
+        "relay_connected": linked,
+        "game_needs_restart": game_started_before_relay,
         "owner": owner.map(|(pid, name)| json!({"port": s.port, "pid": pid, "name": name, "ours": ours})),
         "checked_ms": os::now_ms(),
     })

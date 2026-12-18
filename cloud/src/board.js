@@ -1,6 +1,7 @@
 // 公告、广告位、免费模型和新闻。数据都在 Board 这一个 Durable Object 的 SQLite 里。
 // 每半小时抓一次各个来源，新条目用 Workers AI 翻译成中、日、英三种文字。
 import { DurableObject } from "cloudflare:workers";
+import { defaultRoutes, releaseMirrors } from "./mirror.js";
 
 const MIN = 60_000, DAY = 86_400_000;
 const EVERY = 30 * MIN;
@@ -170,6 +171,8 @@ async function translatePost(env, data, models) {
 }
 
 /* ------------------------------------------------------------ 存储 */
+// 两条发放线各自存在哪里
+const LINES = { consumer: ["release", "builds"], desk: ["deskRelease", "deskBuilds"] };
 export class Board extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -274,19 +277,27 @@ export class Board extends DurableObject {
     await this.wake();
     const now = Date.now();
     const posts = kind => this.all("SELECT id, data, created, updated FROM posts WHERE kind=? AND enabled=1 ORDER BY rank DESC, updated DESC LIMIT 40", kind)
-      .map(p => ({ id: p.id, at: p.created, updated: p.updated, ...JSON.parse(p.data) })).filter(p => !p.until || p.until > now);
+      .map(p => ({ id: p.id, at: p.created, updated: p.updated, ...JSON.parse(p.data) })).filter(p => (!p.until || p.until > now) && !(p.from > now));
     const pick = (cat, n) => this.all("SELECT * FROM news WHERE hidden=0 AND cat=? ORDER BY at DESC LIMIT ?", cat, n);
     const names = Object.fromEntries(SOURCES.map(s => [s.id, s.name]));
     const rows = [...pick("official", 34), ...pick("soul", 18), ...pick("match", 26), ...pick("mahjong", 12)].sort((a, b) => b.at - a.at).slice(0, SEND_ROWS);
+    const rawRelease = this.meta("release");
+    const release = rawRelease ? { ...rawRelease, mirrors: releaseMirrors(rawRelease.version, this.env?.MIRROR_REPO) } : null;
     return {
       kind: "board", v: 1, at: now, refreshed: this.meta("refreshed") ?? 0, settings: this.meta("settings") ?? {},
-      release: this.meta("release"),
+      routes: defaultRoutes(this.env?.MIRROR_REPO),
+      release,
       history: this.builds().filter(b => b.at).sort((a, b) => b.at - a.at).map(b => ({ version: b.version, notes: b.notes, at: b.at })),
       notices: posts("notice"), ads: posts("ad"), models: posts("model"), support: this.support(),
       news: rows.map(r => ({ id: r.id, cat: r.cat, tag: r.tag, lang: r.lang, title: r.title, summary: r.summary, link: r.link, image: r.image, source: r.author || names[r.source] || r.source, at: r.at, tr: r.tr ? JSON.parse(r.tr) : null })),
     };
   }
   image(sha) { const r = this.one("SELECT type, bytes FROM images WHERE sha=?", sha); return r ? { type: r.type, bytes: r.bytes } : null; }
+  /** 返回当前被启用公告/广告/支持作者引用的图片，用于静态签名镜像同步 */
+  mirrorImages() {
+    const used = this.all("SELECT data FROM posts WHERE enabled=1").map(p => p.data).join("\n") + JSON.stringify(this.support() ?? "");
+    return this.all("SELECT sha, bytes FROM images").filter(r => used.includes(r.sha)).map(r => ({ sha: r.sha, bytes: r.bytes }));
+  }
 
   /* 管理页 */
   manage() {
@@ -296,21 +307,25 @@ export class Board extends DurableObject {
       posts: this.all("SELECT * FROM posts ORDER BY kind, rank DESC, updated DESC").map(p => ({ ...JSON.parse(p.data), id: p.id, kind: p.kind, rank: p.rank, enabled: !!p.enabled, created: p.created, updated: p.updated })),
       sources: SOURCES.map(s => ({ id: s.id, name: s.name, tried: state[s.id]?.tried ?? 0, ok: state[s.id]?.ok ?? 0, count: state[s.id]?.count ?? 0, error: state[s.id]?.error ?? "" })),
       news: this.all("SELECT id, source, cat, tag, title, link, at, tr, hidden FROM news ORDER BY at DESC LIMIT 120").map(r => ({ ...r, tr: r.tr ? JSON.parse(r.tr).zh[0] : "", hidden: !!r.hidden })),
-      release: this.meta("release"), builds: this.builds(),
+      release: this.release(), builds: this.builds(),
+      desk: { release: this.release("desk"), builds: this.builds("desk"), machines: Object.values(this.meta("desks") ?? {}) },
       pending: this.one("SELECT count(*) AS n FROM news WHERE tr IS NULL AND hidden=0").n,
     };
   }
   async savePost({ id, kind, data, rank, enabled }) {
     const now = Date.now();
-    const old = id && this.one("SELECT data FROM posts WHERE id=? AND kind=?", id, kind);
+    const old = id && this.one("SELECT data, rank FROM posts WHERE id=? AND kind=?", id, kind);
     const before = old && JSON.parse(old.data);
     if (before?.tr && before.title === data.title && before.text === data.text) data.tr = before.tr;
+    if (kind === "ad") rank = old?.rank ?? 0; // 广告的先后另外调，改内容时不动；新的排在最后
     id = old ? id : crypto.randomUUID();
     this.sql.exec("INSERT INTO posts VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, rank=excluded.rank, enabled=excluded.enabled, updated=excluded.updated", id, kind, JSON.stringify(data), rank, enabled, now, now);
     this.sweep();
     await this.soon();
     return id;
   }
+  /** 广告的先后：传来的顺序就是显示的顺序 */
+  orderPosts(kind, ids) { ids.forEach((id, i) => this.sql.exec("UPDATE posts SET rank=? WHERE id=? AND kind=?", ids.length - i, id, kind)); }
   removePost(id) { const n = this.sql.exec("DELETE FROM posts WHERE id=?", id).rowsWritten; this.sweep(); return n > 0; }
   /** 没有任何公告引用的图片，放一天后清掉 */
   sweep() {
@@ -336,52 +351,62 @@ export class Board extends DurableObject {
     const r = this.one("SELECT count(*) AS count, coalesce(sum(length(bytes)),0) AS bytes FROM parts WHERE sha=?", sha);
     return r.count ? r : null;
   }
-  // ---- 补丁：先上传存着，群主确认后才发放。正在发放的那个记在 release 里，消费端只看它。
-  builds() {
-    const live = this.meta("release"), list = this.meta("builds") ?? (live ? [{ ...live, uploaded: live.at }] : []);
+  // ---- 补丁：先上传存着，群主确认后才发放。消费端和开发端各有一份，互不影响；正在发放的那个记在 release 里。
+  release(app = "consumer") { return this.meta(LINES[app][0]); }
+  builds(app = "consumer") {
+    const live = this.release(app), list = this.meta(LINES[app][1]) ?? (live ? [{ ...live, uploaded: live.at }] : []);
     return list.map(b => ({ ...b, state: live?.version === b.version ? "live" : b.at ? "past" : "draft" }));
   }
-  keepBuilds(list) {
+  keepBuilds(list, app) {
     // 正在发放的和等待发放的都留着，发过的只留最近 5 个
     let past = 0;
     list = list.filter(b => b.state !== "past" || ++past <= 5).map(({ state, ...b }) => b);
-    this.meta("builds", list);
-    for (const { sha } of this.all("SELECT sha, max(at) AS at FROM parts GROUP BY sha HAVING max(at)<?", Date.now() - DAY)) if (!list.some(b => b.sha256 === sha)) this.sql.exec("DELETE FROM parts WHERE sha=?", sha);
+    this.meta(LINES[app][1], list);
+    const used = new Set(Object.keys(LINES).flatMap(k => this.builds(k)).map(b => b.sha256)); // 两端的都不能误删
+    for (const { sha } of this.all("SELECT sha, max(at) AS at FROM parts GROUP BY sha HAVING max(at)<?", Date.now() - DAY)) if (!used.has(sha)) this.sql.exec("DELETE FROM parts WHERE sha=?", sha);
   }
   /** 返回 ""、parts（没传完整）或 same（这个版本号已经发给别人过，内容却不一样） */
-  addBuild(v) {
+  addBuild(v, app) {
     const r = this.one("SELECT count(*) AS count, coalesce(max(n),-1) AS last, coalesce(sum(length(bytes)),0) AS bytes FROM parts WHERE sha=?", v.sha256);
     if (r.bytes !== v.bytes || r.last !== r.count - 1) return "parts";
-    const list = this.builds(), old = list.find(b => b.version === v.version);
+    const list = this.builds(app), old = list.find(b => b.version === v.version);
     if (old?.at && old.sha256 !== v.sha256) return "same";
-    if (old) { Object.assign(old, v, { uploaded: Date.now() }); if (old.state === "live") this.meta("release", { ...this.meta("release"), notes: v.notes }); }
+    if (old) { Object.assign(old, v, { uploaded: Date.now() }); if (old.state === "live") this.meta(LINES[app][0], { ...this.release(app), notes: v.notes }); }
     else list.unshift({ ...v, uploaded: Date.now(), at: 0, state: "draft" });
-    this.keepBuilds(list);
+    this.keepBuilds(list, app);
     return "";
   }
-  editBuild(version, notes) {
-    const list = this.builds(), b = list.find(b => b.version === version);
+  editBuild(version, notes, app) {
+    const list = this.builds(app), b = list.find(b => b.version === version);
     if (!b) return false;
     b.notes = notes;
-    if (b.state === "live") this.meta("release", { ...this.meta("release"), notes });
-    this.keepBuilds(list);
+    if (b.state === "live") this.meta(LINES[app][0], { ...this.release(app), notes });
+    this.keepBuilds(list, app);
     return true;
   }
-  publishBuild(version) {
-    const list = this.builds(), b = list.find(b => b.version === version);
+  publishBuild(version, app) {
+    const list = this.builds(app), b = list.find(b => b.version === version);
     if (!b) return false;
     b.at = Date.now();
-    this.keepBuilds(list);
-    this.meta("release", { version, sha256: b.sha256, bytes: b.bytes, notes: b.notes, at: b.at });
+    this.keepBuilds(list, app);
+    this.meta(LINES[app][0], { version, sha256: b.sha256, bytes: b.bytes, notes: b.notes, at: b.at });
     return true;
   }
-  stopBuild() { const list = this.builds(); this.keepBuilds(list); this.meta("release", null); }
-  dropBuild(version) {
-    const list = this.builds(), b = list.find(b => b.version === version);
+  stopBuild(app) { const list = this.builds(app); this.keepBuilds(list, app); this.meta(LINES[app][0], null); }
+  dropBuild(version, app) {
+    const list = this.builds(app), b = list.find(b => b.version === version);
     if (!b || b.state === "live") return false;
-    this.keepBuilds(list.filter(x => x !== b));
+    this.keepBuilds(list.filter(x => x !== b), app);
     this.sql.exec("DELETE FROM parts WHERE sha=?", b.sha256);
     return true;
+  }
+  /** 开发端程序不公开下载，只有带管理权限的才给 */
+  isDesk(sha) { return this.builds("desk").some(b => b.sha256 === sha); }
+  /** 开发端报到：记下哪台电脑在用哪个版本，拿回正在发放的版本 */
+  desk(device, version) {
+    const now = Date.now(), old = this.meta("desks") ?? {};
+    this.meta("desks", Object.fromEntries(Object.entries({ ...old, [device]: { version, at: now } }).filter(([, d]) => d.at > now - 30 * DAY).sort((a, b) => b[1].at - a[1].at).slice(0, 20)));
+    return { release: this.release("desk"), history: this.builds("desk").filter(b => b.at).sort((a, b) => b.at - a.at).map(b => ({ version: b.version, notes: b.notes, at: b.at })) };
   }
   saveSettings(v) { return this.meta("settings", v); }
   /** 支持作者：关着的时候消费端收不到内容，也不显示入口 */

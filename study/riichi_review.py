@@ -33,12 +33,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-REPLAYS_DIR = Path(os.environ.get("RIICHI_REPLAYS_DIR", r"D:\AImajon\RIICHI-LAB\datasets\replays"))
+_DATA_HOME = Path(os.environ.get("MAHJONGTECH_HOME") or (Path(os.environ.get("LOCALAPPDATA", ".")) / "MahjongTech" / "Consumer"))
+REPLAYS_DIR = Path(os.environ.get("REPLAYS_DIR") or os.environ.get("RIICHI_REPLAYS_DIR") or (_DATA_HOME / "replays"))
 APP_ROOT = Path(__file__).resolve().parents[1]
-CACHE_DIR = APP_ROOT / "data" / "reviews"
+CACHE_DIR = Path(os.environ.get("STUDY_DATA") or (_DATA_HOME / "study")) / "reviews"
 IMPORT_DIR = CACHE_DIR / "imported"
 MORTAL = "http://127.0.0.1:8790"
-MODELS_ROOT = Path(os.environ.get("RIICHI_MODELS", r"D:\AImajon\RIICHI-MODELS"))
+MODELS_ROOT = Path(os.environ.get("MODELS_DIR") or os.environ.get("RIICHI_MODELS") or (_DATA_HOME / "models"))
 DEFAULT_ENGINE = "mortal-v3-b40c192"
 LOCAL_ENGINES = ("mortal-s42", "mortal-s42-onnx")
 REVIEW_VERSION = 1

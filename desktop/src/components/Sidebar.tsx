@@ -28,7 +28,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { key: "service.ports", label: "端口与耗时", hint: "每一环的启动用时，修改和保存端口" },
       { key: "service.cards", label: "服务状态", hint: "各项服务的启停、PID 和日志" },
       { key: "game", label: "游戏与地址", hint: "自动查找或手动选择雀魂客户端，或者改用网页版" },
-      { key: "env", label: "运行环境", hint: "检查、安装和修复软件需要的组件" },
+      { key: "env", label: "环境管理中心", hint: "检测、一键部署、自修复与当前版本环境说明" },
     ],
   },
   {

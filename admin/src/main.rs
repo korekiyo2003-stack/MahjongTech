@@ -1,5 +1,5 @@
 //! 管理后端的窗口。页面在登录服务上，部署后这里自动就是新的；这个程序只管三件事：
-//! 用本机的管理密钥登录、画没有系统标题栏的窗口、读 release 文件夹里打好的消费端。
+//! 用本机的管理密钥登录、画没有系统标题栏的窗口、读 release 文件夹里打好的消费端和开发端。
 #![windows_subsystem = "windows"]
 use base64::Engine;
 use serde_json::{json, Value};
@@ -166,31 +166,52 @@ fn look(path: &Path) -> Option<Value> {
     let (body, tail) = raw.split_at(raw.len() - 88);
     let version = std::str::from_utf8(&tail[8..24]).ok()?.trim_end_matches('\0').to_string();
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    if &tail[..8] != b"MTSEAL1\0" || version.split('.').filter(|n| n.parse::<u16>().is_ok()).count() != 3 {
+    let app = match &tail[..8] {
+        b"MTSEAL1\0" => "consumer",
+        b"RDSEAL1\0" => "desk",
+        _ => return None,
+    };
+    if version.split('.').filter(|n| n.parse::<u16>().is_ok()).count() != 3 {
         return None;
     }
-    let v = json!({"version": version, "bytes": raw.len(), "sha256": hex(&Sha256::digest(&raw)), "inner": hex(&Sha256::digest(body)), "seal": hex(&tail[24..]), "at": at});
+    // 开发端打包时把更新说明写在旁边的 .txt 里
+    let notes = fs::read_to_string(path.with_extension("txt")).unwrap_or_default().trim_start_matches('\u{feff}').trim().to_string();
+    let v = json!({"app": app, "version": version, "bytes": raw.len(), "sha256": hex(&Sha256::digest(&raw)), "inner": hex(&Sha256::digest(body)), "seal": hex(&tail[24..]), "at": at, "notes": notes});
     seen.insert(path.into(), (at, v.clone()));
     Some(v)
 }
-fn found() -> Vec<(PathBuf, Value)> {
-    let root = std::env::var_os("MT_RELEASES").map_or_else(|| here().join("../release"), PathBuf::from);
-    let mut list: Vec<_> = fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("麻将科技.exe")).filter(|p| p.is_file()).collect();
+/// app：consumer 是 release\消费端 x.y.z\麻将科技.exe，desk 是 riichi-app\release\RiichiDesk-x.y.z.exe
+fn found(app: &str) -> Vec<(PathBuf, Value)> {
+    let root = |name: &str, usual: &str| std::env::var_os(name).map_or_else(|| here().join(usual), PathBuf::from);
+    let files = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten().map(|d| d.path());
+    let mut list: Vec<PathBuf> = if app == "desk" {
+        files(root("RD_RELEASES", "../../riichi-app/release")).filter(|p| p.extension().is_some_and(|e| e == "exe")).collect()
+    } else {
+        files(root("MT_RELEASES", "../release")).map(|d| d.join("麻将科技.exe")).filter(|p| p.is_file()).collect()
+    };
     // 只看最近改过的 5 个，不把旧版全读一遍
     list.sort_by_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()));
-    list.into_iter().take(5).filter_map(|p| look(&p).map(|v| (p, v))).collect()
+    list.into_iter().take(5).filter_map(|p| look(&p).map(|v| (p, v))).filter(|(_, v)| v["app"] == app).collect()
 }
-/// build.ps1 打好的消费端
-#[tauri::command]
-async fn builds() -> Vec<Value> {
-    tauri::async_runtime::spawn_blocking(|| found().into_iter().map(|x| x.1).collect()).await.unwrap_or_default()
+fn line(app: Option<String>) -> String {
+    app.filter(|a| a == "desk").unwrap_or_else(|| "consumer".into())
 }
-/// 按块读出来，由页面上传。只读得到签过名的消费端。
+/// 本机打好的包，不写 app 就是消费端
 #[tauri::command]
-async fn piece(version: String, n: usize) -> Result<String, String> {
+async fn builds(app: Option<String>) -> Vec<Value> {
+    tauri::async_runtime::spawn_blocking(move || found(&line(app)).into_iter().map(|x| x.1).collect()).await.unwrap_or_default()
+}
+/// 管理后端自己的版本
+#[tauri::command]
+fn about() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+/// 按块读出来，由页面上传。只读得到签过名的包。
+#[tauri::command]
+async fn piece(app: Option<String>, version: String, n: usize) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use std::io::{Read, Seek, SeekFrom};
-        let (path, _) = found().into_iter().find(|(_, v)| v["version"] == version).ok_or("这个包已经不在了")?;
+        let (path, _) = found(&line(app)).into_iter().find(|(_, v)| v["version"] == version).ok_or("这个包已经不在了")?;
         let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
         let mut b = Vec::new();
         f.seek(SeekFrom::Start((n * PIECE) as u64)).and_then(|_| f.take(PIECE as u64).read_to_end(&mut b)).map_err(|e| e.to_string())?;
@@ -201,7 +222,7 @@ async fn piece(version: String, n: usize) -> Result<String, String> {
 }
 
 fn main() {
-    let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".mahjongtech").join("window");
+    let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".mahjongtech").join(if option_env!("MT_TEST_URL").is_some() { "window-test" } else { "window" });
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
@@ -209,7 +230,7 @@ fn main() {
                 let _ = w.set_focus();
             }
         }))
-        .invoke_handler(tauri::generate_handler![sign_in, builds, piece, studio_start, studio_open])
+        .invoke_handler(tauri::generate_handler![sign_in, about, builds, piece, studio_start, studio_open])
         .setup(move |app| {
             let (wide, high) = app.primary_monitor().ok().flatten().map_or((1240.0, 840.0), |m| {
                 let room = m.work_area().size.to_logical::<f64>(m.scale_factor());

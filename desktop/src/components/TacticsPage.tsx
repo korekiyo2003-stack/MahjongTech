@@ -122,7 +122,7 @@ export function TacticsPage() {
 
       {err && <p className="rounded-2xl border-l-2 border-red-400 bg-red-400/8 px-5 py-3 text-sm text-red-200 selectable">{err}</p>}
       {!data && !err && <Empty>{busy ? "读取牌谱…" : "—"}</Empty>}
-      {data && t && t.kyoku === 0 && <Empty>还没有可以统计的牌谱。开着皮肤中继打完一局会自动收录，也可以在「牌谱复盘」里导入。</Empty>}
+      {data && t && t.kyoku === 0 && <Empty>还没有可以统计的四人牌谱。开启皮肤中继和「收录牌谱」后，在雀魂里点开一份已结束的普通四人牌谱即可收录（三人麻将暂不支持），也可以在「牌谱复盘」里手动导入。</Empty>}
 
       {data && t && v && t.kyoku > 0 && (
         <>

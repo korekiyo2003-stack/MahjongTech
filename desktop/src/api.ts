@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Board, HudPreferences, Installed, LogFile, MovePlan, RecoverState, ReplayList, Review, RuntimeState, Settings, Snapshot, Status, StepId, TacticalStats, UpdateState } from "./types";
+import type { Board, EnvCenterScan, HudPreferences, Installed, LogFile, MovePlan, RecoverState, ReplayList, Review, RuntimeState, Settings, Snapshot, Status, StepId, TacticalStats, UpdateState } from "./types";
 
 export interface Session {
   /** in = 已登录；wait = 登录过，但暂时连不上、有效期也到了；out = 未登录 */
@@ -9,10 +9,19 @@ export interface Session {
   qq: string;
   beat: number;
   left: number;
+  route?: string;
+}
+
+export interface RouteInfo {
+  mode: "auto" | "cn_a" | "cn_b" | "overseas";
+  region: "cn" | "overseas";
+  active: string;
+  active_label: string;
 }
 
 export const api = {
   login: (op: "enter" | "resume" | "beat" | "leave", qq = "") => invoke<Session>("login", { op, qq }),
+  route: (mode?: "auto" | "cn_a" | "cn_b" | "overseas") => invoke<RouteInfo>("route", { mode: mode ?? null }),
   board: (fresh: boolean) => invoke<{ board: Board | null; offline: string | null }>("board", { fresh }),
   picture: (sha: string) => invoke<string>("picture", { sha }),
   open: (target: string) => invoke<void>("open_link", { target }),
@@ -43,10 +52,13 @@ export const api = {
   openHud: () => invoke<{ running: boolean; action: string }>("open_hud"),
   restartHud: () => invoke<{ running: boolean; action: string }>("restart_hud"),
   closeHud: () => invoke<boolean>("close_hud"),
-  hudState: () => invoke<{ running: boolean; pids: number[]; backend_running?: boolean; mortal_running?: boolean }>("hud_state"),
+  hudState: () => invoke<{ running: boolean; pids: number[]; backend_running?: boolean; backend_port?: number; window_mode?: string; port_conflict?: boolean; mortal_running?: boolean }>("hud_state"),
   hudPreferences: () => invoke<{ ok: boolean; source?: string; preferences: HudPreferences }>("hud_prefs_load"),
   updateHudPreferences: (patch: Record<string, unknown>) =>
     invoke<{ ok: boolean; source?: string; preferences: HudPreferences }>("hud_prefs_save", { patch }),
+  envCenterScan: (deep = false) => invoke<EnvCenterScan>("env_center_scan", { deep }),
+  envCenterAction: (op: string, target?: string) => invoke<EnvCenterScan>("env_center_action", { op, target: target ?? null }),
+  envCenterLaunch: () => invoke<{ ok: boolean; stage: string; message: string; scan: EnvCenterScan }>("env_center_launch"),
 };
 
 /** 订阅后端事件，返回取消函数 */

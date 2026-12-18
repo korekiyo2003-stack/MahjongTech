@@ -15,6 +15,10 @@ export interface Status {
   services: ServiceRow[];
   /** 证书已经装进系统；网页版用不到 */
   trusted: boolean;
+  /** 中继已收到真实雀魂连接（修复 P1-06：区分程序已打开与游戏已连接） */
+  relay_connected?: boolean;
+  /** 雀魂在中继之前已打开、尚未接入中继 */
+  game_needs_restart?: boolean;
   /** 中继端口现在被谁占着；ours = 就是本程序的皮肤中继 */
   owner: { port: number; pid: number; name: string; ours: boolean } | null;
   checked_ms: number;
@@ -34,9 +38,12 @@ export interface ChainState {
   started_ms: number;
   finished_ms: number | null;
   ok: boolean | null;
+  partial?: boolean;
   failed: StepId | null;
   steps: ChainStep[];
   error: string | null;
+  hud_status?: string | null;
+  hud_error?: string | null;
 }
 export interface StartupRecord {
   ms: number;
@@ -56,6 +63,7 @@ export interface Settings {
   /** true = 用浏览器玩网页版；false = Steam 客户端 */
   web: boolean;
   mirror: "auto" | "official" | "cn";
+  route: "auto" | "cn_a" | "cn_b" | "overseas";
   game: string;
   site: string;
   launch_game: boolean;
@@ -72,11 +80,99 @@ export interface Settings {
 }
 
 export interface RuntimePart {
-  id: "python" | "relay" | "review" | "scripts";
+  id: "python" | "relay" | "review" | "hud" | "scripts";
   name: string;
   about: string;
   state: "ok" | "missing" | "broken" | "working";
   detail: string;
+}
+
+export interface EnvCenterItem {
+  id: string;
+  tier: "A" | "B" | "C";
+  category: "base" | "ai" | "hud" | "service";
+  name: string;
+  purpose: string;
+  required: boolean;
+  blocked_by?: string;
+  status: "ok" | "error" | "warn" | "skip" | "working";
+  level: string;
+  installed_version: string;
+  required_version: string;
+  path: string;
+  bytes: number;
+  detail: string;
+  error_code: string;
+  action: string;
+  checked_ms: number;
+}
+
+export interface EnvNoticeGroup {
+  tier: "A" | "B" | "C";
+  title: string;
+  items: {
+    id: string;
+    name: string;
+    version: string;
+    platform: string;
+    purpose: string;
+    source: string;
+    action: string;
+  }[];
+}
+
+export interface EnvSnapshot {
+  id: string;
+  at: number;
+  app_version: string;
+  note: string;
+  ready_to_launch: boolean;
+  required_ok: number;
+  required_total: number;
+}
+
+export interface EnvCenterScan {
+  scan_id: number;
+  checked_ms: number;
+  elapsed_ms: number;
+  deep: boolean;
+  app_version: string;
+  summary: {
+    required_ok: number;
+    required_total: number;
+    error_count: number;
+    warn_count: number;
+    ready_to_launch: boolean;
+    root_causes: string[];
+    mode_label: string;
+    hud_port: number;
+    relay_port: number;
+  };
+  notice: {
+    app_version: string;
+    platform: string;
+    summary: string;
+    groups: EnvNoticeGroup[];
+  };
+  system: {
+    os_name: string;
+    os_display: string;
+    os_build: string;
+    arch: string;
+    cpu_cores: number;
+    mem_total_mb: number;
+    mem_avail_mb: number;
+    home: string;
+    free_mb: number;
+    write_ok: boolean;
+    non_ascii_or_space_path: boolean;
+    webview2_version: string;
+    gpu: { has_nvidia: boolean; name: string; driver: string; vram_total_mb: number; vram_free_mb: number; backend: string };
+    system_pythons: string[];
+  };
+  items: EnvCenterItem[];
+  snapshots: EnvSnapshot[];
+  hud_state: { running: boolean; backend_running: boolean; backend_port?: number; window_mode?: string; port_conflict?: boolean };
 }
 export interface RuntimeState {
   running: boolean;
@@ -184,6 +280,9 @@ export interface UpdateState {
   /** 换上过但没打开成的版本 */
   failed: string;
   error: string;
+  /** 站内一键升级向导当前阶段 */
+  stage?: "" | "checking" | "downloading" | "verifying" | "stopping" | "installing" | "restarting" | "error";
+  stage_detail?: string;
 }
 
 export interface Board {

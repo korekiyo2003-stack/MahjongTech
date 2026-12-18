@@ -22,7 +22,7 @@ const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256
 const KEY = randomBytes(32).toString("hex"), ORIGIN = "http://127.0.0.1", SRC = fileURLToPath(new URL("../src", import.meta.url));
 const mf = new Miniflare(convertV4MiniflareOptions({
   modulesRoot: SRC,
-  modules: [["ESModule", "worker.js"], ["ESModule", "board.js"], ["Text", "admin.html"]].map(([type, name]) => ({ type, path: join(SRC, name), contents: readFileSync(join(SRC, name), "utf8") })),
+  modules: [["ESModule", "worker.js"], ["ESModule", "board.js"], ["ESModule", "mirror.js"], ["Text", "admin.html"]].map(([type, name]) => ({ type, path: join(SRC, name), contents: readFileSync(join(SRC, name), "utf8") })),
   compatibilityDate: "2026-12-14",
   durableObjects: { LEDGER: { className: "Ledger", useSQLite: true }, BOARD: { className: "Board", useSQLite: true } },
   bindings: { SIGNING_PKCS8: Buffer.from(await crypto.subtle.exportKey("pkcs8", pair.privateKey)).toString("base64"), SUBJECT_PEPPER: "00", ADMIN_KEY: KEY, PACK_SECRET: "11" },
@@ -99,4 +99,17 @@ test("本机代抓的推特页面能入库，回复和转推不要", async () =>
 
 test("按链接取图：只收公开的 https 图片", async () => {
   for (const url of ["http://a.example/x.png", "https://127.0.0.1/x.png", "https://localhost/x.png", "https://a.example:8443/x.png", "file:///c:/x.png", 5]) assert.equal((await admin("grab", { url })).status, 400, String(url));
+});
+
+test("没到开始时间的不显示；广告按调好的顺序，改内容后顺序不变", async () => {
+  const add = async (title, more = {}) => (await admin("post", { kind: "ad", title, ...more })).id;
+  const a = await add("甲"), b = await add("乙"), c = await add("丙"), later = await add("丁", { from: now + DAY });
+  assert.equal((await admin("post", { kind: "ad", title: "x", from: now + DAY, until: now })).status, 400, "结束不能早于开始");
+  const shown = async () => (await board()).ads.map(p => p.title).filter(t => "甲乙丙丁".includes(t));
+  assert.equal((await shown()).includes("丁"), false);
+  assert.equal((await admin("order", { ids: [c, a, b, later] })).ok, true);
+  assert.deepEqual(await shown(), ["丙", "甲", "乙"]);
+  await admin("post", { id: b, kind: "ad", title: "乙", text: "改过" });
+  assert.deepEqual(await shown(), ["丙", "甲", "乙"]);
+  assert.equal((await admin("order", { ids: "x" })).status, 400);
 });

@@ -507,7 +507,7 @@ export function ReviewPage({ onToast, onModels, visible }: { onToast: (text: str
               读取牌谱目录…
             </li>
           )}
-          {list && shown.length === 0 && <li className="p-3 text-sm leading-6 text-ink-3">还没有牌谱。开着皮肤中继打完一局四人麻将，会自动收录到这里；也可以点上面的文件夹导入 MJAI 牌谱。</li>}
+          {list && shown.length === 0 && <li className="p-3 text-sm leading-6 text-ink-3">还没有牌谱。开启皮肤中继和「收录牌谱」后，在雀魂游戏里点开一份已结束的普通四人牌谱即可收录（暂不支持三人麻将）；也可以点上方文件夹手动导入 MJAI 牌谱。</li>}
           {shown.map((it, k) => {
             const active = sel?.path === it.path;
             return (

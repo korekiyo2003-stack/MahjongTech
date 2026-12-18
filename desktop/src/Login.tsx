@@ -1,7 +1,7 @@
 // 登录：只输 QQ 号。名单由群主在管理页添加、停用和删除。
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { App } from "./App";
-import { api, type Session } from "./api";
+import { api, type RouteInfo, type Session } from "./api";
 import { Backdrop } from "./components/Backdrop";
 import { RecoverDialog } from "./components/Recovery";
 import { UpdateDialog } from "./components/Update";
@@ -13,15 +13,15 @@ const closed: Session = { state: "out", reason: "", qq: "", beat: 0, left: 0 };
 /** 断线后每 15 秒重连一次 */
 const RETRY = 15;
 const WHY: Record<string, string> = {
-  unknown: "这个 QQ 号还没有开通。进群 @机器人 发 QQ 号申请，群主通过后再点登录。",
+  unknown: "这个 QQ 号尚未开通。如果已在群里 @机器人 提交申请，请耐心等待群主审核通过后再登录（无需重复申请或重装）；还未申请请进群发 QQ 号。",
   disabled: "这个 QQ 号已被停用，请联系群主。",
   locked: "尝试次数过多，请 10 分钟后再试。",
   devices: "这个 QQ 号用过的电脑已经到上限，这台没有放行。请联系群主清空设备记录。",
-  outdated: "这个版本太旧了，更新后就能登录。",
-  input: "请输入正确的 QQ 号，5 到 12 位数字。",
-  offline: "连不上登录服务器。请检查网络后重试。",
-  tls: "无法建立安全连接。请检查电脑的日期和时间是否正确，或换一个网络再试。",
-  service: "登录服务暂时不可用，请稍后再试。一直这样的话，请向群主要新版本。",
+  outdated: "这个版本太旧了，请点击「检查更新」升级后登录。",
+  input: "请输入正确的 QQ 号，5 到 12 位纯数字。",
+  offline: "网络连接异常：连不上登录服务器。请在下方切换「国内一 / 备用二 / 海外」线路后重试，无需重新申请。",
+  tls: "安全连接失败：请检查电脑系统日期和时间是否准确，或切换下方连接线路后重试。",
+  service: "登录服务暂时不可用，请切换下方线路稍后再试；若仍无法连接请联系群主。",
 };
 const why = (reason: string) => WHY[reason] ?? WHY.service;
 
@@ -51,6 +51,7 @@ export function Login() {
   const [busy, setBusy] = useState(true);
   const [qq, setQq] = useState("");
   const [contact, setContact] = useState("");
+  const [route, setRoute] = useState<RouteInfo | null>(null);
   const turn = useRef(0);
   const checked = useRef(0);
   const field = useRef<HTMLInputElement>(null);
@@ -107,13 +108,22 @@ export function Login() {
   useEffect(() => {
     if (view.reason === "outdated") setRenew(true);
   }, [view]);
-  // 没开通的人要知道找谁：联系方式由群主在管理页填。
+  // 没开通的人要知道找谁：联系方式由群主在管理页填。同时读取当前连接线路。
   useEffect(() => {
     if (view.state !== "out") return;
+    api.route().then(setRoute, () => {});
     const show = (r: Awaited<ReturnType<typeof api.board>>) => setContact(r.board?.settings.contact || r.board?.settings.group || "");
     api.board(false).then(show, () => {});
     api.board(true).then(show, () => {});
   }, [view.state]);
+
+  const switchRoute = async (mode: RouteInfo["mode"]) => {
+    try {
+      const next = await api.route(mode);
+      setRoute(next);
+      api.board(true).then((r) => setContact(r.board?.settings.contact || r.board?.settings.group || ""), () => {});
+    } catch {}
+  };
 
   if (view.state !== "out") {
     const waiting = view.state === "wait";
@@ -194,6 +204,36 @@ export function Login() {
           </button>
         </form>
         <JoinGroup className="mt-5" />
+        <div className="mt-4 rounded-xl bg-inset/70 px-3 py-2 ring-1 ring-line-soft" data-testid="login-route">
+          <div className="flex items-center justify-between text-[11.5px] text-ink-3">
+            <span>连接线路</span>
+            <span className="text-ink-4">{route?.active_label || (route?.region === "cn" ? "已识别：国内优先" : "自动择优")}</span>
+          </div>
+          <div className="mt-1.5 grid grid-cols-4 gap-1">
+            {(
+              [
+                ["auto", "自动"],
+                ["cn_a", "国内一"],
+                ["cn_b", "备用二"],
+                ["overseas", "海外"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                disabled={busy}
+                onClick={() => void switchRoute(k)}
+                className={`rounded-lg py-1 text-xs transition-colors ${
+                  (route?.mode ?? "auto") === k
+                    ? "bg-accent/25 font-medium text-ink ring-1 ring-accent/50"
+                    : "text-ink-3 hover:bg-raised/70 hover:text-ink"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
         {contact && contact !== GROUP && <p className="selectable mt-3 text-center text-xs leading-5 text-ink-3">联系：{contact}</p>}
         <div className="mt-3 flex justify-center gap-2 text-xs text-ink-3">
           <button type="button" className="rounded-md px-2 py-1 underline-offset-4 hover:text-ink hover:underline" onClick={() => setFix(true)}>

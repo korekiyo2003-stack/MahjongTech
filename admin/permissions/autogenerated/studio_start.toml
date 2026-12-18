@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-studio-start"
+description = "Enables the studio_start command without any pre-configured scope."
+commands.allow = ["studio_start"]
+
+[[permission]]
+identifier = "deny-studio-start"
+description = "Denies the studio_start command without any pre-configured scope."
+commands.deny = ["studio_start"]

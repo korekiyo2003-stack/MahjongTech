@@ -2,8 +2,10 @@
 //! 麻将科技消费端。除了登录和公告，其他命令都要求已登录。
 mod cert;
 mod chain;
+mod env_center;
 mod feed;
 mod game;
+mod hud_window;
 mod login;
 mod menu;
 mod net;
@@ -11,6 +13,7 @@ mod os;
 mod place;
 mod platform_api;
 mod repair;
+mod routes;
 mod runtime;
 mod settings;
 mod startup;
@@ -51,12 +54,21 @@ async fn login(op: String, qq: String) -> Res<login::View> {
     .await
 }
 #[tauri::command]
-async fn board(fresh: bool) -> Res<Value> {
-    work(move || feed::board(fresh)).await
+async fn board(app: AppHandle, fresh: bool) -> Res<Value> {
+    work(move || {
+        let v = feed::board(fresh)?;
+        let _ = app.emit("update", update::state());
+        Ok(v)
+    })
+    .await
 }
 #[tauri::command]
 async fn picture(sha: String) -> Res<String> {
     work(move || feed::picture(&sha)).await
+}
+#[tauri::command]
+async fn route(mode: Option<String>) -> Res<Value> {
+    work(move || routes::handle(mode)).await
 }
 #[tauri::command]
 async fn open_link(target: String) -> Res<()> {
@@ -202,8 +214,31 @@ async fn close_hud(app: AppHandle) -> Res<bool> {
     work(move || Ok(tray::close_hud(&app))).await
 }
 #[tauri::command]
-async fn hud_state() -> Res<Value> {
-    work(|| Ok(tray::hud_state())).await
+async fn hud_state(app: AppHandle) -> Res<Value> {
+    work(move || Ok(tray::hud_state_with_app(Some(&app)))).await
+}
+#[tauri::command]
+async fn hud_overlay_op(app: AppHandle, window: WebviewWindow, op: String, value: Option<Value>) -> Res<Value> {
+    let val = value.unwrap_or(Value::Null);
+    match op.as_str() {
+        "start_drag" | "end_drag" | "get_state" | "set_opacity" | "set_topmost"
+        | "hover_interactive" | "set_interactive_rects" | "popup_open" => {
+            hud_window::op(&app, &window, &op, val)
+        }
+        _ => work(move || hud_window::op(&app, &window, &op, val)).await,
+    }
+}
+#[tauri::command]
+async fn env_center_scan(app: AppHandle, deep: Option<bool>) -> Res<Value> {
+    work(move || Ok(env_center::scan(Some(&app), deep.unwrap_or(false)))).await
+}
+#[tauri::command]
+async fn env_center_action(app: AppHandle, op: String, target: Option<String>) -> Res<Value> {
+    work(move || env_center::action(&app, &op, target.as_deref())).await
+}
+#[tauri::command]
+async fn env_center_launch(app: AppHandle) -> Res<Value> {
+    work(move || env_center::launch_and_verify(&app)).await
 }
 #[tauri::command]
 async fn hud_prefs_load() -> Res<Value> {
@@ -218,20 +253,15 @@ async fn hud_prefs_save(patch: Value) -> Res<Value> {
 fn leave(app: AppHandle, how: String) {
     match (how.as_str(), app.get_webview_window("main")) {
         ("minimize", Some(w)) => drop(w.hide()),
-        _ => {
-            chain::stop();
-            tray::close_hud(&app);
-            tray::stop_owned_hud_backend();
-            app.exit(0)
-        }
+        _ => tray::quit_all(&app),
     }
 }
 
-// 恢复、诊断和更新不用登录：登不进去的人也要能修
-const OPEN_TO_ALL: [&str; 7] = ["update", "login", "board", "picture", "open_link", "leave", "recover"];
+// 恢复、诊断、线路切换、更新、环境中心基础检查和悬浮窗原生壳操作不用二次鉴权
+const OPEN_TO_ALL: [&str; 11] = ["update", "login", "board", "picture", "open_link", "leave", "recover", "route", "env_center_scan", "env_center_action", "hud_overlay_op"];
 
 pub fn launch() {
-    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![login, board, picture, open_link, snapshot, refresh, save, run, read_log, environment, place, recover, game, model, replay, leave, update, open_hud, restart_hud, close_hud, hud_state, hud_prefs_load, hud_prefs_save]);
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![login, board, picture, route, open_link, snapshot, refresh, save, run, read_log, environment, place, recover, game, model, replay, leave, update, open_hud, restart_hud, close_hud, hud_state, hud_overlay_op, hud_prefs_load, hud_prefs_save, env_center_scan, env_center_action, env_center_launch]);
     let result = tauri::Builder::default()
         .invoke_handler(move |invoke: tauri::ipc::Invoke| {
             let name = invoke.message.command();
@@ -242,13 +272,18 @@ pub fn launch() {
             handler(invoke)
         })
         .on_window_event(|w, e| {
-            // 中继开着时关窗口要先问一声；没开就直接退出。
+            // 仅主窗口关闭触发整体退出或最小化；悬浮窗关闭只隐藏/销毁自己
+            if w.label() != "main" {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = e {
                 if chain::relay_running() {
-                    // 没登录或断线时界面上弹不出询问，直接停掉退出
                     let how = if login::active() { settings::get().exit } else { "quit".into() };
                     match how.as_str() {
-                        "quit" => chain::stop(),
+                        "quit" => {
+                            api.prevent_close();
+                            tray::quit_all(w.app_handle());
+                        }
                         "minimize" => {
                             api.prevent_close();
                             let _ = w.hide();
@@ -259,6 +294,10 @@ pub fn launch() {
                             let _ = w.emit("closing", ());
                         }
                     }
+                } else {
+                    // 即使中继未开，也要确保关闭主窗口时回收本程序拉起的悬浮窗和后端（P1-09）
+                    api.prevent_close();
+                    tray::quit_all(w.app_handle());
                 }
             }
         })
@@ -297,7 +336,7 @@ pub fn launch() {
                 let shown = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
                 if shown && login::active() {
                     let _ = app.emit("status", chain::status());
-                    let _ = app.emit("hud-state", tray::hud_state());
+                    let _ = app.emit("hud-state", tray::hud_state_with_app(Some(&app)));
                 }
             });
             Ok(())

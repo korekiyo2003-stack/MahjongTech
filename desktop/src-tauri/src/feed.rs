@@ -24,10 +24,12 @@ fn read(raw: &[u8]) -> Res<Value> {
 pub fn board(fresh: bool) -> Res<Value> {
     let mut why = String::new();
     if fresh {
-        for host in login::HOSTS.split_whitespace() {
-            match net::fetch(&format!("https://{host}/v1/board"), 4 << 20).and_then(|raw| read(&raw).map(|v| (raw, v))) {
+        for ep in super::routes::ordered_endpoints() {
+            match net::fetch(&super::routes::board_url(&ep), 4 << 20).and_then(|raw| read(&raw).map(|v| (raw, v))) {
                 Ok((raw, v)) => {
                     let _ = os::write(&file(), &raw);
+                    super::routes::mark_active(ep.group, &ep.base);
+                    super::routes::update_from_board(&v);
                     keep(&v);
                     return Ok(json!({"board": v, "offline": null}));
                 }
@@ -48,6 +50,15 @@ pub fn board(fresh: bool) -> Res<Value> {
 pub fn release() -> Option<Value> {
     BOARD.lock().ok()?.as_ref()?.get("release").filter(|r| r.is_object()).cloned()
 }
+/// 新版补丁的国内/海外加速下载链接。
+pub fn release_mirrors() -> Vec<String> {
+    release()
+        .and_then(|r| r.get("mirrors").and_then(Value::as_array).cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
 /// 发放过的版本和说明，新的在前。
 pub fn history() -> Value {
     BOARD.lock().ok().and_then(|b| b.as_ref()?.get("history").filter(|h| h.is_array()).cloned()).unwrap_or_else(|| json!([]))
@@ -67,8 +78,8 @@ pub fn picture(sha: &str) -> Res<String> {
         Ok(raw) => raw,
         Err(_) => {
             let mut got = Err("没有可用的地址".to_string());
-            for host in login::HOSTS.split_whitespace() {
-                got = net::fetch(&format!("https://{host}/v1/img/{sha}"), 2 << 20);
+            for ep in super::routes::ordered_endpoints() {
+                got = net::fetch(&super::routes::image_url(&ep, sha), 2 << 20);
                 if got.is_ok() {
                     break;
                 }

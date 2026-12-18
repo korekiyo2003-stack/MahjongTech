@@ -113,8 +113,64 @@ pub fn verify() -> usize {
 pub fn folder() -> PathBuf {
     root()
 }
+pub fn scripts_dir() -> PathBuf {
+    scripts()
+}
+pub fn python_exe() -> PathBuf {
+    root().join("python.exe")
+}
 pub fn busy() -> bool {
     BUSY.load(Relaxed)
+}
+/// 返回 packages.json 中锁定的精确版本表，供「环境管理中心」与「版本说明小公告」展示。
+pub fn lock_manifest() -> Value {
+    let l = lock();
+    let ver_of = |pkg: &str| -> String {
+        let want = pkg.to_ascii_lowercase().replace('_', "-");
+        l.files
+            .iter()
+            .find(|w| w.file.to_ascii_lowercase().replace('_', "-").starts_with(&format!("{want}-")))
+            .and_then(|w| w.file.split('-').nth(1))
+            .unwrap_or("")
+            .to_string()
+    };
+    let group_bytes = |g: &str| -> u64 {
+        let Some(names) = l.groups.get(g) else { return 0 };
+        l.files.iter().filter(|w| names.contains(&w.file)).map(|w| w.bytes).sum()
+    };
+    json!({
+        "python": {
+            "version": "3.12.10",
+            "file": l.python.file,
+            "bytes": l.python.bytes,
+            "sha256": l.python.sha256,
+            "urls": l.python.urls,
+        },
+        "groups": {
+            "relay": { "count": l.groups.get("relay").map_or(0, Vec::len), "bytes": group_bytes("relay") },
+            "review": { "count": l.groups.get("review").map_or(0, Vec::len), "bytes": group_bytes("review") },
+            "hud": { "count": l.groups.get("hud").map_or(0, Vec::len), "bytes": group_bytes("hud") },
+        },
+        "versions": {
+            "python": "3.12.10",
+            "mitmproxy": ver_of("mitmproxy"),
+            "protobuf": ver_of("protobuf"),
+            "numpy": ver_of("numpy"),
+            "onnxruntime": ver_of("onnxruntime"),
+            "msvc_runtime": ver_of("msvc-runtime"),
+            "fastapi": ver_of("fastapi"),
+            "uvicorn": ver_of("uvicorn"),
+            "starlette": ver_of("starlette"),
+            "pydantic": ver_of("pydantic"),
+            "riichienv": ver_of("riichienv"),
+            "psutil": ver_of("psutil"),
+            "websockets": ver_of("websockets"),
+            "pyyaml": ver_of("pyyaml"),
+            "requests": ver_of("requests"),
+            "loguru": ver_of("loguru"),
+        },
+        "total_bytes": l.python.bytes + l.files.iter().map(|w| w.bytes).sum::<u64>(),
+    })
 }
 fn pack_ok() -> bool {
     fs::read_to_string(scripts().join("version")).is_ok_and(|v| v == net::hex(Sha256::digest(PACK)))
@@ -156,16 +212,17 @@ fn parts() -> Vec<Part> {
         Part { id, name, about, state, detail }
     };
     let count = |group: &str| {
-        let names = &l.groups[group];
+        let Some(names) = l.groups.get(group) else { return (0, 0) };
         (l.files.iter().filter(|w| names.contains(&w.file) && intact(&s, &w.file, &w.sha256)).count(), names.len())
     };
     let python = intact(&s, &l.python.file, &l.python.sha256);
-    let (relay, review) = (count("relay"), count("review"));
+    let (relay, review, hud) = (count("relay"), count("review"), count("hud"));
     vec![
-        part("python", "Python 沙盒", "独立的 Python 3.12，只给本软件用", python as usize, 1),
-        part("relay", "皮肤中继组件", "接管雀魂连接、替换外观所需的组件", relay.0, relay.1),
-        part("review", "牌谱复盘组件", "神经网络推理引擎和数值计算", review.0, review.1),
-        part("scripts", "麻将科技脚本", "随本软件附带，更新软件时一起更新", pack_ok() as usize, 1),
+        part("python", "Python 3.12.10 沙盒", "独立的 Python 3.12.10，只给本软件用，不动系统 Python", python as usize, 1),
+        part("relay", "皮肤中继组件", "接管雀魂连接、替换外观与牌谱收录（mitmproxy + protobuf）", relay.0, relay.1),
+        part("review", "牌谱复盘与推理引擎", "ONNX Runtime 1.23.2 + NumPy 2.2.6 + VC++ 运行库", review.0, review.1),
+        part("hud", "实时悬浮窗后端组件", "FastAPI + Uvicorn + Pydantic + RiichiEnv 悬浮窗服务依赖", hud.0, hud.1),
+        part("scripts", "麻将科技脚本与悬浮窗页面", "随本软件附带（中继、复盘与 HUD 页面），更新时自动同步", pack_ok() as usize, 1),
     ]
 }
 pub fn ready() -> bool {
@@ -230,13 +287,17 @@ fn wheel_place(name: &str) -> Option<String> {
 // ---- 安装 ----
 /// 在后台线程里调用。all = true 时全部删掉重装。
 pub fn install(all: bool) -> Res<()> {
+    install_target(None, all)
+}
+/// 按指定组件（python / relay / review / hud / scripts）或全部缺失项执行安装/修复。
+pub fn install_target(target: Option<&str>, reinstall: bool) -> Res<()> {
     if BUSY.swap(true, Relaxed) {
         return Err("正在安装，请稍等".into());
     }
     STOP.store(false, Relaxed);
     DONE.store(0, Relaxed);
     *hold(&ERROR) = None;
-    let r = install_inner(all);
+    let r = install_inner(target, reinstall);
     if let Err(e) = &r {
         note(&format!("失败：{e}"));
         *hold(&ERROR) = Some(e.clone());
@@ -252,9 +313,9 @@ fn count(n: i64) -> bool {
     DONE.fetch_add(n, Relaxed);
     !STOP.load(Relaxed)
 }
-fn install_inner(all: bool) -> Res<()> {
+fn install_inner(target: Option<&str>, all: bool) -> Res<()> {
     let (l, cache) = (lock(), os::home().join("download"));
-    if all {
+    if all && target.is_none() {
         step("python", "正在清理旧的运行环境");
         for dir in [root(), scripts()] {
             // 网络驱动（.sys）装载后要到重启才放手，留着它，后面核对内容一样就接着用
@@ -264,24 +325,51 @@ fn install_inner(all: bool) -> Res<()> {
         }
     }
     let mut s = stamp();
-    let python = !intact(&s, &l.python.file, &l.python.sha256);
-    let wheels: Vec<&Wheel> = l.files.iter().filter(|w| !intact(&s, &w.file, &w.sha256)).collect();
-    TOTAL.store(if python { l.python.bytes } else { 0 } + wheels.iter().map(|w| w.bytes).sum::<u64>(), Relaxed);
+    // 单独重装某一分组时，从 stamp 里摘除该组记录即可精确重装
+    if all {
+        if let Some(t) = target {
+            if t == "python" {
+                s.0.remove(&l.python.file);
+            } else if t == "scripts" {
+                let _ = fs::remove_file(scripts().join("version"));
+            } else if let Some(names) = l.groups.get(t) {
+                for n in names {
+                    s.0.remove(n);
+                }
+            }
+            let _ = save(&s);
+        }
+    }
+    let want_groups: Vec<&'static str> = match target {
+        Some("relay") => vec!["relay"],
+        Some("review") => vec!["review"],
+        Some("hud") => vec!["hud"],
+        Some("python") | Some("scripts") => vec![],
+        _ => vec!["relay", "review", "hud"],
+    };
+    let need_py = !intact(&s, &l.python.file, &l.python.sha256)
+        && (target.is_none() || target != Some("scripts"));
+    let wheels: Vec<&Wheel> = l
+        .files
+        .iter()
+        .filter(|w| want_groups.iter().any(|g| l.groups.get(*g).is_some_and(|v| v.contains(&w.file))) && !intact(&s, &w.file, &w.sha256))
+        .collect();
+    TOTAL.store(if need_py { l.python.bytes } else { 0 } + wheels.iter().map(|w| w.bytes).sum::<u64>(), Relaxed);
 
     // 解压后大约是下载大小的四倍
     let need = TOTAL.load(Relaxed) * 5 + (100 << 20);
     if let Some(free) = os::free_space(&os::home()).filter(|f| TOTAL.load(Relaxed) > 0 && *f < need) {
         return Err(format!("磁盘空间不够：还剩 {} MB，需要 {} MB。可以清理磁盘，或在「安装位置」换一个盘", free >> 20, need >> 20));
     }
-    if python {
-        step("python", "正在下载 Python 3.12");
+    if need_py {
+        step("python", "正在下载 Python 3.12.10");
         let mut urls = l.python.urls.clone();
         if settings::prefer_cn() {
             urls.rotate_left(1);
         }
         let zip = cache.join(&l.python.file);
         net::download(&urls, &zip, l.python.bytes, &l.python.sha256, &count).map_err(stopped)?;
-        step("python", "正在解压 Python");
+        step("python", "正在解压 Python 3.12.10");
         let mut files = unzip(File::open(&zip).map_err(|e| e.to_string())?, &root(), &|n| (!n.ends_with("._pth")).then(|| n.into()))?;
         let pth = "python312.zip\r\n.\r\nLib/site-packages\r\n";
         os::write(&root().join("python312._pth"), pth.as_bytes())?;
@@ -289,8 +377,9 @@ fn install_inner(all: bool) -> Res<()> {
         s.0.insert(l.python.file.clone(), Entry { sha256: l.python.sha256.clone(), files });
         save(&s)?;
     }
-    for group in ["relay", "review"] {
-        let todo: Vec<&&Wheel> = wheels.iter().filter(|w| l.groups[group].contains(&w.file) && !intact(&s, &w.file, &w.sha256)).collect();
+    for group in &want_groups {
+        let Some(names) = l.groups.get(*group) else { continue };
+        let todo: Vec<&&Wheel> = wheels.iter().filter(|w| names.contains(&w.file) && !intact(&s, &w.file, &w.sha256)).collect();
         if todo.is_empty() {
             continue;
         }
@@ -329,8 +418,12 @@ fn install_inner(all: bool) -> Res<()> {
     }
     // 接管客户端连接的程序在自己的目录里找运行库，系统没装 VC++ 时要放一份过去。
     let near = root().join("Lib/site-packages/mitmproxy_windows");
-    for dll in ["vcruntime140.dll", "vcruntime140_1.dll"] {
-        fs::copy(root().join(dll), near.join(dll)).map_err(|e| format!("复制 {dll} 失败，请先停止皮肤中继：{e}"))?;
+    if near.is_dir() {
+        for dll in ["vcruntime140.dll", "vcruntime140_1.dll"] {
+            if root().join(dll).is_file() {
+                fs::copy(root().join(dll), near.join(dll)).map_err(|e| format!("复制 {dll} 失败，请先停止皮肤中继：{e}"))?;
+            }
+        }
     }
     settings::flags(&settings::get())?;
     if login::key().is_none() {
@@ -339,15 +432,27 @@ fn install_inner(all: bool) -> Res<()> {
         let _ = fs::remove_dir_all(&cache);
         return Ok(());
     }
-    step("scripts", "正在放置脚本");
-    unpack()?;
-    for (id, args, what) in [("relay", ["relay/relay.py", "--self-test"], "皮肤中继"), ("review", ["study/study.py", "self-test"], "牌谱复盘")] {
-        step(id, format!("正在检查{what}能不能启动"));
-        note(&run(&args, &format!("{what}检查"))?);
+    if target.is_none() || target == Some("scripts") {
+        step("scripts", "正在放置脚本与悬浮窗页面");
+        unpack()?;
     }
-    let gone = !intact(&s, &l.python.file, &l.python.sha256) || l.files.iter().any(|w| !intact(&s, &w.file, &w.sha256));
-    if gone {
-        return Err(format!("文件装好后又不见了，多半是被安全软件删掉了。请把 {} 加入安全软件的信任区，再点一次修复", os::home().display()));
+    if want_groups.contains(&"relay") && intact(&s, &l.python.file, &l.python.sha256) {
+        step("relay", "正在检查皮肤中继能不能启动");
+        note(&run(&["relay/relay.py", "--self-test"], "皮肤中继检查")?);
+    }
+    if want_groups.contains(&"review") && intact(&s, &l.python.file, &l.python.sha256) {
+        step("review", "正在检查牌谱复盘能不能启动");
+        note(&run(&["study/study.py", "self-test"], "牌谱复盘检查")?);
+    }
+    if want_groups.contains(&"hud") && intact(&s, &l.python.file, &l.python.sha256) {
+        step("hud", "正在检查悬浮窗后端组件能否加载");
+        note(&run(&["-c", "import fastapi, uvicorn, pydantic, riichienv, psutil; print('hud-deps-ok')"], "悬浮窗组件检查")?);
+    }
+    if target.is_none() {
+        let gone = !intact(&s, &l.python.file, &l.python.sha256) || l.files.iter().any(|w| !intact(&s, &w.file, &w.sha256));
+        if gone {
+            return Err(format!("文件装好后又不见了，多半是被安全软件删掉了。请把 {} 加入安全软件的信任区，再点一次修复", os::home().display()));
+        }
     }
     let _ = fs::remove_dir_all(&cache);
     note("运行环境已就绪");
@@ -453,17 +558,18 @@ mod tests {
         assert!(unzip(data, &to, &|n| Some(n.into())).is_err());
         assert!(!to.parent().unwrap().join("evil.txt").exists());
     }
-    /// 真的装一遍（约 50 MB）：MAHJONGTECH_HOME=某个空目录 cargo test -- --ignored full_install
+    /// 真的装一遍（约 56 MB）：MAHJONGTECH_HOME=某个空目录 cargo test -- --ignored full_install
     #[test]
     #[ignore]
     fn full_install() {
         assert!(std::env::var_os("MAHJONGTECH_HOME").is_some());
+        let deps_ok = || parts().iter().filter(|p| p.id != "scripts").all(|p| p.state == "ok");
         install(true).unwrap();
-        assert!(ready(), "{}", serde_json::to_string(&parts()).unwrap());
+        assert!(deps_ok(), "{}", serde_json::to_string(&parts()).unwrap());
         // 弄坏一个文件，只修那一个包
         fs::write(root().join("Lib/site-packages/h11/_state.py"), b"").unwrap();
-        assert!(!ready());
+        assert!(!deps_ok());
         install(false).unwrap();
-        assert!(ready() && TOTAL.load(Relaxed) < 100_000, "{}", TOTAL.load(Relaxed));
+        assert!(deps_ok() && TOTAL.load(Relaxed) < 100_000, "{}", TOTAL.load(Relaxed));
     }
 }

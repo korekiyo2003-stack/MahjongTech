@@ -65,10 +65,12 @@ pub fn run(app: &AppHandle) -> Res<Value> {
     one(app, "process", "残留进程", || {
         let was = chain::relay_running();
         chain::stop();
+        super::tray::close_hud(app);
+        super::tray::stop_owned_hud_backend();
         let n = os::kill_inside(&runtime::folder(), None);
         Ok(match (was, n) {
-            (_, n) if n > 0 => Fixed(format!("结束了 {n} 个没人管的后台进程")),
-            (true, _) => Good("皮肤中继已停止，恢复完再启动".into()),
+            (_, n) if n > 0 => Fixed(format!("结束了 {n} 个本程序遗留的后台进程（未影响其他软件）")),
+            (true, _) => Good("本程序服务已安全停止，恢复完再启动".into()),
             _ => Good("没有残留".into()),
         })
     });
@@ -92,6 +94,26 @@ pub fn run(app: &AppHandle) -> Res<Value> {
         let before = settings::get().port;
         let text = chain::port()?;
         Ok(if settings::get().port == before { Good(text) } else { Fixed(text) })
+    });
+    one(app, "hud", "实时悬浮窗 (HUD)", || {
+        if login::key().is_none() {
+            return Ok(Good("登录后自动校验悬浮窗脚本与页面".into()));
+        }
+        let _ = runtime::unpack();
+        let dir = super::tray::find_consumer_runtime_dir();
+        let has_server = dir.as_ref().is_some_and(|d| d.join("backend/server.py").is_file());
+        let has_dist = dir.as_ref().is_some_and(|d| d.join("dist-hud/index.html").is_file());
+        let has_vendor = dir.as_ref().is_some_and(|d| d.join("vendor/core/rules/shanten.py").is_file());
+        if has_server && has_dist && has_vendor {
+            let port = super::tray::hud_port();
+            if super::tray::probe_backend_health(port).is_some() {
+                Ok(Good(format!("悬浮窗后端与页面完整，服务已在端口 {port} 就绪")))
+            } else {
+                Ok(Good("悬浮窗后端、依赖与页面完整，启动时会自动拉起".into()))
+            }
+        } else {
+            Ok(Ask("悬浮窗组件不完整，请前往「环境管理中心」点击「一键维修异常环境」补齐".into()))
+        }
     });
     one(app, "game", "雀魂", play);
     BUSY.store(false, Relaxed);
@@ -173,14 +195,16 @@ fn network() -> Res<End> {
     match feed::board(true) {
         Ok(v) if v["offline"].is_null() => {
             let gap = v["board"]["at"].as_u64().unwrap_or_else(os::now_ms).abs_diff(os::now_ms());
+            let via = super::routes::active_group();
+            let tag = if via.is_empty() { String::new() } else { format!("（{}）", super::routes::group_label(via)) };
             Ok(if gap > 10 * 60_000 {
                 Ask(format!("电脑时间差了 {} 分钟，安全连接可能失败。请在 Windows 设置的「日期和时间」里点「立即同步」", gap / 60_000))
             } else {
-                Good("能连上登录服务，时间准确".into())
+                Good(format!("能连上登录服务{tag}，时间准确"))
             })
         }
-        Ok(v) => Ok(Ask(format!("连不上登录服务：{}。可以换网络或开关代理再试", v["offline"].as_str().unwrap_or("网络错误")))),
-        Err(e) => Ok(Ask(format!("连不上登录服务：{e}。可以换网络或开关代理再试"))),
+        Ok(v) => Ok(Ask(format!("三条线路均连不上登录服务：{}。可以在登录页切换备用线路或开关代理再试", v["offline"].as_str().unwrap_or("网络错误")))),
+        Err(e) => Ok(Ask(format!("三条线路均连不上登录服务：{e}。可以在登录页切换备用线路或开关代理再试"))),
     }
 }
 

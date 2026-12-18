@@ -39,7 +39,7 @@ fn get(url: &str, access: u32, start: u64, sink: &mut dyn FnMut(Got) -> Res<()>)
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     unsafe {
         let session = open(WinHttpOpen(wide(concat!("MahjongTech-Consumer/", env!("CARGO_PKG_VERSION"))).as_ptr(), access, null(), null(), 0))?;
-        WinHttpSetTimeouts(session.0, 8000, 12_000, 15_000, 30_000);
+        WinHttpSetTimeouts(session.0, 5000, 7000, 12_000, 25_000);
         let conn = open(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
         let req = open(WinHttpOpenRequest(conn.0, wide("GET").as_ptr(), wide(format!("/{path}")).as_ptr(), null(), null(), null(), 0x0080_0000))?;
         let range = wide(if start > 0 { format!("Range: bytes={start}-\r\n") } else { String::new() });
@@ -82,6 +82,26 @@ pub fn fetch(url: &str, limit: usize) -> Res<Vec<u8>> {
         });
         match r {
             Ok(()) => return Ok(out),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// 读小文件并区分 HTTP 404（返回 Ok(None)）与网络错误（返回 Err）。
+pub fn fetch_maybe_404(url: &str, limit: usize) -> Res<Option<Vec<u8>>> {
+    let mut last = String::new();
+    for access in [4, 1] {
+        let mut out = Vec::new();
+        let r = get(url, access, 0, &mut |g| {
+            if let Got::Data(b) = g {
+                out.extend_from_slice(b);
+            }
+            if out.len() > limit { Err("内容过大".into()) } else { Ok(()) }
+        });
+        match r {
+            Ok(()) => return Ok(Some(out)),
+            Err(e) if e == "服务器返回 404" => return Ok(None),
             Err(e) => last = e,
         }
     }
@@ -141,8 +161,16 @@ pub fn download(urls: &[String], dest: &Path, bytes: u64, sha256: &str, step: &(
             drop(file);
             match result {
                 Err(e) if e == "已取消" => return Err(e),
-                Err(e) => last = e,
-                Ok(()) if size == bytes && sha256_file(&part)? == sha256 => return fs::rename(&part, dest).map_err(|e| e.to_string()),
+                Err(e) => {
+                    if e == "服务器返回 416" {
+                        let _ = fs::remove_file(&part);
+                    }
+                    last = e;
+                }
+                Ok(()) if size == bytes && sha256_file(&part)? == sha256 => {
+                    let _ = fs::remove_file(dest);
+                    return fs::rename(&part, dest).map_err(|e| e.to_string());
+                }
                 Ok(()) => {
                     last = "下载的文件和清单不一致".into();
                     let _ = fs::remove_file(&part);

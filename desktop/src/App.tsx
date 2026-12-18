@@ -15,7 +15,7 @@ import { ReviewPage } from "./components/ReviewPage";
 import { ServiceCard } from "./components/ServiceCard";
 import { EnvPage, GamePage, SkinPage, StartPage, type Say } from "./components/SettingsPages";
 import { NAV_GROUPS, SideLink, Sidebar } from "./components/Sidebar";
-import { UpdatePrompt, useUpdate } from "./components/Update";
+import { UpdatePrompt, UpdateWizard, useUpdate } from "./components/Update";
 import { Spinner } from "./components/Spinner";
 import { StatusBar } from "./components/StatusBar";
 import { SupportPage } from "./components/SupportPage";
@@ -78,10 +78,11 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
       on<Status>("status", (s) => put("status", s)),
       on<RuntimeState>("runtime", (r) => put("runtime", r)),
       on<Download>("model", setDownload),
-      on<{ running: boolean; backend_running?: boolean }>("hud-state", (h) => {
+      on<{ running: boolean; backend_running?: boolean; backend_port?: number }>("hud-state", (h) => {
         setHudRunning(!!h?.running);
         if (typeof h?.backend_running === "boolean") setBackendRunning(h.backend_running);
       }),
+      on<{ op: Run["op"]; step?: StepId }>("ask-cert", (r) => setAskCert(r ?? { op: "up" })),
       on<{ kind?: "error" | "info"; text: string }>("toast", (m) => m?.text && toast(m.text, m.kind ?? "info")),
       on<null>("closing", () => setClosing(true)),
     ];
@@ -98,10 +99,16 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
   const run = useCallback(
     (op: Run["op"], step?: StepId) => {
       const r = { op, step };
+      // P1-05: 还没找到客户端时先引导选择客户端或免证书网页版，不要先弹系统证书 UAC
+      if (op === "up" && snap && !snap.settings.web && snap.settings.launch_game && !snap.settings.game && !trusted) {
+        toast("未配置雀魂客户端路径。请先选择游戏客户端，或改用无需安装系统证书的网页版。", "error");
+        setNav("game");
+        return;
+      }
       if (needsCert(r) && !trusted) setAskCert(r);
       else go(r);
     },
-    [trusted, go],
+    [trusted, snap, go, toast],
   );
   const save = useCallback(
     (change: Partial<Settings>) => {
@@ -116,21 +123,27 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
     },
     [put, toast, load],
   );
-  // 勾了「登录后自动全部启动」：证书装好了才自动走，没装的要用户自己点。
+  // 勾了「登录后自动全部启动」：证书装好了才自动走，没装的要用户自己点。同时检测是否刚完成站内一键升级。
   useEffect(() => {
     if (!snap || started.current) return;
     started.current = true;
+    const prev = localStorage.getItem("mahjongtech.ver");
+    localStorage.setItem("mahjongtech.ver", snap.version);
+    if (prev && prev !== snap.version) {
+      toast(`已自动升级至 麻将科技 v${snap.version}，全部牌谱、模型与设置已保留`, "info");
+    }
     if (snap.settings.auto_up && trusted && !snap.chain.running) go({ op: "up" });
-  }, [snap, trusted, go]);
+  }, [snap, trusted, go, toast]);
 
   // ---------------------------------------------------------------- 切换页面
-  const relayUp = snap?.status.services.find((s) => s.id === "relay")?.status === "running";
+  // P1-06: 只有在皮肤中继收到真实雀魂连接后才标记首次使用完成，避免先开游戏就误打勾
+  const relayConnected = !!snap?.status.relay_connected;
   const [used, setUsed] = useState(() => localStorage.getItem("mahjongtech.used") === "1");
   useEffect(() => {
-    if (!relayUp) return;
+    if (!relayConnected) return;
     localStorage.setItem("mahjongtech.used", "1");
     setUsed(true);
-  }, [relayUp]);
+  }, [relayConnected]);
   const page = nav.startsWith("service.") ? "service" : nav;
   useEffect(() => {
     if (page === "review") setReviewed(true);
@@ -195,10 +208,12 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
   // 网页版开没开只能从中继的连接看出来，所以不算进正常数
   const counted = ids.filter((id) => id !== "game" || !settings.web);
   const good = counted.filter((id) => row(id)?.status === "running").length;
-  const bad = status.services.some((s) => s.status === "error");
+  const bad = status.services.some((s) => s.status === "error") || !!chain.partial || chain.ok === false;
   const badge = chain.running
     ? { text: chain.op === "down" || chain.op === "stop" ? "停止中" : "启动中", cls: "bg-accent/15 text-accent-soft ring-accent/40" }
-    : { text: `${good}/${counted.length} 正常`, cls: good === counted.length ? "bg-emerald-400/12 text-emerald-300 ring-emerald-400/30" : bad ? "bg-red-400/12 text-red-300 ring-red-400/30" : "bg-raised text-ink-3 ring-line" };
+    : chain.partial
+      ? { text: "部分就绪（悬浮窗待修）", cls: "bg-amber-400/15 text-amber-200 ring-amber-400/35" }
+      : { text: `${good}/${counted.length} 正常`, cls: good === counted.length ? "bg-emerald-400/12 text-emerald-300 ring-emerald-400/30" : bad ? "bg-red-400/12 text-red-300 ring-red-400/30" : "bg-raised text-ink-3 ring-line" };
   const busyFor = (id: StepId) => {
     const s = chain.running ? chain.steps.find((x) => x.id === id) : undefined;
     return s?.state === "running" ? (chain.op === "down" || chain.op === "stop" ? "stop" : "start") : null;
@@ -272,11 +287,11 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
               const req = hudRunning ? api.closeHud().then(() => setHudRunning(false)) : api.openHud().then((r) => setHudRunning(!!r?.running));
               req.catch((e) => toast(String(e))).finally(() => setHudBusy(false));
             }}
-            title={hudRunning ? "关闭 HUD 悬浮窗" : "打开 HUD 悬浮窗"}
+            title={hudRunning ? "关闭实时悬浮窗 (HUD)" : "打开实时悬浮窗 (HUD)"}
             data-testid="hud-toggle"
           >
             {hudBusy ? <Spinner /> : <span className={`size-2 rounded-full ${hudRunning ? "bg-emerald-400" : "bg-ink-4"}`} />}
-            {hudRunning ? "关闭 HUD" : "打开 HUD"}
+            {hudRunning ? "关闭悬浮窗" : "打开悬浮窗 (HUD)"}
           </button>
           <span className="mx-1 h-5 w-px bg-line" />
           <button className={`${btn.base} ${btn.ghost} px-2`} onClick={() => api.refresh().then((s) => put("status", s), (e) => toast(String(e)))} title="立即刷新状态">
@@ -297,7 +312,21 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
             </div>
           )}
           <div className={`mx-auto max-w-[110rem] ${page === "review" ? "hidden" : ""}`}>
-            {page === "home" && <HomePage state={board} guide={guide.some((g) => !g.done) && <StartGuide steps={guide} />} onToast={toast} />}
+            {page === "home" && (
+              <HomePage
+                state={board}
+                guide={guide.some((g) => !g.done) && <StartGuide steps={guide} />}
+                up={up}
+                chain={chain}
+                gameNeedsRestart={!!status.game_needs_restart}
+                onRetry={() => run("up")}
+                onOpenEnv={() => select("env")}
+                onFixStep={(id) => fix(id)}
+                onOpenHud={() => void api.openHud().then((r) => setHudRunning(!!r?.running)).catch((e) => toast(String(e)))}
+                onReport={() => void api.report().then((p) => toast(`已导出脱敏诊断报告：${p}`, "info")).catch((e) => toast(String(e)))}
+                onToast={toast}
+              />
+            )}
             {page === "service" && (
               <div className="flex flex-col gap-5 pb-6" data-testid="service-page">
                 <div data-anchor="service.pipeline">
@@ -337,7 +366,7 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
               </div>
             )}
             {page === "game" && <GamePage settings={settings} row={row("game")} onSave={save} onSettings={(s) => put("settings", s)} onToast={toast} />}
-            {page === "env" && <EnvPage runtime={runtime} settings={settings} trusted={status.trusted} locked={chain.running} onRuntime={(r) => { put("runtime", r); api.refresh().then((s) => put("status", s), () => {}); }} onSave={save} onCert={() => run("start", "cert")} onToast={toast} />}
+            {page === "env" && <EnvPage runtime={runtime} settings={settings} trusted={status.trusted} locked={chain.running} onRuntime={(r) => { put("runtime", r); api.refresh().then((s) => put("status", s), () => {}); }} onSave={save} onCert={() => run("start", "cert")} onModels={() => select("models")} onGame={() => select("game")} onToast={toast} />}
             {page === "skin" && <SkinPage settings={settings} relay={row("relay")} onSave={save} onStart={() => run("start", "relay")} />}
             {page === "hud" && <HudStudioPage onToast={toast} onOpenDesign={() => select("design")} onOpenReview={() => select("review")} hudRunning={hudRunning} />}
             {page === "design" && <DesignPage onToast={toast} onOpenHudStudio={() => select("hud")} />}
@@ -397,6 +426,7 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
         </Modal>
       )}
       <UpdatePrompt auto={settings.auto_update} up={up} />
+      <UpdateWizard up={up} />
       {closing && (
         <Modal title="退出麻将科技" onClose={() => setClosing(false)}>
           <div className="p-6">

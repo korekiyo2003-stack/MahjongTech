@@ -3,11 +3,12 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { CATS, LANGS, LEVELS, ago, catOf, newsText, postText, setLang, tagName, useLang, type BoardState } from "../board";
 import { spot } from "../design";
-import type { Board, Lang, News, NewsCat, Post } from "../types";
-import { btn } from "../ui";
+import type { Board, ChainState, Lang, News, NewsCat, Post, StepId } from "../types";
+import { STEP_META, btn } from "../ui";
 import { IconClose, IconExternal, IconRefresh } from "./Icons";
 import { Modal, Seg } from "./Parts";
 import { Spinner } from "./Spinner";
+import type { useUpdate } from "./Update";
 
 type Open = { kind: "post"; p: Post; ad: boolean } | { kind: "news"; n: News };
 
@@ -148,7 +149,7 @@ function NewsCard({ n, lang, i, onOpen }: { n: News; lang: Lang; i: number; onOp
 }
 
 // ------------------------------------------------------------------ 详情
-function Detail({ open, lang, onClose, onError }: { open: Open; lang: Lang; onClose: () => void; onError: (e: string) => void }) {
+function Detail({ open, lang, up, onClose, onError }: { open: Open; lang: Lang; up?: ReturnType<typeof useUpdate>; onClose: () => void; onError: (e: string) => void }) {
   const [raw, setRaw] = useState(false);
   const news = open.kind === "news" ? open.n : null;
   const post = open.kind === "post" ? open.p : null;
@@ -196,6 +197,18 @@ function Detail({ open, lang, onClose, onError }: { open: Open; lang: Lang; onCl
               {raw ? "看译文" : "看原文摘要"}
             </button>
           )}
+          {!news && !ad && post?.level === "update" && up?.state?.newer && (
+            <button
+              className={`${btn.base} ${btn.primary}`}
+              disabled={up.doing === "install" || up.doing === "apply"}
+              onClick={() => void up.act("install")}
+            >
+              {(up.state.busy || up.doing === "install" || up.doing === "apply") && <Spinner />}
+              {up.doing === "install" || up.doing === "apply"
+                ? (up.state.busy && up.state.bytes ? `正在下载 ${Math.round((up.state.done / up.state.bytes) * 100)}%…` : "正在升级并重启…")
+                : `站内一键升级到 ${up.state.latest}`}
+            </button>
+          )}
           {link && (
             <button className={`${btn.base} ${btn.primary}`} onClick={() => api.open(link).catch((e) => onError(String(e)))}>
               <IconExternal className="size-3.5" />
@@ -228,10 +241,18 @@ function NoticeItem({ p, lang, onOpen }: { p: Post; lang: Lang; onOpen: () => vo
 const vacantText = (b: Board | null) => b?.settings.adHint || "这个位置可以放你的社群、比赛或店铺，所有用户打开软件就能看到。";
 const contactText = (b: Board | null) => (b?.settings.contact ? `联系：${b.settings.contact}` : "请联系群主");
 
-export function HomePage({ state, guide, onToast }: {
+export function HomePage({ state, guide, up, chain, gameNeedsRestart, onRetry, onOpenEnv, onFixStep, onOpenHud, onReport, onToast }: {
   state: BoardState;
   /** 还没装好时的开始步骤；装好后没有 */
   guide?: ReactNode;
+  up?: ReturnType<typeof useUpdate>;
+  chain?: ChainState;
+  gameNeedsRestart?: boolean;
+  onRetry?: () => void;
+  onOpenEnv?: () => void;
+  onFixStep?: (id: StepId) => void;
+  onOpenHud?: () => void;
+  onReport?: () => void;
   onToast: (text: string, kind?: "error" | "info") => void;
 }) {
   const lang = useLang();
@@ -296,6 +317,91 @@ export function HomePage({ state, guide, onToast }: {
           </button>
         </span>
       </header>
+
+      {up?.state?.newer && (
+        <section className="card-edge flex flex-wrap items-center gap-3 rounded-2xl border border-emerald-400/30 bg-emerald-500/8 px-4 py-3" data-testid="home-update-banner">
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold text-ink">
+              发现新版本 <span className="font-mono text-emerald-300">{up.state.latest}</span>
+              <span className="ml-2 text-xs font-normal text-ink-3">（当前 {up.state.now}）</span>
+            </p>
+            {up.state.notes && <p className="mt-0.5 line-clamp-2 text-xs leading-5 text-ink-2">{up.state.notes}</p>}
+            {up.state.busy && up.state.bytes ? (
+              <div className="mt-2 flex items-center gap-2 text-xs text-ink-3">
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-inset">
+                  <div className="h-full rounded-full bg-emerald-400 transition-[width]" style={{ width: `${Math.round((up.state.done / up.state.bytes) * 100)}%` }} />
+                </div>
+                <span className="font-mono">{Math.round((up.state.done / up.state.bytes) * 100)}%</span>
+              </div>
+            ) : null}
+          </div>
+          <button
+            className={`${btn.base} ${btn.primary} shrink-0`}
+            disabled={up.doing === "install" || up.doing === "apply"}
+            onClick={() => void up.act("install")}
+          >
+            {(up.state.busy || up.doing === "install" || up.doing === "apply") && <Spinner />}
+            {up.doing === "install" || up.doing === "apply"
+              ? (up.state.busy && up.state.bytes ? `正在下载 ${Math.round((up.state.done / up.state.bytes) * 100)}%…` : "正在升级并重启…")
+              : up.state.ready === up.state.latest
+                ? "立即安装并重启"
+                : "站内一键升级"}
+          </button>
+        </section>
+      )}
+
+      {/* P1-03 & P1-01 & P1-06: 首页直接展示最近一次启动异常或需要重开游戏的明确提示与一键操作 */}
+      {chain && !chain.running && (chain.ok === false || chain.partial) && (
+        <section className="card-edge rounded-2xl border border-red-400/35 bg-red-500/8 px-4 py-3.5" data-testid="home-chain-alert" role="alert">
+          <div className="flex flex-wrap items-start gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-semibold text-red-200">
+                {chain.partial
+                  ? "部分功能已启动，但实时悬浮窗 (HUD) 未能打开"
+                  : `启动未完成：${chain.failed ? STEP_META[chain.failed].name : "服务链路"}遇到问题`}
+              </p>
+              <p className="selectable mt-1 text-xs leading-5 text-ink-2">
+                {chain.hud_error || chain.error || chain.steps.find((s) => s.state === "failed")?.detail || "请前往环境管理中心检查并修复。"}
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {chain.partial && onOpenHud && (
+                <button className={`${btn.base} ${btn.primary} !py-1.5 !text-xs`} onClick={onOpenHud}>
+                  重试悬浮窗
+                </button>
+              )}
+              {!chain.partial && chain.failed && onFixStep && (
+                <button className={`${btn.base} ${btn.primary} !py-1.5 !text-xs`} onClick={() => onFixStep(chain.failed!)}>
+                  去处理
+                </button>
+              )}
+              {onRetry && (
+                <button className={`${btn.base} ${btn.secondary} !py-1.5 !text-xs`} onClick={onRetry}>
+                  重新启动
+                </button>
+              )}
+              {onOpenEnv && (
+                <button className={`${btn.base} ${btn.secondary} !py-1.5 !text-xs`} onClick={onOpenEnv}>
+                  环境管理中心
+                </button>
+              )}
+              {onReport && (
+                <button className={`${btn.base} ${btn.ghost} !py-1.5 !text-xs`} onClick={onReport}>
+                  导出脱敏诊断
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+      {gameNeedsRestart && (
+        <section className="card-edge rounded-2xl border border-amber-400/35 bg-amber-500/8 px-4 py-3" role="status">
+          <p className="text-sm font-medium text-amber-200">雀魂已打开，但尚未接入皮肤中继</p>
+          <p className="mt-0.5 text-xs leading-5 text-ink-2">
+            雀魂在皮肤中继启动前就开着。请在本局结束后关闭雀魂，再点右上角「全部启动」重新打开，皮肤与牌谱收录才会生效。
+          </p>
+        </section>
+      )}
 
       <div className="grid gap-5 lg:grid-cols-2">
         <Carousel title="公告与广告" slides={left} every={8} />
@@ -368,7 +474,7 @@ export function HomePage({ state, guide, onToast }: {
         )}
       </section>
 
-      {open && <Detail key={open.kind === "news" ? open.n.id : open.p.id} open={open} lang={lang} onClose={() => setOpen(null)} onError={(e) => onToast(e)} />}
+      {open && <Detail key={open.kind === "news" ? open.n.id : open.p.id} open={open} lang={lang} up={up} onClose={() => setOpen(null)} onError={(e) => onToast(e)} />}
       {vacant && (
         <Modal title="广告位招租" onClose={() => setVacant(false)}>
           <div className="p-6">

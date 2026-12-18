@@ -171,6 +171,12 @@ export function Pipeline({ chain, services, settings, onRetry, onFix, onShowLog,
         {runningStep && <> · {STEP_META[runningStep.id].name}</>}
       </span>
     );
+  } else if (chain.op === "up" && chain.partial) {
+    headline = (
+      <span className="text-amber-200">
+        基础服务已启动，但实时悬浮窗 (HUD) 未启动
+      </span>
+    );
   } else if (chain.op === "up" && chain.ok) {
     headline = (
       <span className="text-emerald-300">
@@ -319,16 +325,15 @@ export function Pipeline({ chain, services, settings, onRetry, onFix, onShowLog,
         </div>
       </div>
 
-      {(failed || chain.error) && !chain.running && (
+      {(failed || chain.error || chain.hud_error) && !chain.running && (
         <div className="mx-3 mb-3 flex items-start gap-3 rounded-xl border-l-2 border-red-400 bg-red-400/8 px-4 py-3 ring-1 ring-red-400/20">
           <div className="min-w-0 flex-1 text-sm leading-6 text-red-100/90">
-            <span className="mr-2 font-mono text-xs text-red-300">stderr</span>
             <span className="font-semibold text-red-200">
-              {failed ? `${STEP_META[failed.id].name} 失败：` : "出错："}
+              {chain.partial ? "实时悬浮窗 (HUD) 未启动：" : failed ? `${STEP_META[failed.id].name} 未通过：` : "启动异常："}
             </span>
-            <span className="selectable break-words">{failed?.detail || chain.error}</span>
+            <span className="selectable break-words">{chain.hud_error || failed?.detail || chain.error}</span>
             {failed && chain.steps.some((s) => s.state === "skipped") && (
-              <span className="text-red-200/70">（后面的环节没有执行）</span>
+              <span className="text-red-200/70">（后面的环节已暂停）</span>
             )}
           </div>
           <div className="flex shrink-0 gap-2">

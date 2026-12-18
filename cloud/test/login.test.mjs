@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const ec = { name: "ECDSA", namedCurve: "P-256" };
+const deskPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
 const pair = await crypto.subtle.generateKey(ec, true, ["sign", "verify"]);
 const KEY = randomBytes(32).toString("hex");
 const GROUP = "TESTGROUP_0000000001", BOT = randomBytes(32).toString("hex");
@@ -15,10 +16,11 @@ const ORIGIN = "http://127.0.0.1";
 const SRC = fileURLToPath(new URL("../src", import.meta.url));
 const mf = new Miniflare(convertV4MiniflareOptions({
   modulesRoot: SRC,
-  modules: [["ESModule", "worker.js"], ["ESModule", "board.js"], ["Text", "admin.html"]].map(([type, name]) => ({ type, path: join(SRC, name), contents: readFileSync(join(SRC, name), "utf8") })),
+  modules: [["ESModule", "worker.js"], ["ESModule", "board.js"], ["ESModule", "mirror.js"], ["Text", "admin.html"]].map(([type, name]) => ({ type, path: join(SRC, name), contents: readFileSync(join(SRC, name), "utf8") })),
   compatibilityDate: "2026-12-14",
   durableObjects: { LEDGER: { className: "Ledger", useSQLite: true }, BOARD: { className: "Board", useSQLite: true } },
   bindings: {
+    DESK_KEY: Buffer.from(await crypto.subtle.exportKey("raw", deskPair.publicKey)).toString("base64"),
     SIGNING_PKCS8: Buffer.from(await crypto.subtle.exportKey("pkcs8", pair.privateKey)).toString("base64"),
     SUBJECT_PEPPER: randomBytes(32).toString("hex"),
     ADMIN_KEY: KEY, PACK_SECRET: "11",
@@ -287,4 +289,61 @@ test("操作记录能取到最近 1000 条，改联系方式和翻译设置也�
   assert.ok(log.length > 2 && log.length <= 1000 && log[0].at >= log.at(-1).at);
   assert.deepEqual(log.slice(0, 2).map(l => l.action), ["translator", "settings"]);
   assert.equal((await mf.dispatchFetch(ORIGIN + "/admin/api/log", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status, 401);
+});
+
+test("开发端单独发放，和消费端互不影响；程序只有管理权限能下载", async () => {
+  const make = async version => {
+    const body = randomBytes(1000), inner = await digest(body);
+    const mark = Buffer.from(await crypto.subtle.sign("Ed25519", deskPair.privateKey, Buffer.from(`riichi-desk\n${version}\n${inner}`)));
+    const file = Buffer.concat([body, Buffer.from("RDSEAL1\0" + version.padEnd(16, "\0")), mark]), sha256 = await digest(file);
+    await admin("part", { sha: sha256, n: 0, data: file.toString("base64") });
+    return { file, info: { app: "desk", version, sha256, inner, seal: mark.toString("hex"), bytes: file.length, notes: "开发端 " + version } };
+  };
+  const mine = await build("5.0.0"); await admin("build-add", mine.info); await admin("build-publish", { version: "5.0.0" });
+  const a = await make("1.1.1"), device = "c".repeat(32);
+  assert.equal((await admin("build-add", { ...a.info, app: "consumer" })).error, "seal", "开发端的包不能传到消费端");
+  assert.equal((await admin("build-add", { ...mine.info, app: "desk" })).error, "seal", "消费端的包不能传到开发端");
+  assert.equal((await admin("build-add", { ...a.info, app: ["desk"] })).status, 400);
+  assert.equal((await admin("build-add", a.info)).ok, true);
+  assert.equal((await admin("desk", { version: "1.1.0", device })).release, null, "没确认前开发端看不到");
+  assert.equal((await admin("build-publish", { app: "desk", version: "1.1.1", must: true })).ok, true);
+  const got = await admin("desk", { version: "1.1.0", device });
+  assert.deepEqual([got.release.version, got.history[0].notes], ["1.1.1", "开发端 1.1.1"]);
+  assert.equal((await admin("list")).rules.min, "", "开发端的发放不动消费端的最低版本");
+  assert.deepEqual([(await boardNow()).release.version, JSON.stringify(await boardNow()).includes(a.info.sha256)], ["5.0.0", false], "消费端看不到开发端的版本");
+  const get = key => mf.dispatchFetch(ORIGIN + "/v1/app/" + a.info.sha256, { headers: key ? { Authorization: "Bearer " + key } : {} });
+  assert.equal((await get()).status, 404); assert.equal((await get("0".repeat(64))).status, 404);
+  assert.deepEqual(Buffer.from(await (await get(KEY)).arrayBuffer()), a.file);
+  const m = await admin("board");
+  assert.deepEqual([m.release.version, m.desk.release.version, m.desk.machines.map(d => d.version)], ["5.0.0", "1.1.1", ["1.1.0"]]);
+  await admin("build-stop", { app: "desk" });
+  assert.deepEqual([(await admin("board")).desk.release, (await boardNow()).release.version], [null, "5.0.0"]);
+  assert.equal((await post("/admin/api/desk", { version: "1.1.0", device })).status, 401);
+  await admin("build-stop");
+});
+
+test("镜像签名票据：PBKDF2 隐藏 QQ 号、可还原 packKey、board 带国内和海外三条线路", async () => {
+  const { deriveTicketKeys, sealPackKey, buildSignedTicket } = await import("../src/mirror.js");
+  const qq = "123456789";
+  const k1 = await deriveTicketKeys(qq);
+  assert.equal(k1.id.length, 32);
+  assert.equal(k1.boxKey.length, 64);
+  const rawPackKey = "a1".repeat(32);
+  const sealed = await sealPackKey(rawPackKey, "1.2.0", k1.boxKey);
+  assert.notEqual(sealed, rawPackKey);
+  // 同一 QQ 再次异或即可还原
+  assert.equal(await sealPackKey(sealed, "1.2.0", k1.boxKey), rawPackKey);
+  const ticket = await buildSignedTicket({
+    qq, subject: "b2".repeat(32), min: "1.0.0", versions: ["1.2.0"],
+    packKeyOf: async () => rawPackKey,
+    sign: async s => Buffer.from(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, Buffer.from(s))).toString("hex"),
+  });
+  const env = JSON.parse(ticket.envelope);
+  assert.equal(env.body.includes(qq), false, "票据中不能出现明文 QQ 号");
+  assert.equal(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pair.publicKey, Buffer.from(env.signature, "hex"), Buffer.from(env.body)), true);
+  const b = await boardNow();
+  assert.ok(Array.isArray(b.routes?.overseas) && b.routes.overseas.length >= 1);
+  assert.ok(Array.isArray(b.routes?.cn_a) && b.routes.cn_a.length >= 2);
+  assert.ok(Array.isArray(b.routes?.cn_b) && b.routes.cn_b.length >= 2);
+  assert.equal((await admin("mirror-sync")).skipped, true);
 });

@@ -3,6 +3,7 @@ import { useState } from "react";
 import { api } from "../api";
 import type { RuntimeState, ServiceRow, Settings } from "../types";
 import { btn, formatSize } from "../ui";
+import { EnvCenter } from "./EnvCenter";
 import { IconCheck, IconFolder, IconRefresh, IconX } from "./Icons";
 import { PlacePanel, RecoverPanel } from "./Recovery";
 import { Avatar } from "./StatusBar";
@@ -145,7 +146,7 @@ const STATE = {
   broken: { text: "需要修复", cls: "text-amber-300", icon: <IconX className="size-4 text-amber-300" /> },
   working: { text: "安装中", cls: "text-accent-soft", icon: <Spinner /> },
 };
-export function EnvPage({ runtime, settings, trusted, locked, onRuntime, onSave, onCert, onToast }: {
+export function EnvPage({ runtime, settings, trusted, locked, onRuntime, onSave, onCert, onModels, onGame, onToast }: {
   runtime: RuntimeState;
   settings: Settings;
   /** 证书已经装进系统 */
@@ -155,6 +156,8 @@ export function EnvPage({ runtime, settings, trusted, locked, onRuntime, onSave,
   onSave: Save;
   /** 装证书要先让用户看过说明 */
   onCert: () => void;
+  onModels: () => void;
+  onGame: () => void;
   onToast: Say;
 }) {
   const [busy, setBusy] = useState("");
@@ -163,8 +166,15 @@ export function EnvPage({ runtime, settings, trusted, locked, onRuntime, onSave,
   const run = async (op: "check" | "fix" | "all" | "stop" | "uncert", done?: string) => {
     setBusy(op);
     try {
-      onRuntime(await api.environment(op));
-      if (done) onToast(done, "info");
+      const next = await api.environment(op);
+      onRuntime(next);
+      // P1-02: 始终使用本次接口返回结果生成提示，避免旧状态反串
+      if (op === "check") {
+        const badCount = next.parts.filter((p) => p.state !== "ok").length;
+        onToast(badCount === 0 ? "本次检查全部基础组件正常" : `本次检查发现 ${badCount} 项缺失或异常，点击一键补齐即可安装`, badCount === 0 ? "info" : "error");
+      } else if (done) {
+        onToast(done, "info");
+      }
     } catch (e) {
       onToast(String(e));
       api.snapshot().then((s) => onRuntime(s.runtime), () => {});
@@ -188,23 +198,35 @@ export function EnvPage({ runtime, settings, trusted, locked, onRuntime, onSave,
 
   return (
     <div className="flex flex-col gap-5 pb-6" data-testid="env-page">
-      <PageHead path="env" cmd={`check ${good}/${runtime.parts.length}`} title="运行环境" note="检查和安装软件需要的组件，选择安装位置，出问题时一键恢复。不影响电脑上已有的 Python。">
+      <PageHead path="env" cmd={`check ${good}/${runtime.parts.length}`} title="环境管理中心" note="统一查看当前版本环境说明小公告、红绿逐项检测、单项/一键下载部署、自修复与全绿启动验证。独立沙盒不影响系统 Python。">
         {runtime.running ? (
           <button className={`${btn.base} ${btn.secondary}`} onClick={() => api.environment("stop").catch(() => {})}>
             取消下载
           </button>
         ) : (
           <>
-            <button className={`${btn.base} ${btn.secondary}`} disabled={off} onClick={() => run("check", all ? "检查完了，没有问题" : "检查完了，有组件需要安装")}>
+            <button className={`${btn.base} ${btn.secondary}`} disabled={off} onClick={() => run("check")}>
               {busy === "check" ? <Spinner /> : <IconRefresh />}
-              重新检查
+              快速检查
             </button>
             <button className={`${btn.base} ${btn.primary}`} disabled={off || all} onClick={() => run("fix", "环境已装好")}>
-              {all ? "环境正常" : good ? "一键修复" : `一键安装（约 ${formatSize(runtime.size)}）`}
+              {all ? "基础组件正常" : good ? "一键补齐缺失" : `一键安装（约 ${formatSize(runtime.size)}）`}
             </button>
           </>
         )}
       </PageHead>
+
+      <EnvCenter
+        runtime={runtime}
+        locked={locked}
+        onCert={onCert}
+        onModels={onModels}
+        onGame={onGame}
+        onSync={() => {
+          api.snapshot().then((s) => onRuntime(s.runtime), () => {});
+        }}
+        onToast={onToast}
+      />
 
       {runtime.running && (
         <div className="card-edge rounded-2xl px-5 py-4" role="status">
@@ -322,7 +344,7 @@ export function StartPage({ settings, version, qq, up, onSave, onLogout }: { set
         <Panel title="启动">
           <Toggle label="登录后自动全部启动" hint="打开软件登录成功，就按启动链路走一遍" checked={settings.auto_up} onChange={(auto_up) => onSave({ auto_up })} />
           <Toggle label="全部启动时打开雀魂" hint="关掉后只启动皮肤中继，游戏自己开" checked={settings.launch_game} onChange={(launch_game) => onSave({ launch_game })} />
-          <Toggle label="自动收录打完的牌谱" hint="只在整局结束后保存到本机，用于战术统计和复盘" checked={settings.collect_replays} onChange={(collect_replays) => onSave({ collect_replays })} />
+          <Toggle label="收录已结束的四人牌谱" hint="开启皮肤中继后，在雀魂游戏里点开一份已结束的普通四人牌谱即可收录（三人麻将暂不支持）" checked={settings.collect_replays} onChange={(collect_replays) => onSave({ collect_replays })} />
           <Toggle label="放进开始菜单" hint="按 Windows 键输入「麻将科技」或 MahjongTech 就能找到" checked={settings.start_menu} onChange={(start_menu) => onSave({ start_menu })} />
         </Panel>
         <Panel title="中继开着时关窗口">
@@ -338,6 +360,19 @@ export function StartPage({ settings, version, qq, up, onSave, onLogout }: { set
           />
         </Panel>
         <UpdatePanel auto={settings.auto_update} onAuto={(auto_update) => onSave({ auto_update })} up={up} />
+        <Panel title="连接线路（国内 / 海外自动切换）">
+          <Choice
+            name="route"
+            value={settings.route}
+            onChange={(route) => onSave({ route })}
+            options={[
+              ["auto", "自动择优（推荐）", "自动区分国内与海外，多路并发择优连接，任一线路故障自动切换"],
+              ["cn_a", "国内直连（方案一）", "免梯直连国内加速节点（jsdmirror / Gcore CDN），失败自动切备用"],
+              ["cn_b", "通用加速（备用方案二）", "独立实时加速通道（gh-proxy / testingcf / fastly），与方案一完全隔离"],
+              ["overseas", "海外主线（实时直连）", "直连海外主服务器，适合海外网络或已开启系统代理的用户"],
+            ]}
+          />
+        </Panel>
         <Panel title="账号">
           <div className="flex items-center gap-3 text-sm text-ink-2">
             <Avatar qq={qq} big className="size-12 ring-2 ring-line" />
