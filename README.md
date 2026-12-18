@@ -2,12 +2,12 @@
 
 面向完全 0 代码基础用户的免费立直麻将辅助套件（全皮肤替换、四人牌谱收录与 AI 复盘、战术统计、原生无边框可折叠拖拽悬浮窗 HUD）。
 
-> 普通用户 **无需下载源码，无需安装 Python / Node.js / CUDA / WSL / VS Code**，只需从右侧 [Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 下载 `麻将科技-消费端-v1.3.3.zip`（或 `麻将科技.exe`），解压后直接双击 `麻将科技.exe` 即可使用。
+> 普通用户 **无需下载源码，无需安装 Python / Node.js / CUDA / WSL / VS Code**，只需从右侧 [Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 下载 `mahjongtech-consumer-v1.3.3.zip`（解压后为 `麻将科技.exe`），直接双击运行即可。
 
 ## 一、普通用户 3 步上手（唯一入口：`麻将科技.exe`）
 
-1. **下载安装**：前往本仓库 [Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 下载 `麻将科技-消费端-v1.3.3.zip`（或单独 `麻将科技.exe`），解压到非系统临时目录的普通文件夹，**直接双击 `麻将科技.exe`**。
-   - **国内免梯直连下载（整合压缩包）**：<https://edgeone.gh-proxy.org/https://github.com/korekiyo2003-stack/MahjongTech/releases/download/v1.3.3/麻将科技-消费端-v1.3.3.zip>
+1. **下载安装**：前往本仓库 [Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 下载 `mahjongtech-consumer-v1.3.3.zip`（或 `mahjongtech-consumer-1.3.3.exe`），解压到非系统临时目录的普通文件夹，**直接双击 `麻将科技.exe`**。
+   - **国内免梯直连下载（整合压缩包）**：<https://edgeone.gh-proxy.org/https://github.com/korekiyo2003-stack/MahjongTech/releases/download/v1.3.3/mahjongtech-consumer-v1.3.3.zip>
    - **系统要求**：Windows 10 / 11 64 位（x64），剩余磁盘空间 ≥ 500 MB，首次安装内置运行环境需联网（内置华为云 / 清华 / 阿里云国内镜像源，免代理直连）。
 2. **QQ 群开通登录**：加入用户群 `592911491`，在群内 `@群主养的猪 发送你自己的 5–12 位 QQ 号` 提交申请；等待群主审核通过后，打开软件输入该 QQ 号即可登录（提交后请等待审核，无需重复申请）。
 3. **一键部署运行环境与开启牌谱收录**：
