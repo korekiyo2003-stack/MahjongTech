@@ -14,6 +14,12 @@ export interface Download {
   total: number;
 }
 
+function forReview(model: ModelPost | Installed) {
+  const file = "file" in model ? model.file : model.path?.split(/[\\/]/).pop();
+  return model.use === "review" && model.players === 4 && model.bytes > 0
+    && !!file && /^[^\\/:]+\.onnx$/i.test(file) && /^[a-f0-9]{64}$/i.test(model.sha256);
+}
+
 export function ModelsPage({ state, installed, download, onInstalled, onDownload, onToast, onReview }: {
   state: BoardState;
   installed: Installed[];
@@ -29,11 +35,15 @@ export function ModelsPage({ state, installed, download, onInstalled, onDownload
   const list = board?.models ?? [];
   const gone = installed.filter((m) => !list.some((p) => p.id === m.id));
 
-  const get = async (m: ModelPost) => {
+  const get = async (m: ModelPost, deploy = false) => {
     onDownload({ id: m.id, done: 0, total: m.bytes });
     try {
-      onInstalled(await api.model("get", m.id));
-      onToast(m.use === "review" ? `${m.title} 已下载，牌谱复盘会用它` : `${m.title} 已下载`, "info");
+      const next = await api.model(deploy ? "deploy" : "get", m.id);
+      onInstalled(next);
+      const local = next.find((entry) => entry.id === m.id && entry.sha256?.toLowerCase() === m.sha256.toLowerCase());
+      if (!local) return onToast("未找到与当前版本匹配的本机模型，请重新下载", "error");
+      if (deploy) return onToast(`已部署 ${m.title}，请在 HUD 模型列表中选择。首次推理需要加载运行库。`, "info");
+      onToast(forReview(local) ? `${m.title} 已下载，首次复盘时会校验模型` : `${m.title} 已下载`, "info");
     } catch (e) {
       onToast(String(e));
     } finally {
@@ -66,13 +76,17 @@ export function ModelsPage({ state, installed, download, onInstalled, onDownload
 
   return (
     <div className="flex flex-col gap-5 pb-6" data-testid="models-page">
-      <PageHead path="models" cmd={`ls · ${installed.length}/${list.length}`} title="免费模型" note="群主发布的免费模型。标着「可用于复盘」的下载后，就能在牌谱复盘里对照每一手；只用来看打完的牌谱。" />
+      <PageHead path="models" cmd={`ls · ${installed.length}/${list.length}`} title="免费模型" note="复盘会自动选择最近下载的四人 ONNX 复盘模型，载入时核对文件。标有「只供下载」的文件不会用于复盘。" />
       {offline && <p className="px-1 text-xs text-amber-300">暂时取不到最新列表，下面是上次的内容（{offline}）</p>}
       {!list.length && <Empty>{board ? "现在还没有发布模型。" : loading ? "正在读取模型列表…" : "暂时取不到模型列表，已下载的模型照常能用。"}</Empty>}
       <div className="grid gap-4 lg:grid-cols-2">
         {list.map((m) => {
           const have = installed.find((x) => x.id === m.id);
-          const old = have && have.sha256.toLowerCase() !== m.sha256.toLowerCase();
+          const old = have && have.sha256?.toLowerCase() !== m.sha256?.toLowerCase();
+          const epsilon4p = m.players === 4 && m.sha256?.toLowerCase() === "d1c269fbbd4153ec4840fe3950cbd62fd14874bbdd263ebd377c7ae38cc48239";
+          const epsilon3p = m.players === 3 && m.sha256?.toLowerCase() === "63094459e10727f0d214e89a298462bc5bc4eda01610d59d6bdf915f09a95952";
+          const epsilon = epsilon4p || epsilon3p;
+          const review = forReview(m) && (!have || old || forReview(have));
           const now = download?.id === m.id ? download : null;
           const t = postText(m, lang);
           return (
@@ -80,7 +94,7 @@ export function ModelsPage({ state, installed, download, onInstalled, onDownload
               <header className="flex flex-wrap items-center gap-2">
                 <h3 className="text-base font-semibold text-ink">{t.title}</h3>
                 {m.version && <span className="font-mono text-xs text-ink-4">{m.version}</span>}
-                <span className={`ml-auto rounded-full px-2 py-0.5 text-[11.5px] ring-1 ${m.use === "review" ? "bg-emerald-400/12 text-emerald-300 ring-emerald-400/30" : "bg-raised text-ink-3 ring-line"}`}>{m.use === "review" ? "可用于复盘" : "只供下载"}</span>
+                <span className={`ml-auto rounded-full px-2 py-0.5 text-[11.5px] ring-1 ${review || (epsilon && have?.hud && !old) ? "bg-emerald-400/12 text-emerald-300 ring-emerald-400/30" : "bg-raised text-ink-3 ring-line"}`}>{epsilon ? (have?.hud && !old ? "HUD 已部署" : epsilon3p ? "三人 HUD 模型" : "四人 HUD 模型") : review ? "四人复盘模型" : "只供下载"}</span>
               </header>
               <p className="text-[13.5px] leading-6 whitespace-pre-line text-ink-2 selectable">{t.text}</p>
               <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[12.5px]">
@@ -108,6 +122,14 @@ export function ModelsPage({ state, installed, download, onInstalled, onDownload
                 </div>
               )}
               <footer className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+                {epsilon && !now && (
+                  <div className="w-full text-xs text-ink-3">
+                    <button disabled={!!download} className={btn.base + " " + btn.primary} onClick={() => get(m, true)}>
+                      {have?.hud && !old ? "校验并修复 HUD 部署" : "部署到 HUD"}
+                    </button>
+                    <p className="mt-2">首次部署将下载独立 Java 运行环境和引擎（约 214 MiB，已内置国内加速镜像；已装 Java 时自动复用）。完成后在 HUD 内切换模型。</p>
+                  </div>
+                )}
                 {now ? (
                   <button className={`${btn.base} ${btn.secondary}`} onClick={() => api.reviewStop().catch(() => {})}>
                     取消下载
@@ -118,7 +140,7 @@ export function ModelsPage({ state, installed, download, onInstalled, onDownload
                       <IconCheck className="size-4" />
                       已下载
                     </span>
-                    {m.use === "review" && (
+                    {review && (
                       <button className={`${btn.base} ${btn.secondary}`} onClick={onReview}>
                         去复盘
                       </button>

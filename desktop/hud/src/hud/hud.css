@@ -1,0 +1,157 @@
+@import "../index.css";
+@source "../";
+
+:root {
+  --hud-radius: 16px;
+  --hud-card-radius: 12px;
+  --tile-face: #f3efe4;
+  --tile-ink: #1f2937;
+  --tile-edge: #d6ceb9;
+  --tile-accent: #059669;
+}
+
+/* 悬浮窗透明外壳兼容性 */
+html,
+body,
+#root {
+  background: transparent !important;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-sans);
+}
+
+.hud-drag {
+  cursor: grab;
+  -webkit-app-region: no-drag;
+}
+
+.hud-drag:active {
+  cursor: grabbing;
+}
+
+.hud-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* 设计库材质 + 多 HUD 样式融合 */
+.hud-shell-surface {
+  border-radius: var(--hud-radius);
+  background: color-mix(in srgb, var(--color-canvas) 88%, transparent);
+  box-shadow: 0 24px 56px -18px rgb(0 0 0 / 0.85);
+}
+
+:root[data-panel="glass"] .hud-shell-surface,
+:root[data-hud-style="glass_pro"] .hud-shell-surface {
+  background: color-mix(in srgb, var(--color-canvas) 68%, transparent);
+  backdrop-filter: blur(18px) saturate(1.15);
+}
+
+:root[data-panel="solid"] .hud-shell-surface,
+:root[data-hud-style="ink"] .hud-shell-surface {
+  background: color-mix(in srgb, var(--color-canvas) 97%, #000 3%);
+}
+
+:root[data-hud-style="cyber"] .hud-shell-surface {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--color-accent-2) 45%, transparent),
+    0 24px 56px -16px rgb(0 0 0 / 0.9);
+}
+
+:root[data-hud-style="ink"] .hud-card {
+  border-radius: var(--hud-card-radius);
+  background: color-mix(in srgb, var(--color-surface) 92%, #181412 8%);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 26%, var(--color-line));
+}
+
+:root[data-radius="sharp"] .hud-card,
+:root[data-radius="sharp"] .rounded-xl,
+:root[data-radius="sharp"] .rounded-2xl {
+  border-radius: 4px !important;
+}
+
+:root[data-panel="terminal"] .hud-shell-surface::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(180deg, rgb(255 255 255 / 0.018) 0 1px, transparent 1px 3px);
+  border-radius: inherit;
+}
+
+.hud-tile-chip {
+  background: color-mix(in srgb, var(--color-inset) 92%, transparent);
+  border-radius: calc(var(--hud-card-radius) / 2);
+}
+
+:root[data-hud-style="ink"] .hud-tile-chip,
+:root[data-hud-style="glass_pro"] .hud-tile-chip {
+  background: color-mix(in srgb, var(--tile-face) 16%, var(--color-inset));
+  border: 1px solid color-mix(in srgb, var(--tile-edge) 35%, transparent);
+}
+
+/* Keep the user's palette and window opacity, with a common control rhythm. */
+.hud-shell-surface {
+  font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", var(--font-sans);
+  font-variant-numeric:tabular-nums;
+  --signal: #59d9b3;
+  --sky: #78cbff;
+  --gold: #f3c979;
+  --quiet: color-mix(in srgb, var(--color-ink) 77%,var(--color-surface));
+  --edge: color-mix(in srgb, var(--color-ink) 13%, transparent);
+}
+:root[data-panel="terminal"] .hud-shell-surface::after {display:none}
+.hud-shell-surface .hud-card {border:1px solid var(--edge);box-shadow:none}
+.hud-shell-surface .text-ink-3,.hud-shell-surface .text-ink-4{color:var(--quiet)}
+.hud-shell-surface .font-mono {font-family:inherit;letter-spacing:.01em}
+.hud-shell-surface button {transition:background-color .15s ease, box-shadow .15s ease;cursor:pointer}
+.hud-shell-surface button:hover:not(:disabled){box-shadow:inset 0 0 0 1px var(--sky);filter:brightness(1.15)}
+.hud-shell-surface button:focus-visible,.hud-shell-surface select:focus-visible{outline:2px solid var(--sky);outline-offset:2px}
+.hud-shell-surface button:disabled{cursor:wait}
+.hud-shell-surface .hud-drag.hud-card {background-image:linear-gradient(110deg,#6175ec20,transparent 67%);padding:9px}
+.hud-shell-surface [data-testid="hud-risk-panel"]{--tone:var(--gold)}
+.hud-shell-surface [data-testid="hud-decision-panel"]{--tone:var(--sky)}
+.hud-shell-surface :is([data-testid="hud-risk-panel"],[data-testid="hud-decision-panel"]){
+ background-image:linear-gradient(180deg,color-mix(in srgb,var(--tone) 8%,transparent),transparent 125px);
+ border-color:color-mix(in srgb,var(--tone) 23%,transparent); scrollbar-width:thin;
+}
+.hud-shell-surface section h2{font-size:13px;color:var(--tone);letter-spacing:.04em;display:flex;align-items:center;gap:7px}
+.hud-shell-surface section h2::before{content:"";width:3px;height:13px;border-radius:4px;background:var(--tone)}
+.hud-shell-surface section .text-\[11px\]{font-size:12px}
+.hud-shell-surface section .text-\[10px\]{font-size:11px}
+.hud-shell-surface section .h-1\.5{height:4px;box-shadow:none}
+.hud-shell-surface section .h-1\.5>div{background-image:linear-gradient(90deg,#ffffff05,#ffffff40);transition:width .14s ease}
+.hud-shell-surface [data-testid="hud-best-action"]{font-size:14px;font-weight:700;color:var(--sky);border-radius:7px;padding:2px 9px}
+.hud-shell-surface [data-testid="hud-decision-controls"]{padding:10px;gap:9px;flex-shrink:0}
+.hud-shell-surface [data-testid="hud-decision-controls"]>div:has(select){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px;padding-top:9px}
+.hud-shell-surface [data-testid="hud-decision-controls"]>div>div:has(select){display:grid;grid-template-columns:1.28fr 1fr;gap:8px}
+.hud-shell-surface [data-testid="hud-decision-controls"] select{
+ min-width:0;width:100%;height:31px;max-width:none;appearance:none;cursor:pointer;font-size:11.5px;font-weight:500;
+ padding:0 20px 0 8px;border-radius:8px;box-shadow:0 0 0 1px var(--edge);
+ background-image:linear-gradient(45deg,transparent 50%,var(--sky) 50%),linear-gradient(135deg,var(--sky) 50%,transparent 50%);
+ background-position:calc(100% - 11px) 50%,calc(100% - 7px) 50%;background-size:4px 4px;background-repeat:no-repeat
+}
+.hud-shell-surface select:hover{outline:1px solid var(--sky)}
+.hud-shell-surface .receipt-line,.receipt-log>div{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;font-size:11px;color:var(--quiet);text-align:left}
+.receipt-line{background:color-mix(in srgb,var(--color-inset) 70%,transparent);padding:6px 9px;border-radius:8px}
+.receipt-line strong{font-weight:600}
+.receipt-log{max-height:94px;overflow:auto;padding:0 8px}
+.receipt-log>div{padding:4px 0;border-bottom:1px solid var(--edge)}
+.hud-shell-surface [data-result="YES"]{color:var(--signal)}
+.hud-shell-surface [data-result="NO"]{color:#ff999d}
+.hud-shell-surface [data-result="PENDING"],.hud-shell-surface [data-result="UNKNOWN"]{color:var(--gold)}
+.hud-shell-surface [data-testid="hud-delay-badge"]{font-size:11px}
+.hud-shell-surface .hud-tile-chip{font-size:11px;padding-inline:4px}
+@media(max-width:440px){
+ .hud-shell-surface [data-testid="hud-decision-controls"]>div>div>div:has(select)>span{display:none}
+ .hud-shell-surface [data-testid="hud-decision-controls"] select{font-size:11px}
+}
+
+.candidate-list{display:grid;gap:3px;padding:7px;border-radius:10px;background:color-mix(in srgb,var(--color-inset) 85%,transparent);border:1px solid var(--edge)}
+.candidate-tabs{display:flex;align-items:center;gap:2px;font-size:11px;color:var(--quiet);margin-bottom:3px}
+.candidate-tabs span{margin-right:auto;color:var(--sky);font-size:12px;font-weight:600}
+.candidate-tabs button{padding:3px 5px;border-radius:5px}
+.candidate-tabs button[aria-pressed=true]{color:var(--sky);background:#38bdf823}
+.candidate-list [data-selected]{padding:5px;border-radius:6px}
+.candidate-list [data-selected=true]{background:#38bdf812}
+.candidate-list [data-selected=true] .text-ink{color:var(--sky);font-weight:650}

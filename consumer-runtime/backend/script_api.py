@@ -1,4 +1,4 @@
-"""Script interface v1 for independent automation scripts (contract: D:\\AImajon\\SCRIPT_INTERFACE.md).
+"""Script interface v1 for independent automation scripts (contract: SCRIPT_INTERFACE.md).
 
 Everything here works on the Consumer's local RiichiEnv game only. A script:
   1. acquires the control lease           POST /api/v1/control/acquire

@@ -36,7 +36,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            port: 7878,
+            port: crate::ports::proxy(),
             web: false,
             mirror: "auto".into(),
             route: "auto".into(),
@@ -57,23 +57,56 @@ impl Default for Settings {
 }
 static NOW: Mutex<Option<Settings>> = Mutex::new(None);
 
+fn decode(data: &[u8]) -> Option<Settings> {
+    let s: Settings = serde_json::from_slice(data.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(data)).ok()?;
+    let mut s = s;
+    let defaults = Settings::default();
+    if s.port < 1024 { s.port = defaults.port; }
+    if !["auto","official","cn"].contains(&s.mirror.as_str()) { s.mirror = defaults.mirror; }
+    if !["auto","cn_a","cn_b","overseas"].contains(&s.route.as_str()) { s.route = defaults.route; }
+    if !["ask","quit","minimize"].contains(&s.exit.as_str()) { s.exit = defaults.exit; }
+    if !super::game::SITES.contains(&s.site.as_str()) { s.site = defaults.site; }
+    Some(s)
+}
+fn load_at(home: &std::path::Path) -> Settings {
+    ["settings.json", "settings.bak", "settings.previous.json"].iter().find_map(|n| decode(&fs::read(home.join(n)).ok()?)).unwrap_or_default()
+}
+fn persist(home: &std::path::Path, next: &[u8]) -> Res<()> {
+    let path = home.join("settings.json");
+    let bak = home.join("settings.bak");
+    let current = match fs::read(&path) {
+        Ok(data) => Some(data),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("无法读取原设置，已取消保存：{e}")),
+    };
+    match current {
+        Some(ref data) if decode(data).is_some() => {
+            if data != next { os::write(&home.join("settings.previous.json"),data)?; }
+        }
+        Some(ref data) => {
+            let rescue = home.join(format!("settings.corrupt-{}.bak", &os::token()?[..16]));
+            os::write(&rescue,data)?;
+        }
+        None => {}
+    }
+    os::write(&path,next)?;
+    // A committed primary must also become the in-memory value if its mirror fails.
+    if let Err(e) = os::write(&bak,next) {
+        super::runtime::log("settings.log", &format!("设置已保存，但副本写入失败：{e}"));
+    }
+    Ok(())
+}
 pub fn get() -> Settings {
-    let mut now = NOW.lock().unwrap_or_else(|e| e.into_inner());
-    // 设置坏了就用上一次保存时留的备份
-    let read = |name: &str| fs::read(os::home().join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    now.get_or_insert_with(|| read("settings.json").or_else(|| read("settings.bak")).unwrap_or_default()).clone()
+    NOW.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(||load_at(&os::home())).clone()
 }
 /// 从硬盘重新读，读不出来就用默认值。
 pub fn reload() {
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
-/// 全部改回默认值。
-pub fn reset() -> Res<Settings> {
-    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Settings::default());
-    patch(json!({}))
-}
 /// 只改传进来的字段。
 pub fn patch(change: Value) -> Res<Settings> {
+    static SAVE: Mutex<()> = Mutex::new(());
+    let _guard = SAVE.lock().unwrap_or_else(|e|e.into_inner());
     let mut all = serde_json::to_value(get()).map_err(|e| e.to_string())?;
     let (Some(all_map), Some(new)) = (all.as_object_mut(), change.as_object()) else { return Err("设置格式不对".into()) };
     for (k, v) in new {
@@ -94,8 +127,7 @@ pub fn patch(change: Value) -> Res<Settings> {
         return Err("设置的值不对".into());
     }
     let text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
-    os::write(&os::home().join("settings.json"), text.as_bytes())?;
-    let _ = os::write(&os::home().join("settings.bak"), text.as_bytes());
+    persist(&os::home(), text.as_bytes())?;
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
     if change.get("start_menu").is_some() {
         super::menu::apply(s.start_menu)?;
@@ -124,5 +156,35 @@ pub fn prefer_cn() -> bool {
             unsafe { GetUserDefaultGeoName(b.as_mut_ptr(), 8) };
             b[..2] == [b'C' as u16, b'N' as u16]
         }
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn previous_valid_settings_survive_corruption_and_repeat_save() {
+        let dir=std::env::temp_dir().join(format!("配置 测试-{}",os::token().unwrap()));
+        let first=br#"{"port":15900,"web":true}"#;
+        let second=br#"{"port":15901}"#;
+        persist(&dir,first).unwrap();
+        persist(&dir,second).unwrap();
+        persist(&dir,second).unwrap();
+        assert_eq!(load_at(&dir).port,15901);
+        fs::write(dir.join("settings.json"),b"{").unwrap();
+        assert_eq!(load_at(&dir).port,15901);
+        fs::write(dir.join("settings.bak"),b"broken").unwrap();
+        assert_eq!(load_at(&dir).port,15900);
+        persist(&dir,second).unwrap();
+        assert_eq!(fs::read(dir.join("settings.bak")).unwrap(),second);
+        assert_eq!(fs::read(dir.join("settings.previous.json")).unwrap(),first);
+        assert!(fs::read_dir(&dir).unwrap().flatten().any(|e|e.file_name().to_string_lossy().starts_with("settings.corrupt-") && fs::read(e.path()).unwrap()==b"{"));
+        let bom=[&[0xef,0xbb,0xbf][..],first].concat();
+        assert!(decode(&bom).unwrap().web);
+        let old=decode(br#"{"site":"obsolete","web":true,"port":1,"collect_replays":false}"#).unwrap();
+        assert!(old.web && !old.collect_replays);
+        assert_eq!(old.site,Settings::default().site);
+        assert_eq!(old.port,Settings::default().port);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

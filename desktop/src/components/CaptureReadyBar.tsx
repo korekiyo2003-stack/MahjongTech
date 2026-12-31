@@ -99,7 +99,7 @@ export function CaptureReadyBar({
                 ? "中继正在运行：在雀魂里点开「已结束的普通四人牌谱」即可直接收录；若要连带记录本机实时对局，打完当前一局后通过软件重开雀魂。"
                 : "环境、开关与中继均已就绪：打完一局后在雀魂里点开任意一份「已结束普通四人牌谱」即可自动收录（三人麻将暂不支持）。"
               : missingNames.length > 0
-                ? `缺少或待部署组件：${missingNames.join("、")}。点击右侧按钮可自动补齐环境、开启收录并启动中继。`
+                ? `缺少或待部署组件：${missingNames.join("、")}。请到环境管理中心查看检测结果并选择安装。`
                 : !collectOk
                   ? "「收录已结束的四人牌谱」开关尚未打开，点击右侧按钮将自动开启并启动中继监听。"
                   : "点击右侧按钮一键完成游玩方式确认、证书检查并启动中继，即可开始收录牌谱数据。"}
@@ -130,7 +130,7 @@ export function CaptureReadyBar({
               data-testid={`prepare-capture-${mode}`}
             >
               {working ? <Spinner /> : <IconPlay />}
-              {working ? "正在准备并启动…" : "一键准备并开始收录"}
+              {working ? "正在准备并启动…" : missingNames.length ? "查看缺失组件" : "开始收录"}
             </button>
           )}
         </div>

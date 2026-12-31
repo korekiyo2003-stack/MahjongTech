@@ -122,7 +122,7 @@ class WebSocketAddon:
                 content = json.loads(qs["content"][0])
                 if content["type"] == "re_err":
                     flow.kill()
-            except:
+            except (KeyError, IndexError, TypeError, ValueError):
                 return
 
     def tls_failed_client(self, data: tls.TlsData):

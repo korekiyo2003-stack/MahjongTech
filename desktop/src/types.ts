@@ -145,6 +145,11 @@ export interface EnvCenterScan {
     ready_to_launch: boolean;
     root_causes: string[];
     mode_label: string;
+    external_python: boolean;
+    python_diagnosis?: RuntimeState["python_diagnosis"];
+    runtime_states?: RuntimePart["state"][];
+    download_bytes: number;
+    install_bytes: number;
     hud_port: number;
     relay_port: number;
   };
@@ -172,11 +177,20 @@ export interface EnvCenterScan {
   };
   items: EnvCenterItem[];
   snapshots: EnvSnapshot[];
-  hud_state: { running: boolean; backend_running: boolean; backend_port?: number; window_mode?: string; port_conflict?: boolean };
+  hud_state: {
+    running: boolean;
+    backend_running: boolean;
+    backend_port?: number;
+    window_mode?: string;
+    port_conflict?: boolean;
+    execution_mode?: "simulation" | "real" | null;
+    estop?: boolean | null;
+  };
 }
 export interface RuntimeState {
   running: boolean;
   parts: RuntimePart[];
+  python_diagnosis?: { message: string; missing: string[] } | null;
   done: number;
   total: number;
   size: number;
@@ -202,6 +216,7 @@ export interface MovePlan {
   removable: boolean;
 }
 export interface Installed {
+  hud?: boolean;
   id: string;
   title: string;
   sha256: string;

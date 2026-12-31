@@ -192,30 +192,26 @@ fn open_ticket(raw:&[u8],qq:&str,device:&str,ticket_id:&str,box_key:&str)->Check
     Ok(Reply{nonce:String::new(),device:device.into(),qq:qq.into(),status:"ok".into(),subject:t.subject,key,lease:600,beat:240})
 }
 
-fn mirror_board_ok(ep:&super::routes::Endpoint)->bool{
-    let Ok(raw)=super::net::fetch(&super::routes::board_url(ep),4<<20)else{return false};
-    let Ok(letter)=serde_json::from_slice::<Envelope>(&raw)else{return false};
-    verify(&letter.body,&letter.signature)
+fn query_mirror(eps:&[super::routes::Endpoint],qq:&str,device:&str,ticket_id:&str,box_key:&str)->Check<(Reply,&'static str,String)>{
+    query_mirror_with(eps,qq,device,ticket_id,box_key,super::net::fetch_maybe_404)
 }
 
-fn query_mirror(eps:&[super::routes::Endpoint],qq:&str,device:&str,ticket_id:&str,box_key:&str)->Check<(Reply,&'static str,String)>{
+fn query_mirror_with(
+    eps:&[super::routes::Endpoint],qq:&str,device:&str,ticket_id:&str,box_key:&str,
+    mut fetch:impl FnMut(&str,usize)->Result<Option<Vec<u8>>,String>,
+)->Check<(Reply,&'static str,String)>{
     let start=Instant::now();
     let mut last="offline";
     for ep in eps{
         if start.elapsed()>Duration::from_secs(16){return Err(last)}
         let url=super::routes::ticket_url(ep,ticket_id);
-        match super::net::fetch_maybe_404(&url,65_536){
+        match fetch(&url,65_536){
             Ok(Some(raw))=>match open_ticket(&raw,qq,device,ticket_id,box_key){
                 Ok(reply)=>return Ok((reply,ep.group,ep.base.clone())),
                 Err(reason)=>last=reason,
             },
-            Ok(None)=>{
-                // 404 时核验同镜像的签名 board.json，确认镜像健康而非被劫持/缺文件，再判为未开通
-                if mirror_board_ok(ep){
-                    return Ok((Reply{nonce:String::new(),device:device.into(),qq:qq.into(),status:"unknown".into(),subject:String::new(),key:String::new(),lease:0,beat:0},ep.group,ep.base.clone()));
-                }
-                last="offline";
-            }
+            // 个人票据和公共公告可能不同步。缺票只表示该镜像暂时不能确认账号。
+            Ok(None)=>last="offline",
             Err(e)=>{
                 last=if e.contains("安全连接"){"tls"}else{"offline"};
             }
@@ -243,7 +239,6 @@ fn query(qq:&str,device:&str)->Check<Reply>{
             });
         }
         drop(tx);
-        let cn=super::settings::prefer_cn();
         let mut backup:Option<(Reply,&'static str,String)>=None;
         let mut last="offline";
         let deadline=Instant::now()+Duration::from_secs(20);
@@ -258,11 +253,7 @@ fn query(qq:&str,device:&str)->Check<Reply>{
                         super::routes::mark_active(hit.1,&hit.2);
                         return Ok(hit.0);
                     }
-                    if cn{
-                        // 国内地区优先立刻放行，不必等被阻断的 overseas 超时
-                        super::routes::mark_active(hit.1,&hit.2);
-                        return Ok(hit.0);
-                    }
+                    // 给主线的签名答复留出短暂窗口，优先采用实时账号状态及设备配额。
                     if backup.is_none(){
                         backup=Some(hit);
                         backup_grace=Some(Instant::now()+Duration::from_millis(1200));
@@ -377,6 +368,19 @@ mod tests{
     fn qq_format(){
         for s in ["10001","123456789012"]{assert!(valid_qq(s),"{s}")}
         for s in ["","1234","01234","1234567890123","12a45","１２３４５"]{assert!(!valid_qq(s),"{s}")}
+    }
+    #[test]
+    fn missing_mirror_ticket_is_not_a_signed_rejection(){
+        let mirrors=["a","b"].map(|host|super::super::routes::Endpoint{
+            group:"cn_a",base:format!("https://{host}.invalid"),live:false,
+        });
+        let mut attempts=0;
+        let result=query_mirror_with(&mirrors,"12345","device","ticket","key",|_,_|{
+            attempts+=1;
+            Ok(None)
+        });
+        assert_eq!(attempts,2);
+        assert!(matches!(result,Err("offline")));
     }
     /// 连真实服务：cargo test -- --ignored
     #[test]

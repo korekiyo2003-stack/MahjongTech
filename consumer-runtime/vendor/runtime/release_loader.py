@@ -1,7 +1,7 @@
 """Verified AI Release Bundle Loader for RIICHI-CONSUMER-APP.
 
 Strictly consumes ONLY immutable, SHA256-verified AI Release Bundles exported by the Lab
-into D:\\AImajon\\AI-RELEASES\\<release_id>\\. Never accesses training code or lab DBs.
+into AI-RELEASES\\<release_id>\\. Never accesses training code or lab DBs.
 """
 
 from __future__ import annotations

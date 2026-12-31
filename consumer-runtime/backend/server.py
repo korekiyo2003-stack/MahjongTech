@@ -1,7 +1,7 @@
 """RIICHI CONSUMER APP — Lightweight Service-Level Consumer Backend (Port 8780).
 
 Strictly focused on:
-  - Hot-loading verified Frozen AI Release Bundles from D:\\AImajon\\AI-RELEASES\\
+  - Hot-loading verified AI releases from the configured directory
   - Konten-grade Mortal v3 ONNX + tenpai.onnx integration (via isolated sidecar 127.0.0.1:8790)
   - 7 Practical Competitive Styles + Beginner Teaching Coach (新手入门日麻教学流)
   - Manual ON/OFF Full-Auto Play Script Engine (adaptive thinking intervals, confirmation gates, human takeover)
@@ -12,9 +12,10 @@ Strictly focused on:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
-import socket
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,6 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-import yaml
 from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -36,7 +36,11 @@ DATA_HOME = Path(
     os.environ.get("MAHJONGTECH_HOME")
     or (Path(os.environ.get("LOCALAPPDATA", str(APP_ROOT))) / "MahjongTech" / "Consumer")
 )
-CFG = yaml.safe_load((APP_ROOT / "config.yaml").read_text(encoding="utf-8"))
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
+from backend import hud_config
+from backend.hud_config import CFG, SERVICE, PROXY, MONITOR
+from backend.service_health import atomic_text, migrate_json, faults, ResourceMonitor, StatusCache, hud_assets_ready, probe, relay_url
 
 
 def _resolve_portable_dir(raw: str, fallback: Path) -> Path:
@@ -55,7 +59,7 @@ RELEASES_ROOT = _resolve_portable_dir(
 # Profiles: "default" (8780, the user's game) and "test" (8781, fixed environment for scripts).
 # A profile has its own prefs file and replay folder so test runs never touch the user's state.
 PROFILE = os.environ.get("RIICHI_PROFILE", "default").strip() or "default"
-PORT = int(os.environ.get("RIICHI_PORT", CFG["service"]["port"]))
+PORT = SERVICE["port"]
 REPLAYS_DIR = Path(os.environ.get("REPLAYS_DIR") or (DATA_HOME / "replays")) / ("" if PROFILE == "default" else PROFILE)
 DATA_HOME.mkdir(parents=True, exist_ok=True)
 PREFS_PATH = DATA_HOME / (CFG["service"]["user_prefs_file"] if PROFILE == "default" else f"user_prefs.{PROFILE}.json")
@@ -92,6 +96,7 @@ from backend.hud_prefs import HudPreferencesStore
 from backend.hud_router import build_consumer_hud_analysis, build_hud_router, state_sse_response
 from backend.local_guard import LOCAL_ORIGIN_REGEX, LocalGuard
 from backend.monitor import MonitorController, build_monitor_router
+from backend.training_recorder import replay_collection_enabled
 from backend.script_api import (
     CONTRACT_VERSION,
     GAME_MODES,
@@ -303,6 +308,50 @@ CONSUMER_STYLE_CATALOG = [
 ]
 
 
+def _migrate_legacy_settings(source: Path, target: Path, stage: str) -> None:
+    """Migrate only missing settings. Retain damaged bytes in the desktop's backup format."""
+    try:
+        migrate_json(source, target)
+    except (ValueError, RecursionError) as exc:
+        faults.record(stage, exc)
+        try:
+            data = source.read_bytes()
+            suffix = hashlib.sha256(data).hexdigest()[:16]
+            backup = target.with_name(f"{target.stem}.corrupt-{suffix}.bak")
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with backup.open("xb") as output:
+                    output.write(data)
+                    output.flush()
+                    os.fsync(output.fileno())
+            except FileExistsError:
+                if backup.read_bytes() != data:
+                    raise
+            defaults = {}
+            if target.name == "monitor_config.json":
+                defaults = dict(execution_mode="simulation", default_execution_mode="simulation",
+                                auto_switch_real_on_game=False, auto_next_enabled=False, record_training_data=False)
+            atomic_text(target, json.dumps(defaults) + "\n", create_only=True)
+        except OSError as backup_error:
+            # Source remains intact. Leave a conflicting destination or backup untouched.
+            faults.record(stage + "_backup", backup_error)
+    except OSError as exc:
+        faults.record(stage, exc)
+
+
+def _watch_desktop_pipe(rt: Any, fd: int, shutdown: threading.Event, on_stop: Callable) -> None:
+    """Only the launcher that created this backend has the write end of this pipe."""
+    try:
+        if os.read(fd, 1) != b"!":
+            return
+        shutdown.set()
+        # Latch on the reader thread even if the event loop is busy serving a request.
+        rt.router.execution_guard.trigger_emergency_stop("desktop_close")
+        rt._event_loop.call_soon_threadsafe(on_stop)
+    except (OSError, RuntimeError, AttributeError) as exc:
+        faults.record("server.desktop_pipe", exc)
+
+
 class ConsumerRuntime:
     """Lightweight inference + coaching + auto-pilot runtime driven by verified AI Release Bundles."""
 
@@ -368,27 +417,26 @@ class ConsumerRuntime:
         self.majsoul_adapter._bridge = self.majsoul_bridge
         self.majsoul_adapter.executor = self.real_executor
         self.majsoul_adapter._interaction = self.majsoul_executor.interaction
-        monitor_cfg_path = (
-            None
-            if str(self.profile).strip().lower() == "test"
-            else (DATA_HOME / "monitor_config.json" if (DATA_HOME / "monitor_config.json").exists() else (APP_ROOT / "monitor_config.json"))
-        )
+        if str(self.profile).strip().lower() == "test":
+            monitor_cfg_path = None
+        else:
+            monitor_cfg_path = DATA_HOME / "monitor_config.json"
+            legacy_mon_cfg = APP_ROOT / "monitor_config.json"
+            _migrate_legacy_settings(legacy_mon_cfg, monitor_cfg_path, "server.monitor_migration")
         # P2-02: 统一读写用户数据目录中的 hud_preferences.json，与消费端桌面壳共用同一份配置
         prefs_name = "hud_preferences.json" if str(self.profile).strip().lower() == "default" else f"hud_preferences.{self.profile}.json"
         hud_prefs_path = DATA_HOME / prefs_name
         legacy_prefs_path = APP_ROOT / prefs_name
-        if not hud_prefs_path.exists() and legacy_prefs_path.exists():
-            try:
-                hud_prefs_path.parent.mkdir(parents=True, exist_ok=True)
-                hud_prefs_path.write_text(legacy_prefs_path.read_text(encoding="utf-8"), encoding="utf-8")
-            except Exception:
-                pass
+        _migrate_legacy_settings(legacy_prefs_path, hud_prefs_path, "server.hud_migration")
         self.hud_prefs = HudPreferencesStore(hud_prefs_path)
         self.monitor = MonitorController(self, config_path=monitor_cfg_path)
+        self.majsoul_executor.interaction.input_allowed = self.monitor.input_allowed
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._push_fn: Optional[Callable[[str], Any]] = None
+        self._hud_retry = threading.Event()
         self._last_hud_push_ts: float = 0.0
         self._majsoul_connected: bool = False
+        self._majsoul_probe_endpoint = None
         self._majsoul_proxy_alive: bool = False
         self._majsoul_last_probe_ts_ms: Optional[int] = None
         self._majsoul_last_connect_ts_ms: Optional[int] = None
@@ -404,6 +452,8 @@ class ConsumerRuntime:
             }
         )
 
+        self._prefs_read_failed = self._prefs_write_failed = False
+        self.replays_dir = REPLAYS_DIR
         self._load_user_prefs()
         self.hot_load_release(None)
         self.reset_game(self.seed)
@@ -411,7 +461,7 @@ class ConsumerRuntime:
     def _load_user_prefs(self) -> None:
         if PREFS_PATH.exists():
             try:
-                prefs = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
+                prefs = json.loads(PREFS_PATH.read_text(encoding="utf-8-sig"))
                 if "autopilot" in prefs:
                     self.autopilot.update_config(prefs["autopilot"])
                 if isinstance(prefs.get("humanize"), dict):
@@ -426,8 +476,11 @@ class ConsumerRuntime:
                 saved_backend = str(prefs.get("execution_backend") or "").strip().lower()
                 if self.profile == "default" and saved_backend in ("simulator", "dry_run", "majsoul"):
                     self.execution_backend = saved_backend
-            except Exception:
-                pass
+                self._prefs_read_failed = False
+                faults.recovered("server.preferences_read")
+            except Exception as exc:
+                self._prefs_read_failed = True
+                faults.record("server.preferences_read", exc)
         if self.profile != "default":
             # the test profile always starts from the same known state
             self.game_mode, self.focus_seat = "east", 0
@@ -517,9 +570,15 @@ class ConsumerRuntime:
             self._save_user_prefs()
         return dict(self.humanize)
 
-    def _save_user_prefs(self) -> None:
+    def _save_user_prefs(self) -> bool:
+        with self._lock:
+            return self._write_user_prefs()
+
+    def _write_user_prefs(self) -> bool:
         try:
-            PREFS_PATH.write_text(
+            if self._prefs_read_failed:
+                return False
+            atomic_text(PREFS_PATH,
                 json.dumps(
                     {
                         "autopilot": self.autopilot.config.model_dump(exclude={"enabled"}),
@@ -531,10 +590,14 @@ class ConsumerRuntime:
                     indent=2,
                     ensure_ascii=False,
                 ),
-                encoding="utf-8",
             )
-        except Exception:
-            pass
+            self._prefs_write_failed = False
+            faults.recovered("server.preferences_save")
+            return True
+        except Exception as exc:
+            self._prefs_write_failed = True
+            faults.record("server.preferences_save", exc)
+            return False
 
     def hot_load_release(self, release_id: Optional[str] = None) -> Optional[LoadedRelease]:
         """Verify SHA256 and hot-swap frozen AI models + evolved strategy weights without restarting."""
@@ -857,16 +920,19 @@ class ConsumerRuntime:
         with self._lock:
             last_ms = self._majsoul_last_probe_ts_ms
             cached = self._majsoul_proxy_alive
+            if self._majsoul_probe_endpoint != (host, port):
+                last_ms = None
         if not force and last_ms is not None and (now_ms - last_ms) < 5000:
             return cached
-        alive = False
         try:
-            sock = socket.create_connection((host, int(port)), timeout=timeout)
-            sock.close()
-            alive = True
-        except (OSError, socket.timeout):
+            alive = probe("relay", relay_url(host, port), timeout)["status"] == "running"
+        except ValueError:
             alive = False
         with self._lock:
+            state = self.majsoul_executor.state
+            if (state.proxy_host, state.proxy_port) != (host, port):
+                return False
+            self._majsoul_probe_endpoint = (host, port)
             self._majsoul_proxy_alive = alive
             self._majsoul_last_probe_ts_ms = int(time.time() * 1000)
         return alive
@@ -875,11 +941,15 @@ class ConsumerRuntime:
         with self._lock:
             st = self.majsoul_executor.state
             host, port = st.proxy_host, st.proxy_port
+            win_age = time.monotonic() - float(getattr(self, "_win_probe_mono", 0.0) or 0.0)
+            need_win = bool(include_window or refresh_probe or st.game_pid is None or win_age >= 2.0)
         alive = self._probe_majsoul_proxy(host, port, force=refresh_probe)
-        win = detect_game_window() if include_window else None
+        win = detect_game_window() if need_win else getattr(self, "_win_probe_cache", None)
         with self._lock:
             st = self.majsoul_executor.state
             if win is not None:
+                self._win_probe_cache = win
+                self._win_probe_mono = time.monotonic()
                 st.game_pid = win.get("pid")
                 st.game_window_title = win.get("title", "")
             bridge = self.majsoul_bridge
@@ -889,16 +959,25 @@ class ConsumerRuntime:
                 st.is_3p = bridge.is_3p
             st.bridge_ready = bridge_ready
             win_detected = bool(win.get("detected")) if win is not None else bool(st.game_pid and st.game_window_title)
+            mon = getattr(self, "monitor", None)
+            relay_hb_alive = bool(
+                mon is not None
+                and getattr(mon, "_relay_seen", None) is not None
+                and (time.monotonic() - float(mon._relay_seen)) < SERVICE["heartbeat_timeout_s"]
+            )
+            self._majsoul_connected = bool(alive and relay_hb_alive)
+            if self._majsoul_connected:
+                self._majsoul_last_error = None
             return {
                 "mounted": bridge_ready,
                 "bridge_class": type(bridge).__name__ if bridge_ready else None,
                 "bridge_ready": bridge_ready,
-                "connected": bool(self._majsoul_connected and alive),
+                "connected": self._majsoul_connected,
                 "proxy": f"{host}:{port}",
                 "proxy_host": host,
                 "proxy_port": port,
                 "proxy_alive": alive,
-                "relay_connected": bool(st.relay_connected),
+                "relay_connected": bool(relay_hb_alive),
                 "execution_backend": self.execution_backend,
                 "interaction_target": self.majsoul_executor.interaction.target_layer,
                 "seat": bridge.seat if bridge_ready else None,
@@ -910,7 +989,7 @@ class ConsumerRuntime:
                 "game_window_detected": win_detected,
                 "game_pid": st.game_pid,
                 "game_window_title": st.game_window_title,
-                "mjai_events_seen": st.mjai_events_seen,
+                "mjai_events_seen": int(getattr(mon, "_stats", {}).get("mjai_events", st.mjai_events_seen)),
                 "last_connect_ts_ms": self._majsoul_last_connect_ts_ms,
                 "last_probe_ts_ms": self._majsoul_last_probe_ts_ms,
                 "last_error": self._majsoul_last_error,
@@ -926,9 +1005,13 @@ class ConsumerRuntime:
         with self._lock:
             st = self.majsoul_executor.state
             eff_host = (host or st.proxy_host or "127.0.0.1").strip()
-            eff_port = int(port if port is not None else (st.proxy_port or 7878))
+            eff_port = int(port if port is not None else (st.proxy_port or PROXY))
             if not 1 <= eff_port <= 65535:
                 raise ApiError(400, "bad_request", f"invalid proxy port: {eff_port}")
+            try:
+                relay_url(eff_host, eff_port)
+            except ValueError as exc:
+                raise ApiError(400, "bad_request", "invalid proxy host") from exc
             st.proxy_host = eff_host
             st.proxy_port = eff_port
             if target_layer is not None or enable_os_input is not None:
@@ -978,8 +1061,8 @@ class ConsumerRuntime:
         bridge_info = self.majsoul_bridge_status(refresh_probe=False, include_window=False)
         return {
             "ok": alive,
-            "status": "connected" if alive else "proxy_unavailable",
-            "connected": alive,
+            "status": "connected" if bridge_info["connected"] else ("waiting_heartbeat" if alive else "proxy_unavailable"),
+            "connected": bridge_info["connected"],
             "proxy": f"{eff_host}:{eff_port}",
             "majsoul_bridge": bridge_info,
         }
@@ -1012,7 +1095,14 @@ class ConsumerRuntime:
                 **real_status,
             }
 
+    def _require_input(self) -> None:
+        if self.router.execution_guard.is_stopped:
+            raise ApiError(423, "guard_stopped", "紧急停止处于激活状态")
+        if not self.monitor.input_allowed():
+            raise ApiError(409, "read_only", "只读模式下不能发送操作")
+
     def send_executor_action(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        self._require_input()
         req_data = dict(payload or {})
         target_layer = req_data.pop("target_layer", None)
         enable_os_input = req_data.pop("enable_os_input", None)
@@ -1101,6 +1191,7 @@ class ConsumerRuntime:
             return self.majsoul_status()
 
     def dispatch_majsoul_action(self, action_key: Optional[str] = None) -> Dict[str, Any]:
+        self._require_input()
         with self._lock:
             obs = self.obs_map.get(self.focus_seat) or self.env.get_last_observation(self.focus_seat)
             if obs is None:
@@ -1226,15 +1317,8 @@ class ConsumerRuntime:
                         "matched_recommendation": val.action.key() == rec_key,
                         "rank_in_candidates": rank,
                     }
-                    if self.execution_backend == "majsoul" and not (self.live_relay is not None and source == "autopilot"):
-                        coord_res = self.majsoul_executor.execute_action_key(
-                            action_key=val.action.key(),
-                            hand_tiles=list(obs.own_hand.tiles),
-                            tsumohai=obs.own_hand.drawn_tile,
-                            seat=seat,
-                        )
-                        executed["majsoul_execution_status"] = coord_res.status.value
-                        executed["coordinate_commands"] = coord_res.metadata.get("coordinate_commands", [])
+                    # These observations belong to self.env, never to the game window.
+                    # Only Monitor may dispatch a live decision after round validation.
                     self.session_stats["by_source"][source] += 1
                     self.session_stats["decisions"] += 1
                     if executed["matched_recommendation"]:
@@ -1254,13 +1338,16 @@ class ConsumerRuntime:
             return executed
 
     def _save_finished_replay(self) -> None:
+        self.last_replay_file = None
+        if not replay_collection_enabled():
+            return
         try:
-            REPLAYS_DIR.mkdir(parents=True, exist_ok=True)
-            p = REPLAYS_DIR / f"consumer_{self.game_mode}_seed_{self.seed}_{int(time.time())}.jsonl"
-            p.write_text(self.env.export_mjai_jsonl(), encoding="utf-8")
+            p = REPLAYS_DIR / f"consumer_{self.game_mode}_seed_{self.seed}_{time.time_ns()}.jsonl"
+            atomic_text(p, self.env.export_mjai_jsonl(), create_only=True)
             self.last_replay_file = str(p)
-        except Exception:
-            pass
+            faults.recovered("server.replay_save")
+        except Exception as exc:
+            faults.record("server.replay_save", exc)
 
     def autopilot_context(self) -> Dict[str, Any]:
         with self._lock:
@@ -1289,11 +1376,17 @@ class ConsumerRuntime:
             incoming=payload.get("decision_epoch")
             previous=(self.live_relay or {}).get("decision_epoch")
             if incoming is not None and previous is not None and incoming<previous: return
+            table = dict(payload.get("table") or {})
+            old = self.live_relay or {}
+            received = time.monotonic()
+            if table.get("total_events_processed") is not None and table.get("total_events_processed") == (old.get("table") or {}).get("total_events_processed"):
+                received = old.get("event_mono", received)
             self.live_relay = {
+                "event_mono": received,
                 "decision_epoch":payload.get("decision_epoch"),
                 "event": payload.get("event") or "state",
                 "mjai_event": payload.get("mjai_event"),
-                "table": dict(payload.get("table") or {}),
+                "table": table,
                 "decision_analysis": dict(payload.get("decision_analysis") or {}),
                 "risk_analysis": dict(payload.get("risk_analysis") or {}),
                 "ts_ms": int(payload.get("ts_ms") or int(time.time() * 1000)),
@@ -1305,10 +1398,28 @@ class ConsumerRuntime:
         push_fn = self._push_fn
         if loop is None or push_fn is None or loop.is_closed():
             return
+        def delivered(future):
+            if future.cancelled():
+                return
+            error = future.exception()
+            if error is None:
+                self._hud_retry.clear()
+                faults.recovered("server.hud_push")
+            else:
+                self._hud_retry.set()
+                faults.record("server.hud_push", error)
+
+        work = None
         try:
-            asyncio.run_coroutine_threadsafe(push_fn(evt), loop)
-        except Exception:
-            pass
+            work = push_fn(evt)
+            future = asyncio.run_coroutine_threadsafe(work, loop)
+        except Exception as exc:
+            if asyncio.iscoroutine(work):
+                work.close()
+            self._hud_retry.set()
+            faults.record("server.hud_push", exc)
+            return
+        future.add_done_callback(delivered)
 
     @staticmethod
     def _obs_dump(obs: Any, to_act: bool) -> Dict[str, Any]:
@@ -1325,7 +1436,19 @@ class ConsumerRuntime:
             to_act = self.focus_seat in self.obs_map and not self.env.done()
             live = dict(self.live_relay) if isinstance(self.live_relay, dict) else None
             live_table = dict(live.get("table") or {}) if live else None
-            live_active = live is not None
+            # An attached relay can have a heartbeat before ActionNewRound.
+            # Never fill gaps in its snapshot with the local practice game.
+            round_pending = bool(monitor_snap.get("round_sync_pending"))
+            if live_table and live_table.get("kyoku_active"):
+                hand = live_table.get("hero_hand")
+                melds = live_table.get("hero_melds", [])
+                if (not isinstance(hand, list) or not isinstance(melds, list)
+                        or len(hand) + 3 * len(melds) not in (13, 14)
+                        or any(not isinstance(t, str) or not t or t == "?" for t in hand)):
+                    round_pending = True
+            live_active = live is not None or round_pending or self.execution_backend == "majsoul"
+            if round_pending:
+                live_table = None
             eff_list = []
             rank_sit = None
             local_dec_an: Dict[str, Any] = {}
@@ -1362,26 +1485,45 @@ class ConsumerRuntime:
             scores_out = (
                 list(live_table["scores"])
                 if (live_table and isinstance(live_table.get("scores"), list) and len(live_table["scores"]) >= 3)
-                else self.env.scores()
+                else ([] if live_active else self.env.scores())
             )
             eff_dec_an = (
-                dict(live.get("decision_analysis") or {})
+                dict((live or {}).get("decision_analysis") or {})
                 if live_active
                 else local_dec_an
             )
-            if live_active and live.get("decision_epoch") is not None and live["decision_epoch"]!=monitor_snap.get("action_epoch"):
-                eff_dec_an={}
             eff_risk_an = (
-                dict(live.get("risk_analysis") or {})
+                dict((live or {}).get("risk_analysis") or {})
                 if live_active
                 else local_risk_an
             )
+            transport = (monitor_snap.get("transport") or {}).get("phase")
+            syncing = round_pending or transport in ("syncing", "reconnecting")
+            if live_active and (not live_table or not live_table.get("kyoku_active") or syncing or monitor_snap["live_model"].get("issue")
+                                or (live.get("decision_epoch") is not None
+                                    and live["decision_epoch"] != monitor_snap.get("action_epoch"))):
+                eff_dec_an, eff_risk_an = {}, {}
             eff_list_out = (
                 list((eff_dec_an.get("tile_efficiency") or {}).get("candidates") or [])
                 if live_active
                 else eff_list
             )
 
+            event_age = round(max(0, time.monotonic() - live["event_mono"]), 1) if live and "event_mono" in live else None
+            if not bridge_snap["game_window_detected"]:
+                link = "no_window"
+            elif not bridge_snap["proxy_alive"]:
+                link = "no_proxy"
+            elif not bridge_snap["relay_connected"]:
+                link = "no_heartbeat"
+            elif syncing:
+                link = "syncing"
+            elif not live_table or not live_table.get("kyoku_active"):
+                link = "idle"
+            elif event_age is None or event_age >= SERVICE["event_timeout_s"]:
+                link = "waiting"
+            else:
+                link = "live"
             self._hud_revision+=1
             return {
                 "hud_boot":self._hud_boot,"hud_revision":self._hud_revision,
@@ -1390,7 +1532,7 @@ class ConsumerRuntime:
                 "contract_version": CONTRACT_VERSION,
                 "session_id": self.session_id,
                 "state_version": self.state_version_now(),
-                "to_act": to_act,
+                "to_act": False if live_active else to_act,
                 "control": self.control_view(),
                 "practice": self.practice_view(),
                 "seq": self.seq,
@@ -1399,11 +1541,18 @@ class ConsumerRuntime:
                 "game_index": self.game_index,
                 "timeline_total": len(self.timeline),
                 "strategy_delta": self.strategy_delta,
-                "data_source": self.data_source(),
+                "data_source": self.data_source() if not live_active else {
+                    **self.data_source(), "active": "live_relay", "label": "实时中继",
+                    "sources": [{"id": "live_relay", "label": "实时中继", "status": link}],
+                },
                 "majsoul_bridge": bridge_snap,
-                "telemetry_source": "live_relay" if live else "local_env",
+                "telemetry_source": "live_relay" if live_active else "local_env",
+                "hud_binding": dict(getattr(self, "hud_binding", {})),
+                "hud_link": {"state": link, "round_sync_pending": round_pending, "event_age_s": event_age,
+                             "model_issue": monitor_snap["live_model"].get("issue")},
+                "live_ts_ms": live.get("ts_ms") if live else None,
                 "live_table": live_table,
-                "live_event": live.get("mjai_event") if live else None,
+                "live_event": live.get("mjai_event") if live and not round_pending else None,
                 "model_catalog": [
                     {"code": m.get("code"), "name": m.get("name"), "description": m.get("description", "")}
                     for m in self.router.catalog
@@ -1412,7 +1561,8 @@ class ConsumerRuntime:
                 "done": self.env.done(),
                 "step_count": self.env.step_count,
                 "scores": scores_out,
-                "ranks": self.env.ranks(),
+                "ranks": ([1 + sum(other > score for other in scores_out) for score in scores_out]
+                          if live_active else self.env.ranks()),
                 # Only a seat that is to act has legal actions or a live decision. At game end (and whenever
                 # the focus seat is not to act) both are cleared so a client never sees leftover candidates.
                 "observation": None if live_active else (self._obs_dump(obs, to_act) if obs else None),
@@ -1470,7 +1620,93 @@ def create_consumer_app() -> FastAPI:
     app.add_middleware(LocalGuard)  # 最后加的在最外层：先挡掉外部 Host / Origin
 
     rt = ConsumerRuntime()
+    resources = ResourceMonitor(psutil.Process if psutil is not None else None)
     app.state.runtime = rt
+    app.state.majsoul_bridge = rt.majsoul_bridge
+    rt.hud_binding = {"pid": None, "hwnd": None, "generation": 0}
+    rt.hud_gate = asyncio.Lock()
+
+    def check_binding(data):
+        for field in ("hwnd", "pid", "generation"):
+            supplied = data.get(field)
+            if supplied is not None and str(supplied) != str(rt.hud_binding[field]):
+                raise HTTPException(status_code=409, detail="stale HUD window")
+
+    rt.check_hud_binding = check_binding
+
+    async def refresh_window():
+        async with rt.hud_gate:
+            win = await asyncio.to_thread(get_game_window_info)
+            pid, hwnd = (win.get("pid"), win.get("hwnd")) if win.get("hwnd") else (None, None)
+            old = rt.hud_binding
+            if (pid, hwnd) == (old["pid"], old["hwnd"]):
+                return
+            await asyncio.to_thread(rt.monitor.reset_session)
+            with rt._lock:
+                rt._win_probe_cache = None
+                rt._win_probe_mono = 0.0
+                rt.majsoul_bridge._reset_state()
+                rt.live_relay = None
+                rt.hud_binding = dict(pid=pid, hwnd=hwnd, generation=old["generation"]+1)
+            await _push("window_changed")
+
+    refresh_lock = asyncio.Lock()
+
+    async def refresh_hud():
+        async with refresh_lock:
+            await refresh_window()
+            bridge = await asyncio.to_thread(rt.majsoul_bridge_status, True, True)
+            monitor = rt.monitor
+            # Keep the last good snapshot until the source supplies a newer one.
+            with monitor._lock:
+                active = monitor.state_engine.kyoku_active
+                pending = bool(bridge["game_window_detected"] and bridge["proxy_alive"]
+                               and (active or monitor._relay_phase == "online"))
+                if pending:
+                    monitor._force_resync_requested = True
+            engine_ok = False
+            try:
+                health = await asyncio.wait_for(
+                    asyncio.to_thread(monitor.mortal_client.health, timeout=1.0), 2.0)
+                engine_ok = bool(health.ok and health.status == "ok")
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("HUD engine probe: %s", type(exc).__name__)
+            snap = await _push("monitor_reconnected")
+            return {"ok": True, "mortal_ok": engine_ok, "proxy_alive": bridge["proxy_alive"],
+                    "window_detected": bridge["game_window_detected"], "game_window": rt.hud_binding,
+                    "resync_requested": pending, "relay_restarted": False,
+                    "auto_next_resumed": False, "status": snap["monitor"], "snapshot": snap}
+
+    rt.refresh_hud = refresh_hud
+
+    async def watch_window():
+        retry_at, delay = 0.0, 1.0
+        while True:
+            await asyncio.sleep(1)
+            if rt.watcher_failed:
+                _try_start_watcher()
+            try:
+                await refresh_window()
+                faults.recovered("server.window_refresh")
+            except Exception as exc:
+                faults.record("server.window_refresh", exc)
+                continue
+            # Retry a fresh snapshot only. Never replay commands or cached events.
+            if not rt._hud_retry.is_set():
+                retry_at, delay = 0.0, 1.0
+            elif time.monotonic() >= retry_at:
+                try:
+                    await _push("state")
+                except Exception:
+                    # _push records the failure and keeps the single pending flag.
+                    retry_at = time.monotonic() + delay
+                    delay = min(30.0, delay * 2)
+
+    @app.get("/api/majsoul/bridge")
+    async def bridge_view():
+        return {"mounted": app.state.majsoul_bridge is rt.majsoul_bridge, **rt.hud_binding}
+
 
     @app.exception_handler(HTTPException)
     async def _http_error(_req: Request, exc: HTTPException) -> JSONResponse:
@@ -1487,30 +1723,37 @@ def create_consumer_app() -> FastAPI:
 
     @app.middleware("http")
     async def _count_requests(request: Request, call_next):  # type: ignore[no-untyped-def]
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") or request.url.path == "/state":
             rt.request_count += 1
         try:
             resp = await call_next(request)
         except Exception as exc:
             rt.request_error_count += 1
-            rt.request_errors.append({"ts_ms": int(time.time() * 1000), "path": request.url.path, "status": 500, "detail": str(exc)[:200]})
+            rt.request_errors.append({"ts_ms": int(time.time() * 1000), "path": request.url.path, "status": 500, "detail": type(exc).__name__})
             raise
-        if resp.status_code >= 400 and request.url.path.startswith("/api/"):
+        if request.url.path in ("/state", "/api/state", "/hud/", "/hud/index.html"):
+            resp.headers["Cache-Control"] = "no-store"
+        if resp.status_code >= 400 and (request.url.path.startswith("/api/") or request.url.path == "/state"):
             rt.request_error_count += 1
             rt.request_errors.append({"ts_ms": int(time.time() * 1000), "path": request.url.path, "status": resp.status_code})
         return resp
 
     async def _push(evt: str = "state") -> Dict[str, Any]:
         if rt._event_loop is None:
-            try:
-                rt._event_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                pass
+            rt._event_loop = asyncio.get_running_loop()
         rt.seq += 1
-        snap = rt.snapshot()
-        snap["event"] = evt
+        try:
+            snap = rt.snapshot()
+            snap["event"] = evt
+            await rt.event_bus.broadcast(evt, snap)
+        except Exception as exc:
+            rt._hud_retry.set()
+            faults.record("server.broadcast", exc)
+            raise
         rt.broadcast_count += 1
-        await rt.event_bus.broadcast(evt, snap)
+        rt._hud_retry.clear()
+        faults.recovered("server.broadcast")
+        faults.recovered("server.hud_push")
         return snap
 
     rt._push_fn = _push
@@ -1518,6 +1761,37 @@ def create_consumer_app() -> FastAPI:
     @app.on_event("startup")
     async def _bind_loop() -> None:
         rt._event_loop = asyncio.get_running_loop()
+        if desktop_pipe and sys.stdin is not None:
+            threading.Thread(
+                target=_watch_desktop_pipe,
+                args=(rt, sys.stdin.fileno(), _hud_shutdown, lambda: asyncio.create_task(_stop_for_desktop())),
+                name="hud-parent-control", daemon=True,
+            ).start()
+        try:
+            await refresh_window()
+            faults.recovered("server.window_refresh")
+        except Exception as exc:
+            faults.record("server.window_refresh", exc)
+        app.state.window_task = asyncio.create_task(watch_window())
+        app.state.resource_task = asyncio.create_task(resources.run())
+
+    @app.on_event("shutdown")
+    async def _unbind_bridge() -> None:
+        _hud_shutdown.set()
+        tasks = (app.state.window_task, app.state.resource_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        rt._event_loop = None
+        rt.ingest_live_hud(None)
+        app.state.majsoul_bridge = None
+        for stage, close in (("watcher", rt.monitor.stop_game_watcher),
+                             ("model", rt.monitor.mortal_client.shutdown),
+                             ("dependencies", dependencies.close)):
+            try:
+                await asyncio.to_thread(close)
+            except Exception as exc:
+                faults.record("server.shutdown_" + stage, exc)
 
     async def _broadcast_only(evt: str) -> None:
         await _push(evt)
@@ -1530,29 +1804,60 @@ def create_consumer_app() -> FastAPI:
         rt.reset_game(seed=next_seed)
         return await _push("autopilot_new_game")
 
+    # Never publish the private parent/child session key via HTTP or diagnostics.
+    hud_session = os.environ.pop("MT_HUD_SESSION", "").encode("ascii")
+    desktop_pipe = os.environ.pop("MT_HUD_CONTROL", "") == "stdin" and bool(hud_session)
+
+    @app.get("/api/monitor/identity")
+    async def monitor_identity(challenge: str):
+        import hmac
+        from fastapi.responses import PlainTextResponse
+        if not hud_session or len(challenge) != 32 or any(c not in "0123456789abcdef" for c in challenge):
+            raise HTTPException(403, "Invalid session")
+        proof = hmac.digest(hud_session, challenge.encode("ascii"), "sha256").hex()
+        return PlainTextResponse(proof, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/health")
     async def health() -> Dict[str, Any]:
-        m_st = rt.router.models["mortal"].status()  # type: ignore[attr-defined]
-        hud_dist = Path(os.environ.get("HUD_PANEL_DIST") or str(APP_ROOT / "dist-hud"))
+        try:
+            online = bool(rt.router.models["mortal"].status().available)
+            neural = rt.router.neural_status()
+            faults.recovered("server.model_status")
+            model_status_error = False
+        except Exception as exc:
+            faults.record("server.model_status", exc)
+            online, neural, model_status_error = False, {}, True
         return {
             "status": "ok",
             "product": "mahjongtech-consumer",
             "service": "riichi-consumer-app",
-            "version": os.environ.get("MAHJONGTECH_VERSION", "1.3.3"),
+            "version": hud_config.app_version(),
+            "resources": resources.snapshot(),
+            "fault_history": faults.snapshot(),
+            "settings_error": rt.monitor._config_error,
+            "preferences_read_failed": rt._prefs_read_failed,
+            "watcher_failed": rt.watcher_failed,
+            "hud_push_pending": rt._hud_retry.is_set(),
+            "preferences_write_failed": rt._prefs_write_failed,
             "pid": os.getpid(),
             "profile": rt.profile,
             "contract_version": CONTRACT_VERSION,
             "session_id": rt.session_id,
             "port": PORT,
             "relay_port": rt.majsoul_executor.state.proxy_port,
-            "hud_assets_ok": (hud_dist / "index.html").is_file(),
+            "monitor_port": MONITOR,
+            "model_port": hud_config.validate_endpoint(rt.monitor.config.mortal_url,
+                rt.monitor.config.mortal_timeout_sec, SERVICE)[1],
+            "hud_assets_ok": await asyncio.to_thread(hud_assets_ready, hud_dir),
             "execution_mode": rt.monitor.config.execution_mode,
             "estop": bool(getattr(rt.router.execution_guard, "is_stopped", False)),
             "loaded_release": rt.loaded_release.release_id if rt.loaded_release else None,
-            "mortal_konten_online": m_st.available,
-            "neural_status": rt.router.neural_status(),
+            "mortal_konten_online": online,
+            "model_status_error": model_status_error,
+            "neural_status": neural,
         }
 
+    @app.get("/state")
     @app.get("/api/state")
     async def get_state(request: Request, stream: bool = False):
         accept = (request.headers.get("accept") or "").lower()
@@ -1588,23 +1893,35 @@ def create_consumer_app() -> FastAPI:
         await asyncio.to_thread(rt.reset_game, rt.seed + 1, req.mode, req.seat, req.opponents)
         return await _push("reset")
 
+    async def _stop_control(reason, event, *, takeover):
+        failures = []
+        async def step(name, fn, *args, threaded=False, **kwargs):
+            try:
+                if threaded:
+                    await asyncio.to_thread(fn, *args, **kwargs)
+                else:
+                    fn(*args, **kwargs)
+                faults.recovered("server." + name)
+            except Exception as exc:
+                faults.record("server." + name, exc)
+                failures.append(name)
+
+        if takeover:
+            await step("revoke", rt.control.revoke, reason)
+        await step("stop", rt.autopilot.stop, reason)
+        await step("simulation", rt.monitor.set_execution_mode, "simulation", threaded=True, reason=reason)
+        if takeover:
+            await step("abort", rt.monitor.abort_auto_next, threaded=True, reason=reason,
+                       click_cancel=True, disable_config=True)
+        snapshot = await _push(event)
+        if failures:
+            raise HTTPException(503, detail={"message": "停止操作未全部完成", "failed": failures})
+        return snapshot
+
     @app.post("/api/control/takeover")
     async def control_takeover() -> Dict[str, Any]:
         """UI button: take control back from a script (the script's next call gets 409 control_lost)."""
-        rt.control.revoke("human_takeover")
-        try:
-            rt.autopilot.stop("human_takeover")
-        except Exception:
-            pass
-        try:
-            await asyncio.to_thread(rt.monitor.set_execution_mode, "simulation", reason="human_takeover")
-        except Exception:
-            pass
-        try:
-            await asyncio.to_thread(rt.monitor.abort_auto_next, reason="human_takeover", click_cancel=True, disable_config=True)
-        except Exception:
-            pass
-        return await _push("control")
+        return await _stop_control("human_takeover", "control", takeover=True)
 
     @app.post("/api/play/step")
     async def play_step(req: StepReq) -> Dict[str, Any]:
@@ -1620,6 +1937,8 @@ def create_consumer_app() -> FastAPI:
     @app.post("/api/strategy/preset")
     async def strat_preset(req: PresetReq) -> Dict[str, Any]:
         before = rt.capture_strategy_before()
+        previous = (rt.router.active_preset, rt.router.manual_weights,
+                    rt.router.active_model_code, rt.router.use_meta_controller)
         try:
             rt.router.set_preset(req.preset)
         except ValueError as exc:
@@ -1635,8 +1954,12 @@ def create_consumer_app() -> FastAPI:
         if m_strat and hasattr(rt, "monitor"):
             try:
                 rt.monitor.update_config({"strategy": m_strat})
-            except Exception:
-                pass
+                faults.recovered("server.strategy")
+            except Exception as exc:
+                (rt.router.active_preset, rt.router.manual_weights,
+                 rt.router.active_model_code, rt.router.use_meta_controller) = previous
+                faults.record("server.strategy", exc)
+                raise HTTPException(503, "策略同步失败，已保留原预设") from exc
         rt._recompute()
         rt.finish_strategy_delta(before, f"preset:{req.preset}")
         return await _push("strategy")
@@ -1667,7 +1990,7 @@ def create_consumer_app() -> FastAPI:
         try:
             rel = rt.hot_load_release(req.release_id)
             if rel is None:
-                raise HTTPException(status_code=404, detail="No AI Release Bundle found in D:\\AImajon\\AI-RELEASES")
+                raise HTTPException(status_code=404, detail="No AI Release Bundle found in the configured releases directory")
             return await _push("release_loaded")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1731,7 +2054,8 @@ def create_consumer_app() -> FastAPI:
         rt.autopilot.update_config(patch)
         if "script_id" in patch:
             rt.apply_script(str(patch["script_id"]))
-        rt._save_user_prefs()
+        if not rt._save_user_prefs():
+            raise HTTPException(503, "偏好设置仅在内存中生效，未写入磁盘")
         return await _push("autopilot_config")
 
     @app.get("/api/autopilot/status")
@@ -1763,43 +2087,85 @@ def create_consumer_app() -> FastAPI:
         if req:
             rt.autopilot.update_config(req.model_dump(exclude_none=True))
         rt.apply_script(rt.autopilot.config.script_id)
-        rt._save_user_prefs()
+        if not rt._save_user_prefs():
+            raise HTTPException(503, "偏好设置保存失败，未启动")
+        previous_mode = rt.monitor.config.execution_mode
         if rt.execution_backend == "majsoul":
             try:
                 await asyncio.to_thread(rt.monitor.set_execution_mode, "real", reason="autopilot_start")
-            except Exception:
-                pass
-        rt.autopilot.start(
-            get_turn_context=rt.autopilot_context,
-            execute_action=_ap_exec,
-            reset_next_game=_ap_reset,
-            broadcast_state=_broadcast_only,
-        )
+                faults.recovered("server.start_mode")
+            except Exception as exc:
+                faults.record("server.start_mode", exc)
+                raise HTTPException(503, "模式切换失败，未启动") from exc
+        try:
+            if rt.execution_backend == "majsoul":
+                if rt.autopilot.config.enabled:
+                    rt.autopilot.stop("实时模式禁止本地托管")
+            else:
+                rt.autopilot.start(
+                    get_turn_context=rt.autopilot_context,
+                    execute_action=_ap_exec,
+                    reset_next_game=_ap_reset,
+                    broadcast_state=_broadcast_only,
+                )
+            faults.recovered("server.start")
+        except Exception as exc:
+            faults.record("server.start", exc)
+            if rt.execution_backend == "majsoul" and previous_mode != "real":
+                try:
+                    await asyncio.to_thread(rt.monitor.set_execution_mode, previous_mode, reason="start_failed")
+                except Exception as rollback:
+                    faults.record("server.start_rollback", rollback)
+                    raise HTTPException(503, "启动失败，恢复原模式失败") from rollback
+            raise HTTPException(503, "自动操作启动失败") from exc
         return await _push("autopilot_start")
 
     @app.post("/api/autopilot/stop")
     async def ap_stop() -> Dict[str, Any]:
-        rt.autopilot.stop("用户手动关闭自动打牌")
-        try:
-            await asyncio.to_thread(rt.monitor.set_execution_mode, "simulation", reason="autopilot_stop")
-        except Exception:
-            pass
-        return await _push("autopilot_stop")
+        return await _stop_control("autopilot_stop", "autopilot_stop", takeover=False)
 
     @app.post("/api/autopilot/confirm")
     async def ap_confirm() -> Dict[str, Any]:
         rt.autopilot.approve_pending_confirmation()
         return await _push("autopilot_confirm")
 
+    guard_lock = asyncio.Lock()
+
+    async def _latch_stop(reason: str) -> None:
+        async with guard_lock:
+            rt.router.execution_guard.trigger_emergency_stop(reason)
+            try:
+                rt.autopilot.notify_emergency_stop(reason)
+                rt.control.revoke("emergency_stop")
+            finally:
+                try:
+                    await asyncio.to_thread(rt.monitor.emergency_stop)
+                finally:
+                    rt.majsoul_executor.interaction.clear_pending_input()
+
+    async def _stop_for_desktop() -> None:
+        try:
+            await _latch_stop("desktop_close")
+        finally:
+            # Let the local Uvicorn server run its shutdown hooks within the parent's deadline.
+            signal.raise_signal(signal.SIGINT)
+
     @app.post("/api/guard/stop")
     async def guard_stop() -> Dict[str, Any]:
-        rt.autopilot.notify_emergency_stop("consumer_kill_switch")
-        rt.router.execution_guard.trigger_emergency_stop("consumer_kill_switch")
+        await _latch_stop("consumer_kill_switch")
         return await _push("guard_stop")
 
     @app.post("/api/guard/clear")
-    async def guard_clear() -> Dict[str, Any]:
-        rt.router.execution_guard.clear_emergency_stop()
+    async def guard_clear(payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
+        if not isinstance(payload, dict) or payload.get("confirm") is not True:
+            raise HTTPException(409, "请先确认解除急停")
+        async with guard_lock:
+            if _hud_shutdown.is_set():
+                raise HTTPException(409, "后端正在关闭")
+            if rt.router.execution_guard.is_stopped:
+                if rt.autopilot.config.enabled or rt.monitor.config.execution_mode != "simulation":
+                    raise HTTPException(409, "自动操作尚未停止，请再次急停")
+                rt.router.execution_guard.clear_emergency_stop()
         return await _push("guard_clear")
 
     # --- Majsoul Bridge & Coordinate Execution Backend ---
@@ -1918,6 +2284,7 @@ def create_consumer_app() -> FastAPI:
         "watchdog_started": False,
     }
     _hud_lock = threading.Lock()
+    _hud_shutdown = threading.Event()
 
     def _ensure_hud_watchdog_running() -> None:
         with _hud_lock:
@@ -1928,12 +2295,16 @@ def create_consumer_app() -> FastAPI:
 
     def _spawn_floating_hud_sync(api_base: str) -> Dict[str, Any]:
         with _hud_lock:
+            if _hud_shutdown.is_set() or _floating_hud_proc["stopped_manually"]:
+                return {"ok": False, "stopped": True}
             proc = _floating_hud_proc.get("proc")
             if proc is not None and proc.poll() is None:
                 _floating_hud_proc["desired_running"] = True
                 _floating_hud_proc["stopped_manually"] = False
                 return {"ok": True, "already_running": True, "pid": proc.pid, "api_base": _floating_hud_proc.get("api_base")}
             script = APP_ROOT / "tools" / "floating_hud.py"
+            if not script.is_file():
+                raise FileNotFoundError("Floating HUD entry point unavailable")
             py_exe = Path(sys.executable)
             pyw = py_exe.with_name("pythonw.exe")
             exe = str(pyw if pyw.exists() else py_exe)
@@ -1949,19 +2320,23 @@ def create_consumer_app() -> FastAPI:
             _floating_hud_proc["desired_running"] = True
             _floating_hud_proc["stopped_manually"] = False
             res = {"ok": True, "started": True, "pid": p.pid, "api_base": api_base}
+        faults.recovered("server.floating_start")
         _ensure_hud_watchdog_running()
         return res
 
     def _hud_watchdog_loop() -> None:
         api_base = f"http://127.0.0.1:{PORT}"
         if str(rt.profile).strip().lower() != "test" and os.environ.get("RIICHI_AUTO_HUD", "0").strip() == "1":
-            time.sleep(1.0)
+            if _hud_shutdown.wait(1.0):
+                return
+            with _hud_lock:
+                if not _floating_hud_proc["stopped_manually"]:
+                    _floating_hud_proc["desired_running"] = True
             try:
                 _spawn_floating_hud_sync(api_base)
-            except Exception:
-                pass
-        while True:
-            time.sleep(0.5)
+            except Exception as exc:
+                faults.record("server.floating_start", exc)
+        while not _hud_shutdown.wait(0.5):
             need_revive = False
             target_base = api_base
             with _hud_lock:
@@ -1984,8 +2359,8 @@ def create_consumer_app() -> FastAPI:
             if need_revive:
                 try:
                     _spawn_floating_hud_sync(target_base)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("server.floating_start", exc)
 
     if str(rt.profile).strip().lower() != "test":
         _ensure_hud_watchdog_running()
@@ -2019,7 +2394,12 @@ def create_consumer_app() -> FastAPI:
             _floating_hud_proc["restart_count"] = 0
             _floating_hud_proc["desired_running"] = True
             _floating_hud_proc["stopped_manually"] = False
-        return await asyncio.to_thread(_spawn_floating_hud_sync, api_base)
+            _floating_hud_proc["api_base"] = api_base
+        try:
+            return await asyncio.to_thread(_spawn_floating_hud_sync, api_base)
+        except Exception as exc:
+            faults.record("server.floating_start", exc)
+            raise HTTPException(503, "独立悬浮窗启动失败") from exc
 
     @app.post("/api/floating-hud/stop")
     async def floating_hud_stop() -> Dict[str, Any]:
@@ -2027,21 +2407,28 @@ def create_consumer_app() -> FastAPI:
             _floating_hud_proc["desired_running"] = False
             _floating_hud_proc["stopped_manually"] = True
             proc = _floating_hud_proc.get("proc")
-        stopped = False
-        if proc is not None and proc.poll() is None:
+        def stop_owned():
+            if proc is None or proc.poll() is not None:
+                return False
             try:
                 proc.terminate()
                 proc.wait(timeout=3)
-                stopped = True
-            except Exception:
-                try:
+            except (OSError, subprocess.TimeoutExpired):
+                if proc.poll() is None:
                     proc.kill()
-                    stopped = True
-                except Exception:
-                    pass
+                    proc.wait(timeout=2)
+            return True
+
+        try:
+            stopped = await asyncio.to_thread(stop_owned)
+        except Exception as exc:
+            faults.record("server.floating_stop", exc)
+            raise HTTPException(503, "悬浮窗停止失败，保留进程状态") from exc
         with _hud_lock:
-            _floating_hud_proc["proc"] = None
-            _floating_hud_proc["pid"] = None
+            if _floating_hud_proc["proc"] is proc:
+                _floating_hud_proc["proc"] = None
+                _floating_hud_proc["pid"] = None
+        faults.recovered("server.floating_stop")
         return {"ok": True, "stopped": stopped}
 
     @app.get("/api/review/latest")
@@ -2066,24 +2453,30 @@ def create_consumer_app() -> FastAPI:
             force=True,
         )
 
-    @app.get("/api/deploy/status")
-    async def deploy_status() -> Dict[str, Any]:
-        def _probe(p: int) -> bool:
-            try:
-                with socket.create_connection(("127.0.0.1", p), timeout=0.4):
-                    return True
-            except OSError:
-                return False
+    def relay_endpoint():
+        with rt._lock:
+            st = rt.majsoul_executor.state
+            return st.proxy_host, st.proxy_port or PROXY
 
+    health_cache = StatusCache(lambda: rt.monitor.config.mortal_url, MONITOR, relay_endpoint)
+
+    @app.get("/api/deploy/status")
+    async def deploy_status(force: bool = False) -> Dict[str, Any]:
+        report = await asyncio.to_thread(health_cache.get, force)
+        ports = {"backend": PORT, "backend_alive": True}
+        for row in report["services"]:
+            key = {"relay": "proxy", "research": "monitor", "mortal": "mortal"}[row["name"]]
+            ports[f"{key}_{row['port']}"] = row["status"] == "running"
         ms = await asyncio.to_thread(rt.majsoul_status)
         hud_st = await floating_hud_status()
+        script = APP_ROOT / "scripts" / "deploy_consumer_env.py"
         return {
-            "ok": True,
-            "ports": {"proxy_7878": _probe(7878), "mortal_8790": _probe(8790), "backend": PORT, "backend_alive": _probe(PORT)},
+            "ok": True, "overall": report["overall"], "ports": ports,
+            "checked_at": report["checked_at"],
             "game_window_detected": bool(ms.get("game_window_detected")),
             "bridge_connected": bool((ms.get("majsoul_bridge") or {}).get("connected")),
             "floating_hud": hud_st,
-            "deploy_script": str(APP_ROOT / "scripts" / "deploy_consumer_env.py"),
+            "deploy_script": str(script) if script.is_file() else None,
         }
 
     app.include_router(build_router(rt, _push))
@@ -2091,8 +2484,9 @@ def create_consumer_app() -> FastAPI:
     app.include_router(build_monitor_router(rt, _push))
 
     # 本地服务控制面板：优先读取随包 dist-panel，可通过 CONTROL_PANEL_DIST 覆盖
-    from backend.control_panel import build_control_router
-    app.include_router(build_control_router())
+    from backend.control_panel import build_control_router, dependencies
+    dependencies.model_url = lambda: rt.monitor.config.mortal_url
+    app.include_router(build_control_router(health_cache))
     panel_dir = Path(os.environ.get("CONTROL_PANEL_DIST") or str(APP_ROOT / "dist-panel"))
     if panel_dir.exists():
         app.mount("/panel", StaticFiles(directory=str(panel_dir), html=True), name="control-panel")
@@ -2120,12 +2514,26 @@ def create_consumer_app() -> FastAPI:
     if UI_DIR.exists():
         app.mount("/", StaticFiles(directory=str(UI_DIR), html=True), name="consumer-ui")
 
-    if str(rt.profile).strip().lower() != "test":
+    rt.watcher_failed = False
+    watcher_retry_at = 0.0
+    watcher_delay = 1.0
+
+    def _try_start_watcher():
+        nonlocal watcher_retry_at, watcher_delay
+        if _hud_shutdown.is_set() or time.monotonic() < watcher_retry_at:
+            return
         try:
-            # P0-03: 首次启动、重启和重连均保持只读（simulation），绝不自动切到真实点击模式
             rt.monitor.start_game_watcher(interval_sec=1.5)
-        except Exception:
-            pass
+            rt.watcher_failed = False
+            faults.recovered("server.watcher_start")
+        except Exception as exc:
+            rt.watcher_failed = True
+            watcher_retry_at = time.monotonic() + watcher_delay
+            watcher_delay = min(60.0, watcher_delay * 2)
+            faults.record("server.watcher_start", exc)
+
+    if str(rt.profile).strip().lower() != "test":
+        _try_start_watcher()
 
     return app
 

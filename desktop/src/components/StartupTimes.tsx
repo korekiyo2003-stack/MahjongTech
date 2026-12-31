@@ -331,21 +331,22 @@ export function StartupTimes({ chain, status, settings, ids, now, onPort }: Prop
 function PortBar({ status, settings, busy, onPort }: { status: Status | null; settings: Settings; busy: boolean; onPort: (port: number) => void }) {
   const [text, setText] = useState(String(settings.port));
   useEffect(() => setText(String(settings.port)), [settings.port]);
-  const o = status?.owner;
-  const bad = !!o && !o.ours;
+  // Windows 可拒绝读取监听进程，缺少 owner 时仍以当前端口的实际绑定检查为准。
+  const port = status?.services.find((s) => s.id === "port" && s.port === settings.port);
+  const o = status?.owner?.port === settings.port ? status.owner : null;
+  const bad = o ? !o.ours : !!port && port.status !== "running";
+  const pending = !o && !port;
   const n = Number(text);
   const valid = Number.isInteger(n) && n >= 1024 && n <= 65535;
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line-soft bg-black/10 px-5 py-3 text-sm">
-      <span className={`size-2 shrink-0 rounded-full ${bad ? "bg-red-400" : "bg-emerald-400"}`} />
+      <span className={`size-2 shrink-0 rounded-full ${pending ? "bg-ink-3" : bad ? "bg-red-400" : "bg-emerald-400"}`} />
       <span className={`min-w-0 ${bad ? "text-red-300" : "text-ink-2"}`}>
-        {!status
-          ? "正在检查端口…"
-          : !o
-            ? `端口 ${settings.port} 空闲`
-            : o.ours
-              ? `端口 ${o.port} 由皮肤中继使用（pid ${o.pid}）`
-              : `端口 ${o.port} 被 ${o.name}（pid ${o.pid}）占用，启动时会自动换一个并保存`}
+        {!o
+          ? port?.message ? `端口 ${port.message}` : "正在检查端口…"
+          : o.ours
+            ? `端口 ${o.port} 由皮肤中继使用（pid ${o.pid}）`
+            : `端口 ${o.port} 被 ${o.name}（pid ${o.pid}）占用，启动时会自动换一个并保存`}
       </span>
       <form
         className="ml-auto flex items-center gap-2"

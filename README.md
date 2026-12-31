@@ -1,41 +1,45 @@
-# 麻将科技（MahjongTech）消费端 v1.3.3
+# 麻将科技（MahjongTech）消费端 v1.3.32
 
-面向完全 0 代码基础用户的免费立直麻将辅助套件（全皮肤替换、四人牌谱收录与 AI 复盘、战术统计、原生无边框可折叠拖拽悬浮窗 HUD）。
+面向零代码基础用户的免费立直麻将辅助套件：全皮肤替换、四人牌谱收录与 AI 复盘、战术统计、原生无边框透明可折叠拖拽悬浮窗 HUD（支持四人麻将与三人麻将实时推理）。
 
-> 普通用户 **无需下载源码，无需安装 Python / Node.js / CUDA / WSL / VS Code**，只需从右侧 [Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 下载 `mahjongtech-consumer-v1.3.3.zip`（解压后为 `麻将科技.exe`），直接双击运行即可。
+> 普通用户 **无需下载源码，无需安装 Python / Java / Node.js / CUDA / WSL**，只需下载 `mahjongtech-consumer-v1.3.32.zip`，解压后直接双击 `麻将科技.exe` 即可。
 
-## 一、普通用户 3 步上手（唯一入口：`麻将科技.exe`）
+## 一、零基础 4 步上手（唯一入口：`麻将科技.exe`）
 
-1. **下载安装**：前往本仓库 [Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 下载 `mahjongtech-consumer-v1.3.3.zip`（或 `mahjongtech-consumer-1.3.3.exe`），解压到非系统临时目录的普通文件夹，**直接双击 `麻将科技.exe`**。
-   - **国内免梯直连下载（整合压缩包）**：<https://edgeone.gh-proxy.org/https://github.com/korekiyo2003-stack/MahjongTech/releases/download/v1.3.3/mahjongtech-consumer-v1.3.3.zip>
-   - **系统要求**：Windows 10 / 11 64 位（x64），剩余磁盘空间 ≥ 500 MB，首次安装内置运行环境需联网（内置华为云 / 清华 / 阿里云国内镜像源，免代理直连）。
-2. **QQ 群开通登录**：加入用户群 `592911491`，在群内 `@群主养的猪 发送你自己的 5–12 位 QQ 号` 提交申请；等待群主审核通过后，打开软件输入该 QQ 号即可登录（提交后请等待审核，无需重复申请）。
+1. **下载安装**：前往 [Releases 最新版](https://github.com/korekiyo2003-stack/MahjongTech/releases/latest) 下载 `mahjongtech-consumer-v1.3.32.zip`（或直下 `mahjongtech-consumer-1.3.32.exe`），解压到普通文件夹后**直接双击 `麻将科技.exe`**。
+   - **国内免代理直连下载（整合压缩包）**：<https://edgeone.gh-proxy.org/https://github.com/korekiyo2003-stack/MahjongTech/releases/download/v1.3.32/mahjongtech-consumer-v1.3.32.zip>
+   - **系统要求**：Windows 10 / 11 64 位（x64），剩余磁盘空间 ≥ 500 MB（如需部署 Epsilon-Prism 建议预留 ≥ 1.5 GB）。内置华为云 / 清华 / 阿里云 / gh-proxy 国内镜像，免代理直连。
+2. **QQ 群开通登录**：加入用户群 `592911491`，在群内 `@群主养的猪 发送你自己的 5–12 位 QQ 号` 提交申请；审核通过后打开软件输入该 QQ 号即可登录（提交后耐心等待审核，无需重复申请）。
 3. **一键部署运行环境与开启牌谱收录**：
-   - 登录后进入左侧 **「环境管理中心」**，顶部 **「当前版本环境说明」小公告** 会按 **A 必装 / B 按需 / C 仅开发（消费端免装）** 列出本版本全部精确组件版本（Python `3.12.10`、mitmproxy `10.1.6`、ONNX Runtime `1.23.2`、NumPy `2.2.6`、FastAPI `0.166.0`、Uvicorn `0.56.0`、RiichiEnv `0.4.12` 等），支持单项下载与 **「一键下载安装缺失环境」**（约 56 MB，支持断点续传）。
-   - 也可以直接前往 **「研究分析 → 战术统计 / 牌谱复盘」**，点击顶部的 **「一键准备并开始收录」** 按钮：软件会自动检查并补齐所需运行环境、开启「收录已结束的四人牌谱」开关，并引导启动中继开始监听。
-   - 第一次点击 **「全部启动」** 且尚未选定游戏方式时，会弹出友好二选一引导（网页版免装证书 / 自动扫描 Steam 客户端 / 仅开中继与悬浮窗），不再报错拦路。
+   - 登录后进入左侧 **「环境管理中心」**，点击 **「一键下载安装缺失环境」**（Python `3.12.10` + 全部锁定依赖，支持断点续传与国内镜像）。
+   - 第一次点击 **「全部启动」** 时可在网页版（免装系统证书、免管理员权限）与 Steam 客户端之间一键选择。
+4. **一键部署免费 AI 模型（四人 & 三麻）**：
+   - 未下载模型时 HUD 默认使用内置规则效用引擎兜底；强烈建议进入左侧 **「免费模型」** 一键下载或部署：
+     - **Mortal-S42（4P）**：支持四人复盘与 HUD 本机 ONNX 推理（内置 `hf-mirror.com` 国内镜像）。
+     - **Epsilon-Prism v760（4P）**：点击 **「部署到 HUD」** 自动下载独立 JDK 21、引擎与权重（内置国内 `gh-proxy` 加速）。
+     - **Epsilon-Prism 3P u3-v413（3P 三麻）**：点击 **「部署到 HUD」** 自动复用已装 JDK 21，下载三麻引擎与权重并在 HUD 中切换使用。
 
-## 二、v1.3.3 核心修复与交互升级
+## 二、v1.3.32 核心修复与升级
 
-- **零基础零路径残留**：彻底清除开发者本机绝对路径（如 `D:\AImajon`），全部组件托管于 `%LOCALAPPDATA%\MahjongTech\Consumer`，兼容中文与空格路径。
-- **原生无边框透明可折叠拖拽悬浮窗（HUD）**：回归独立原生置顶透明悬浮窗，支持 1 窗 / 2 窗 / 3 窗切换、滑杆透明度、鼠标穿透，以及折叠为 `196×48` 迷你悬浮条后自由拖拽（同步修复 Tauri 2 远程 HUD 页面的 ACL 权限拦截，确保标题栏操作真实生效）。
-- **研究分析一键准备收录环境**：「战术统计」与「牌谱复盘」内置统一就绪状态条与 **「一键准备并开始收录」** 按钮，一处即可确认环境、开关、权限、中继监听与复盘模型状态。
-- **安全只读默认 & 精准进程管理**：首次启动、重连及恢复全部强制 `simulation` 只读安全模式（急停状态禁止通过模式切换 API 自动解除）；退出软件统一清理自有子进程，端口冲突时自动避让空闲端口，绝不误杀其他无关软件或 WSL。
-- **国内免梯 + 双备用线路 & 站内一键升级**：支持 **自动 / 国内一 / 备用二 / 海外** 秒级切换（`edgeone.gh-proxy.org`、`hk.gh-proxy.org`、`cdn.jsdmirror.com`、`Workers`），站内升级带 Setup 可视化全自动进度条。
+- **三麻 HUD 与国内加速镜像全打通**：补齐三人麻将 `Epsilon-Prism 3P u3-v413` 的消费端一键部署与实时推理桥接；为 Epsilon 4P/3P 权重、引擎 JAR 及 Temurin JDK 21 全部内置国内 `gh-proxy` 加速线路。
+- **手牌视觉防拒点强化**：修复低对比度皮肤、浅色字牌或宝牌反光瞬间 `hand_alignment` 偶发 `reference has no glyph` 导致切牌失败的问题，同时保持对暗背景/无牌缝区域的严格拦截。
+- **自动续局（AutoNext）日服边界修复**：新增日服加载界面（`ロビーにアクセス中... 100%` 等多语言加载页）识别等待态，不再误触未知画面恢复；新增意外退出确认弹窗（`ゲームを終了しますか？`）识别并仅安全点击「いいえ / 取消」关闭，绝不误点退出。
+- **纯净消费端体验与稳定性**：无本地神经网络模型时明确展示规则兜底提示而非误导文案；退出清理 `app/` 临时脚本目录增加 Windows 文件锁短暂重试，避免 `os error 32` 残留；补齐 `v1.3.32` 云端补丁与全部 4 条国内更新镜像校验。
 
-## 三、自主构建与私钥配置说明（仅自行二次编译需要）
+## 三、数据目录与安全说明
 
-普通用户直接下载官方签名的 `Releases` 即可，无需配置私钥；官方维护者在仓库 GitHub Actions Secrets 与本机独立凭证库保管签名与封包私钥，**公开源码仓库绝不包含任何明文私钥或运行态状态文件**。
+- 全部运行环境、模型、配置与牌谱独立托管在 `%LOCALAPPDATA%\MahjongTech\Consumer`（可在「安装位置」自由迁移），全面兼容中文与空格路径，不含任何开发者本机路径残留。
+- 悬浮窗首次启动、重连及异常恢复默认为只读 `simulation` 模式；所有官方补丁均执行 `MTSEAL1` ECDSA P-256 数字签名与 SHA-256 双重校验，升级失败 90 秒内自动回滚。
 
-如果你希望自行 Fork 并重新编译打包消费端与私有登录服务：
+## 四、开发者从源码验证
 
-1. 运行 `node cloud\deploy.mjs keys` 在本机用户目录生成你自己的签名密钥与封包密钥（受保护于 `%USERPROFILE%\.mahjongtech\login-service.json`，已被 `.gitignore` 忽略）。
-2. 如需启用 GitHub Actions 自动构建验证（模板位于 `.github/ci-verify.template.yml`，在网页端或获取 `workflow` 授权后放到 `.github/workflows/ci-verify.yml`），请在仓库 `Settings → Secrets and variables → Actions` 配置 `MT_PACK_SECRET` 与 `MT_SIGNING_PKCS8`。
-3. 本地执行 `.\desktop\build.ps1`：优先读取本机 `login-service.json`，缺失时自动回退环境变量 `MT_PACK_SECRET` / `MT_SIGNING_PKCS8`，并强制校验 `package.json == Cargo.toml == PE 文件版本 == MTSEAL1`。
+需要 Windows x64、Python 3.12 x64（含 `cryptography`）、Node.js 22+/24+、Rust stable (`x86_64-pc-windows-msvc`) 与 VS C++ Build Tools / Windows SDK：
 
-## 四、仓库结构（开发维护参考）
+```powershell
+.\desktop\build.ps1 -CheckOnly
+.\desktop\build.ps1 -Verify
+& $env:MAHJONGTECH_PYTHON -I -B -X utf8 tools/verify_local.py
+npm.cmd --prefix cloud test
+```
 
-- `desktop/`：Tauri 2 + React 19 + TypeScript 消费端源码（`src-tauri/src/hud_window.rs` 原生无边框 HUD、`env_center.rs` 七级检测与快照恢复、`capabilities/hud.json` 远程权限策略、`src/components/CaptureReadyBar.tsx` 研究分析一键准备条）。
-- `consumer-runtime/`：独立可移植悬浮窗后端与 `dist-hud/` 页面资源，已由 `tools/pack.py` 加密打包进 `app.bin`。
-- `cloud/`：Cloudflare Workers 账号审核、公告与三线签名镜像分发服务（`cloud\deploy.ps1`）。
-- `admin/`：发行方专用管理后端（严格隔离，不对普通用户开放）。
+`-Verify` 模式不需要发行私钥，会在临时目录使用一次性随机密钥封包并运行前端、HUD、封包与 Rust 全部测试。正式发行构建请由发行方运行 `.\desktop\build.ps1`。

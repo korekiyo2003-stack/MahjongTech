@@ -5,7 +5,7 @@ import { webcrypto as crypto, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { Miniflare, Response, convertV4MiniflareOptions } from "miniflare";
 
 const ec = { name: "ECDSA", namedCurve: "P-256" };
 const deskPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
@@ -14,10 +14,40 @@ const KEY = randomBytes(32).toString("hex");
 const GROUP = "TESTGROUP_0000000001", BOT = randomBytes(32).toString("hex");
 const ORIGIN = "http://127.0.0.1";
 const SRC = fileURLToPath(new URL("../src", import.meta.url));
+// 只在 Miniflare 内构造过期设备和旧版数据库，生产 Worker 无这些入口。
+const fixtures = `
+  import worker, { Board, Ledger } from "./worker.js";
+  export { Board, Ledger };
+  export default {
+    async fetch(request, env, ctx) {
+      const path = new URL(request.url).pathname;
+      if (path === "/fixtures/expired") {
+        const ledger = env.LEDGER.get(env.LEDGER.idFromName("main"));
+        await ledger.all("UPDATE devices SET last_seen=0 WHERE qq=?", await request.json());
+        return new Response("ok");
+      }
+      if (path === "/fixtures/history") {
+        const board = env.BOARD.get(env.BOARD.idFromName("main"));
+        const builds = await request.json();
+        await board.meta("builds", builds);
+        await board.meta("release", builds[0]);
+        await board.all("UPDATE parts SET at=0");
+        return new Response("ok");
+      }
+      return worker.fetch(request, env, ctx);
+    }
+  };
+`;
 const mf = new Miniflare(convertV4MiniflareOptions({
   modulesRoot: SRC,
-  modules: [["ESModule", "worker.js"], ["ESModule", "board.js"], ["ESModule", "mirror.js"], ["Text", "admin.html"]].map(([type, name]) => ({ type, path: join(SRC, name), contents: readFileSync(join(SRC, name), "utf8") })),
+  modules: [
+    { type: "ESModule", path: join(SRC, "fixtures.js"), contents: fixtures },
+    ...[["ESModule", "worker.js"], ["ESModule", "board.js"], ["ESModule", "mirror.js"], ["Text", "admin.html"]]
+      .map(([type, name]) => ({ type, path: join(SRC, name), contents: readFileSync(join(SRC, name), "utf8") })),
+  ],
   compatibilityDate: "2026-12-14",
+  // Board 的定时任务可能在测试中启动，禁止请求真实新闻源。
+  outboundService: () => new Response("", { status: 503 }),
   durableObjects: { LEDGER: { className: "Ledger", useSQLite: true }, BOARD: { className: "Board", useSQLite: true } },
   bindings: {
     DESK_KEY: Buffer.from(await crypto.subtle.exportKey("raw", deskPair.publicKey)).toString("base64"),
@@ -159,6 +189,26 @@ test("设备数满了新电脑进不来，清空后可以；旧电脑不受影�
   assert.equal((await admin("rules", { devices: 0, min: "" })).devices, 0);
   for (let i = 0; i < 5; i++) assert.equal((await login("80001")).status, "ok");
   assert.equal((await admin("rules", { devices: -1, min: "" })).status, 400);
+});
+
+test("超过 30 天的旧设备重新登录也要占用名额", async () => {
+  const qq = "80002", old = device(), current = device(), rules = (await admin("list")).rules;
+  await admin("add", { text: qq });
+  await admin("rules", { devices: 1, min: "" });
+  try {
+    assert.equal((await login(qq, old)).status, "ok");
+    assert.equal((await post("/fixtures/expired", qq)).status, 200);
+    const count = async () => (await admin("list")).users.find(u => u.qq === qq).devices;
+    assert.equal(await count(), 0);
+    assert.equal((await login(qq, current)).status, "ok");
+    assert.equal((await login(qq, old)).status, "devices");
+    assert.equal(await count(), 1);
+    assert.equal((await post("/fixtures/expired", qq)).status, 200);
+    assert.equal((await login(qq, old)).status, "ok");
+    assert.equal(await count(), 1);
+  } finally {
+    await admin("rules", rules);
+  }
 });
 
 const digest = async b => Buffer.from(await crypto.subtle.digest("SHA-256", b)).toString("hex");
@@ -346,4 +396,54 @@ test("镜像签名票据：PBKDF2 隐藏 QQ 号、可还原 packKey、board 带�
   assert.ok(Array.isArray(b.routes?.cn_a) && b.routes.cn_a.length >= 2);
   assert.ok(Array.isArray(b.routes?.cn_b) && b.routes.cn_b.length >= 2);
   assert.equal((await admin("mirror-sync")).skipped, true);
+});
+
+test("发布核对所选 SHA 与全部分片，安装前按随机数确认发放或撤回", async () => {
+  const a = await build("7.0.1"), { version, sha256 } = a.info;
+  const change = () => admin("part", { sha: sha256, n: 0, data: Buffer.alloc(a.file.length).toString("base64") });
+  const publish = () => admin("build-publish", { version, sha256, must: true });
+  assert.equal((await admin("build-add", a.info)).ok, true);
+  assert.equal((await admin("build-publish", { version, sha256: "0".repeat(64) })).error, "same");
+  await change();
+  assert.equal((await publish()).error, "parts");
+  assert.equal((await admin("list")).rules.min, "");
+  await a.put(0);
+  assert.equal((await publish()).ok, true);
+  await change();
+  const data = await mf.dispatchFetch(ORIGIN + "/v1/app/" + sha256);
+  assert.ok(a.file.equals(Buffer.from(await data.arrayBuffer())), "发布后分片不能被覆盖");
+  const check = async () => {
+    const nonce = device();
+    const r = await mf.dispatchFetch(ORIGIN + "/v1/board?check=" + nonce);
+    assert.equal(r.headers.get("Cache-Control"), "no-store");
+    const { body, signature } = await r.json();
+    assert.ok(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pair.publicKey, Buffer.from(signature, "hex"), Buffer.from(body)));
+    const reply = JSON.parse(body);
+    assert.deepEqual([reply.kind, reply.check], ["release", nonce]);
+    return reply.release;
+  };
+  assert.equal((await mf.dispatchFetch(ORIGIN + "/v1/board?check=bad")).status, 400);
+  assert.equal((await check()).sha256, sha256);
+  assert.equal((await admin("build-stop")).ok, true);
+  assert.equal(await check(), null);
+  assert.equal((await admin("build-drop", { version })).ok, true);
+  assert.equal((await admin("build-add", (await build(version)).info)).error, "same");
+});
+
+test("重新发放最老的补丁时保留其文件，历史清理只淘汰非当前版本", async () => {
+  const builds = [];
+  for (let i = 1; i <= 7; i++) builds.push(await build("8.0." + i));
+  const history = builds.map(({ info }, i) => ({ ...info, at: i + 1, uploaded: i + 1 })).reverse();
+  assert.equal((await post("/fixtures/history", history)).status, 200);
+  const { info, file } = builds[0];
+  assert.equal((await admin("build-publish", { version: info.version, sha256: info.sha256 })).ok, true);
+  const current = (await admin("board")).builds;
+  assert.equal(current.filter(b => b.state === "past").length, 5);
+  assert.equal(current.find(b => b.state === "live").version, info.version);
+  const download = await mf.dispatchFetch(ORIGIN + "/v1/app/" + info.sha256);
+  assert.ok(file.equals(Buffer.from(await download.arrayBuffer())));
+  assert.equal((await mf.dispatchFetch(ORIGIN + "/v1/app/" + builds[1].info.sha256)).status, 404);
+  assert.equal((await admin("build-add", (await build(builds[1].info.version)).info)).error, "same");
+  assert.equal((await admin("build-stop")).ok, true);
+  assert.equal((await admin("board")).builds.length, 5);
 });

@@ -3,7 +3,6 @@ fn main() {
     let list = "../desktop/src-tauri/src/login_hosts.txt";
     println!("cargo:rerun-if-changed={list}");
     println!("cargo:rerun-if-env-changed=MT_TEST_URL");
-    println!("cargo:rerun-if-env-changed=MT_PYTHON");
     let hosts = std::fs::read_to_string(list).expect("读不到 login_hosts.txt");
     let mut urls: Vec<String> = hosts.split_whitespace().map(|h| format!("\"https://{h}/*\"")).collect();
     if let Ok(u) = std::env::var("MT_TEST_URL") {

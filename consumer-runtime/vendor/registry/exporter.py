@@ -1,7 +1,7 @@
 """Lab-to-Consumer Immutable AI Release Bundle Exporter & Loader (Model Delivery Contract).
 
 Packages lab-trained neural checkpoints + evolved strategy profiles + calibration/arena metrics
-into a self-contained, SHA256-verified directory under D:\\AImajon\\AI-RELEASES\\<release_id>\\.
+into a self-contained, SHA256-verified directory under AI-RELEASES\\<release_id>\\.
 
 This strictly separates:
   - RIICHI-LAB / RIICHI-RESEARCH-STUDIO (training, evolution, experiments, publishing)

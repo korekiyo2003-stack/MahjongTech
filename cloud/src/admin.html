@@ -984,7 +984,7 @@ function packRow(b, live) {
     const [must, mustBox] = tick("必须更新", false), back = live && later(b.version, live.version) < 0;
     mustBox.title = "勾上后，比这个旧的版本要先更新才能登录；正在使用的最多 10 分钟内退到登录页";
     const go = confirmButton(b.state === "draft" ? "确认发放" : "重新发放", line === "desk" ? "确定发放开发端" : "确定发给所有用户", async () => {
-      await call("build-publish", { app: line, version: b.version, must: line === "consumer" && must.checked });
+      await call("build-publish", { app: line, version: b.version, sha256: b.sha256, must: line === "consumer" && must.checked });
       say(LINES[line].name + " " + b.version + " 已发放。" + (back ? "已经装了更新版本的人不会退回来" : "自动更新的会在后台下好，手动更新的会看到提示")); await load(); await loadBoard();
     });
     go.className = b.state === "draft" ? "main" : "";
@@ -1002,7 +1002,7 @@ function uploadForm() {
   const send = el("button", { type: "button", className: "main", textContent: "上传" }), row = el("div", { className: "two" }, send, el("span", { className: "dim", textContent: "上传后先存着，确认发放才会发出去" }));
   row.style.cssText = "display:flex;gap:12px;align-items:center;margin-top:12px";
   let got = null;
-  const take = v => { got = v; title.textContent = L.name + " " + v.version; hint.textContent = mb(v.bytes) + "，签名格式正确"; if (!notes.value) notes.value = v.notes || (lineOf(k).builds.find(b => b.version === v.version)?.notes ?? ""); };
+  const take = v => { got = v; title.textContent = L.name + " " + v.version; hint.textContent = mb(v.bytes) + " · SHA-256 " + v.sha256.slice(0, 16); if (!notes.value) notes.value = v.notes || (lineOf(k).builds.find(b => b.version === v.version)?.notes ?? ""); };
   const open = f => f && run(null, async () => { got = null; title.textContent = "正在检查"; hint.textContent = f.name; try { take(await readApp(f, k)); } catch (e) { title.textContent = ask1; hint.textContent = ask2; throw e; } });
   file.onchange = () => { open(file.files[0]); file.value = ""; };
   drop.onclick = () => file.click(); drop.onkeydown = e => { if (e.key === "Enter") file.click(); };
@@ -1011,12 +1011,12 @@ function uploadForm() {
   drop.addEventListener("drop", e => open(e.dataTransfer.files[0]));
   send.onclick = () => run(send, async () => {
     if (!got) throw new Error("请先选程序文件。");
-    const { version, sha256, inner, seal, bytes } = got, n = Math.ceil(bytes / PIECE);
+    const { version, sha256, inner, seal, bytes, piece } = got, n = Math.ceil(bytes / PIECE);
     if (lineOf(k).builds.some(b => b.version === version && b.at && b.sha256 !== sha256)) throw new Error(REASON.same);
     packing = true; meter.hidden = false; fill.style.width = "0";
     try {
       for (let i = 0; i < n; i++) {
-        const data = await got.piece(i);
+        const data = await piece(i);
         // 断一下网不用从头来，每块最多试三次
         for (let t = 0; ; t++) { try { await call("part", { sha: sha256, n: i, data }); break; } catch (e) { if (t === 2) throw e; await new Promise(r => setTimeout(r, 1500)); } }
         fill.style.width = (i + 1) / n * 100 + "%";
@@ -1040,8 +1040,13 @@ async function findBuilds() {
   const v = lineOf(k), news = local[k].filter(b => (!v.builds.length || later(b.version, v.builds[0].version) >= 0) && !v.builds.some(x => x.sha256 === b.sha256 || (x.version === b.version && x.at)));
   box.replaceChildren(...news.slice(0, 3).map(b => {
     const use = el("button", { type: "button", textContent: "选这个" });
-    use.onclick = () => uploadForm.take({ ...b, piece: n => ask("piece", { app: k, version: b.version, n }) });
-    return el("div", { className: "found" }, el("span", {}, el("b", { textContent: v.builds.some(x => x.version === b.version) ? "本机的 " + b.version + " 和已上传的内容不同" : "本机有还没上传的 " + b.version }), el("div", { className: "dim", textContent: stamp(b.at) + " 打包，" + mb(b.bytes) })), use);
+    if (!b.pieceByDigest && local[k].some(x => x.version === b.version && x.sha256 !== b.sha256)) {
+      use.disabled = true;
+      use.textContent = "同版本有多个包，请手动选文件";
+    }
+    use.onclick = () => uploadForm.take({ ...b, piece: n => ask("piece", { app: k, version: b.version, sha256: b.sha256, n }) });
+    const summary = [b.source, stamp(b.at), mb(b.bytes), "SHA-256 " + b.sha256.slice(0, 16)].filter(Boolean).join(" · ");
+    return el("div", { className: "found" }, el("span", {}, el("b", { textContent: v.builds.some(x => x.version === b.version) ? "本机的 " + b.version + " 和已上传的内容不同" : "本机有还没上传的 " + b.version }), el("div", { className: "dim", textContent: summary })), use);
   }));
 }
 if (native) ask("about").then(v => { $("mine").textContent = "管理后端 " + v; }).catch(() => {});

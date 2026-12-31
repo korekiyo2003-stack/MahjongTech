@@ -11,7 +11,7 @@ use std::{
 
 pub const EXE: &str = "Jantama_MahjongSoul.exe";
 pub const SITES: [&str; 3] = ["https://game.maj-soul.com/1/", "https://game.mahjongsoul.com/", "https://mahjongsoul.game.yo-star.com/"];
-const STEAM_IDS: [&str; 2] = ["1329410", "2717220"];
+const STEAM_IDS: [&str; 3] = ["1329410", "2717220", "2739990"];
 const PUBLISHER: &str = "創魂網絡科技(香港)有限公司";
 
 /// Steam 的 vdf / acf 文件：按顺序取出所有引号里的内容。
@@ -38,6 +38,52 @@ struct Found {
     exe: PathBuf,
     steam: Option<(PathBuf, &'static str)>,
 }
+fn steam_path(lib:&Path,id:&str)->Option<PathBuf>{
+    if !STEAM_IDS.contains(&id) {return None}
+    let card=quoted(&lib.join(format!(r"steamapps\appmanifest_{id}.acf")));
+    if after(&card,"appid").next()!=Some(id){return None}
+    let dir=after(&card,"installdir").next()?;
+    if dir.is_empty() || dir=="." || dir==".." || dir.contains(['/', '\\', ':']) {return None}
+    Some(lib.join(r"steamapps\common").join(dir).join(EXE))
+}
+
+fn route_for(id:&str,op:&str,found:bool,busy:bool)->Res<bool>{
+    if !STEAM_IDS.contains(&id){return Err("无法识别的 Steam 区服".into())}
+    match (op,found) {
+        ("install",false)=>Ok(false),
+        ("launch",true) if busy=>Err("请先正常退出正在运行的雀魂，避免中断对局。".into()),
+        ("launch",true)=>Ok(true),
+        _=>Err("客户端状态已改变，请重新扫描。".into())
+    }
+}
+
+pub fn steam_client(op:&str,id:Option<&str>)->Res<Value>{
+    let found=discover();
+    let select=|id:&str| found.iter().find(|f|f.steam.as_ref().is_some_and(|(_,i)|*i==id));
+    if op=="scan" {
+        let current=super::settings::get();
+        return Ok(json!(STEAM_IDS.iter().map(|id|{
+            let f=select(id);
+            let path=f.map(|v|v.exe.to_string_lossy().into_owned());
+            let active=!current.web && f.is_some_and(|v|same(&v.exe,Path::new(&current.game)));
+            json!({"id":id,"path":path,"active":active})
+        }).collect::<Vec<_>>()));
+    }
+    let id=id.ok_or("请选择区服")?;
+    let f=select(id);
+    let launch=route_for(id,op,f.is_some(),op=="launch" && running().is_some())?;
+    if let Some(client)=f {
+        let path=client.exe.to_string_lossy().into_owned();
+        check(&path)?;
+        let old=super::settings::get();
+        super::settings::patch(json!({"game":path,"web":false}))?;
+        if let Err(e)=os::steam_uri(id,launch){
+            super::settings::patch(json!({"game":old.game,"web":old.web}))?;
+            return Err(e)
+        }
+    } else { os::steam_uri(id,launch)?; }
+    Ok(json!({"launch":launch}))
+}
 fn discover() -> Vec<Found> {
     let mut out: Vec<Found> = Vec::new();
     let mut add = |exe: PathBuf, steam| {
@@ -54,10 +100,8 @@ fn discover() -> Vec<Found> {
         let words = quoted(&steam.join(r"steamapps\libraryfolders.vdf"));
         for lib in std::iter::once(steam.clone()).chain(after(&words, "path").map(PathBuf::from)) {
             for id in STEAM_IDS {
-                let card = quoted(&lib.join(format!(r"steamapps\appmanifest_{id}.acf")));
-                let dir = after(&card, "installdir").next().map(PathBuf::from);
-                if let Some(dir) = dir {
-                    add(lib.join(r"steamapps\common").join(dir).join(EXE), Some((steam.join("steam.exe"), id)));
+                if let Some(exe)=steam_path(&lib,id) {
+                    add(exe, Some((steam.join("steam.exe"), id)));
                 }
             }
         }
@@ -134,7 +178,15 @@ pub fn check(path: &str) -> Res<()> {
     match signer(p).as_deref() {
         Some(PUBLISHER) => Ok(()),
         Some(other) => Err(format!("签名不是雀魂的发行方（{other}），没有使用")),
-        None => Err("文件没有有效的数字签名，没有使用".into()),
+        None => {
+            // Steam 日服（2717220）官方客户端本身不带 Authenticode 签名：
+            // 仅在确认为 Steam libraryfolders.vdf + appmanifest_<id>.acf 记录下的官方安装目录时放行。
+            if discover().into_iter().any(|f| f.steam.is_some() && same(&f.exe, p)) {
+                Ok(())
+            } else {
+                Err("文件没有有效的数字签名，没有使用".into())
+            }
+        }
     }
 }
 
@@ -226,8 +278,14 @@ pub fn close_old_web(keep: &str) -> Res<bool> {
     }
     Err("上次打开的网页版窗口还开着，用的是旧端口。请把它关掉，再点一次启动".into())
 }
-/// 用单独的浏览器窗口打开网页版：只有这个窗口走中继，也只有它认本机证书。
+fn official_site(site: &str) -> Res<&'static str> {
+    SITES.iter().copied().find(|candidate| *candidate == site)
+        .ok_or_else(|| "请在「游戏与地址」选择官方服务器".to_string())
+}
+
+/// 使用固定的官方站点，不直接将用户配置中的字符串传给浏览器。
 pub fn launch_web(site: &str, port: u16, pin: &str) -> Res<()> {
+    let site = official_site(site)?;
     let exe = browser().ok_or("没有找到 Edge 或 Chrome，请先装一个")?;
     let now = format!("{port} {pin}");
     close_old_web(&now)?;
@@ -312,6 +370,34 @@ fn signer(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn official_games_only() {
+        for url in SITES {
+            assert_eq!(official_site(url).unwrap(), url);
+        }
+        for value in ["", "http://game.mahjongsoul.com/", "https://game.mahjongsoul.com.example.org/",
+            "https://game.mahjongsoul.com/?redirect=elsewhere", "not-a-url"] {
+            assert!(official_site(value).is_err());
+        }
+    }
+    #[test]
+    fn steam_selection() {
+        let lib=std::env::temp_dir().join(format!("区服 test-{}",std::process::id()));
+        for id in STEAM_IDS {
+            let file=lib.join(format!(r"steamapps\appmanifest_{id}.acf"));
+            for dir in ["../bad","D:\\bad",".."] {
+                os::write(&file,format!(r#""appid" "{id}" "installdir" "{dir}""#).as_bytes()).unwrap();
+                assert!(steam_path(&lib,id).is_none());
+            }
+            os::write(&file,format!(r#""appid" "{id}" "installdir" "Mahjong {id}""#).as_bytes()).unwrap();
+            assert_eq!(steam_path(&lib,id).unwrap(),lib.join(r"steamapps\common").join(format!("Mahjong {id}")).join(EXE));
+            assert!(route_for(id,"launch",true,false).unwrap());
+            assert!(!route_for(id,"install",false,false).unwrap());
+            assert!(route_for(id,"launch",false,false).is_err());
+            assert!(route_for(id,"launch",true,true).is_err());
+        }
+        assert!(route_for("123","launch",true,false).is_err());
+    }
     #[test]
     fn finds_and_checks() {
         let d = std::env::temp_dir().join(format!("mt-game-{}", std::process::id()));

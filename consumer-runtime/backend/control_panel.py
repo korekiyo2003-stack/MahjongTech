@@ -1,4 +1,4 @@
-"""本地服务控制面板 API（挂在 8780 的 consumer app 上）。
+"""本地服务控制面板 API（挂在当前消费端服务上）。
 
   GET  /api/services/status            {"services": [...], "overall", "checked_at"}
   POST /api/services/{name}/start      name = mortal | research | relay，返回操作后的全部状态
@@ -7,12 +7,13 @@
   POST /api/mode  {"mode": "human"}    把中继重启成只加载皮肤；"auto" 返回 403
   GET  /api/logs/{service}             SSE，data = {"ts","service","level","message"}
 
-状态检查由消费端自管理模块完成，只做字段映射：
-healthy → running，degraded → error，down → stopped。
+状态来自三个服务各自的健康接口。可选脚本仅提供进程信息。
 
 自动模式和拟人参数（/api/prefs）不在这里提供，见 AUTO_REFUSED。
 """
 from __future__ import annotations
+
+from backend.service_health import faults
 
 import asyncio
 import json
@@ -27,7 +28,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import psutil
-import urllib.request
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -48,16 +48,17 @@ SERVICE_PY = RELAY_PROJECT / "relay.py"
 
 def _silent_venv_py() -> Path:
     return VENV_PY
-SIDECAR_PS1 = _DATA_HOME / "mortal_sidecar.ps1"
-REPLAY = _DATA_HOME / "replays" / "demo_hanchan_seed42.jsonl"
+
 RELAY_OUT = LOGS / "relay.log"
 RELAY_ERR = LOGS / "relay.log"
 DATA_DIR = _DATA_HOME / "relay"
 UNITY_NOTICE = "Unity 客户端模式，使用只读安全提示模式"
 
-BY_PORT = {8790: "mortal", 8795: "research", 7878: "relay"}
-NAMES = list(BY_PORT.values())
-STATUS_MAP = {"healthy": "running", "degraded": "error", "down": "stopped"}
+from backend.hud_config import CFG, SERVICE, MONITOR, PROXY, MORTAL_URL
+from backend.managed_services import ManagedServices, ServiceError
+from backend.service_health import StatusCache
+
+NAMES = ("mortal", "research", "relay")
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 DETACH = NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
@@ -68,7 +69,7 @@ AUTO_REFUSED = (
 )
 
 LOG_SOURCES: Dict[str, List[tuple]] = {
-    "mortal": [(LOGS / "mortal_sidecar.log", "INFO")],  # mortal_sidecar.ps1 启动的才写这个文件
+    "mortal": [(LOGS / "mortal_sidecar.log", "INFO")],
     "research": [(LOGS / "local_research_service.log", "INFO"),
                  (LOGS / "local_research_service.stderr.log", "ERROR")],
     "relay": [(CORE / "mhm.log", "INFO"), (RELAY_ERR, "ERROR")],
@@ -80,133 +81,21 @@ class PanelError(Exception):
     pass
 
 
-# ---------------------------------------------------------------- 状态：调用 Test-LocalServices.ps1
-class StatusCache:
-    """脚本一次要 1~2 秒。按需调用，TTL 内复用结果，并发请求共用一次调用。
-    过期但不超过 STALE 的结果先直接返回，同时在后台刷新，轮询方不再等脚本；
-    force=True（启停之后）仍然同步跑一次拿最新状态。"""
-
-    TTL = 4.0
-    STALE = 15.0
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.bg_lock = threading.Lock()
-        self.refreshing = False
-        self.report: Optional[Dict[str, Any]] = None
-        self.at = 0.0
-
-    def get(self, force: bool = False) -> Dict[str, Any]:
-        if not force:
-            rep, age = self.report, time.time() - self.at
-            if rep is not None and age <= self.TTL:
-                return rep
-            if rep is not None and age <= self.STALE:
-                self._refresh_async()
-                return rep
-        with self.lock:
-            if force or self.report is None or time.time() - self.at > self.TTL:
-                self.report = self._run()
-                self.at = time.time()
-            return self.report
-
-    def _refresh_async(self) -> None:
-        with self.bg_lock:
-            if self.refreshing:
-                return
-            self.refreshing = True
-
-        def work() -> None:
-            try:
-                with self.lock:
-                    if time.time() - self.at > self.TTL:
-                        self.report = self._run()
-                        self.at = time.time()
-            except Exception:  # 下次同步调用会把错误抛给调用方
-                pass
-            finally:
-                self.refreshing = False
-
-        threading.Thread(target=work, name="status-refresh", daemon=True).start()
-
-    @staticmethod
-    def _run() -> Dict[str, Any]:
-        cmd = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-               f"& '{STATUS_SCRIPT}' -Compress -HttpTimeoutSec 2")
-        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
-                           capture_output=True, timeout=30, creationflags=NO_WINDOW)
-        # 退出码 1/2 只表示 degraded/unhealthy，报告照样在 stdout 里
-        out = r.stdout.decode("utf-8", "replace").strip()
-        start = out.find("{")
-        if start < 0:
-            raise PanelError("状态脚本没有输出 JSON：" + r.stderr.decode("utf-8", "replace").strip()[-300:])
-        return json.loads(out[start:])
-
-
-status_cache = StatusCache()
-
-
-def _probe_relay_health_7878(timeout: float = 0.6) -> Optional[Dict[str, Any]]:
-    """探测 127.0.0.1:7878 健康接口，同时兼容开发端 1728729701-relay 与消费端 mahjongtech-relay。"""
+def _metadata(rows):
+    """Optional legacy listener details cannot override HTTP readiness."""
+    if not STATUS_SCRIPT.is_file():
+        return rows
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open("http://127.0.0.1:7878/api/health", timeout=timeout) as r:
-            if getattr(r, "status", 0) != 200:
-                return None
-            body = json.loads(r.read().decode("utf-8", "replace"))
-            if isinstance(body, dict) and body.get("ok") and body.get("service") in (
-                "mahjongtech-relay",
-                "1728729701-relay",
-            ):
-                return body
-    except Exception:
-        return None
-    return None
-
-
-def _to_service(s: Dict[str, Any]) -> Dict[str, Any]:
-    name = BY_PORT.get(int(s.get("port") or 0), str(s.get("name")))
-    listener = s.get("listener") or {}
-    status = STATUS_MAP.get(s.get("status"), "error")
-    item: Dict[str, Any] = {
-        "name": name,
-        "port": s.get("port"),
-        "status": status,
-        "pid": listener.get("pid"),
-        "started_at": listener.get("started_at"),
-        "latency_ms": (s.get("http") or {}).get("latency_ms"),
-    }
-    if name == "relay" and status != "running":
-        probe = _probe_relay_health_7878()
-        if probe is not None:
-            hooks = probe.get("hooks") or []
-            status = "running"
-            item["status"] = "running"
-            item["mode"] = "auto" if "ExecBridge" in hooks else "human"
-            if probe.get("service") == "mahjongtech-relay":
-                item["message"] = "消费端皮肤中继 (7878) 运行中，已自动复用"
-            else:
-                item.pop("message", None)
-            if not item.get("pid"):
-                try:
-                    for c in psutil.net_connections(kind="tcp"):
-                        if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == 7878 and c.pid:
-                            item["pid"] = c.pid
-                            break
-                except Exception:
-                    pass
-            return item
-    if name == "relay" and s.get("mode"):
-        item["mode"] = "human" if s["mode"] == "skins_only" else "auto"
-    if status == "error":
-        http = s.get("http") or {}
-        if http.get("error") or http.get("status_code"):
-            item["message"] = f"健康接口异常：{http.get('error') or 'HTTP ' + str(http.get('status_code'))}"
-        elif name == "relay":
-            item["message"] = "进程在，但日志里还没看到 mitmdump 启动"
-        else:
-            item["message"] = "端口在监听，但健康检查没通过"
-    return item
+        proc = subprocess.run(["powershell", "-NoProfile", "-File", str(STATUS_SCRIPT),
+                               "-Compress", "-HttpTimeoutSec", "2"],
+                              capture_output=True, timeout=5, creationflags=NO_WINDOW)
+        raw = proc.stdout.decode("utf-8-sig", "replace")
+        report = json.loads(raw[raw.index("{"):])
+        listeners = {int(s["port"]): s.get("listener") or {} for s in report["services"]}
+        return [dict(row, **{key: listeners.get(row["port"], {}).get(key)
+                             for key in ("pid", "started_at")}) for row in rows]
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.SubprocessError):
+        return rows
 
 
 def _inspect_playwright_session(data_dir: Path = DATA_DIR) -> Dict[str, Any]:
@@ -263,8 +152,8 @@ def execution_channel_payload(
                     detected_executor = cmd[cmd.index("--executor") + 1]
                 else:
                     detected_executor = "dry_run"
-    except Exception:
-        pass
+    except Exception as exc:
+        faults.record("panel.channel_lookup", exc)
 
     if detected_target == "playwright" or (detected_target == "auto" and pw.get("reusable")):
         channel_type = "cdp"
@@ -297,22 +186,13 @@ def execution_channel_payload(
     }
 
 
-def services_payload(force: bool = False) -> Dict[str, Any]:
-    rep = status_cache.get(force)
-    svcs = [_to_service(s) for s in rep.get("services", [])]
-    overall = rep.get("overall")
-    if svcs and all(x.get("status") == "running" for x in svcs):
-        overall = "healthy"
-    return {
-        "services": svcs,
-        "overall": overall,
-        "checked_at": rep.get("timestamp"),
-        "execution_channel": execution_channel_payload(),
-    }
+status_cache = StatusCache(MORTAL_URL, MONITOR, lambda: PROXY)
 
 
-def _service(name: str, force: bool = False) -> Dict[str, Any]:
-    return next(s for s in services_payload(force)["services"] if s["name"] == name)
+def services_payload(force=False, cache=status_cache):
+    report = cache.get(force)
+    return {**report, "services": _metadata(report["services"]),
+            "execution_channel": execution_channel_payload()}
 
 
 # ---------------------------------------------------------------- 进程
@@ -332,8 +212,8 @@ def _service_py_procs(local_research: bool) -> List[psutil.Process]:
             if ("--local-research" in cmd) != local_research:
                 continue
             if local_research:
-                mp = cmd[cmd.index("--monitor-port") + 1] if "--monitor-port" in cmd[:-1] else "8795"
-                if mp != "8795":
+                mp = cmd[cmd.index("--monitor-port") + 1] if "--monitor-port" in cmd[:-1] else str(MONITOR)
+                if mp != str(MONITOR):
                     continue  # 其他端口上的测试实例不归面板管
             found.append(p)
         except psutil.Error:
@@ -375,56 +255,23 @@ def _spawn(args: List[str], out: Path, err: Path, truncate: bool = False) -> sub
             return subprocess.Popen(args, creationflags=NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP, **kw)
 
 
-def _http_ok(url: str, key: Optional[str] = None) -> bool:
-    import urllib.request
-    try:
-        with urllib.request.urlopen(url, timeout=1.5) as r:
-            body = json.loads(r.read())
-            return bool(body.get(key)) if key else body.get("status") == "ok"
-    except Exception:
-        return False
-
-
-def _sidecar(action: str, timeout: int) -> None:
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SIDECAR_PS1),
-                        "-Action", action], capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
-    if r.returncode != 0:
-        lines = (r.stderr or r.stdout).decode("utf-8", "replace").strip().splitlines()
-        raise PanelError(f"mortal_sidecar.ps1 {action} 失败：" + (lines[-1] if lines else f"exit {r.returncode}"))
+dependencies = ManagedServices(_DATA_HOME, SERVICE, CFG.get("dependencies", {}))
 
 
 def start_mortal() -> None:
-    if not _http_ok("http://127.0.0.1:8790/health"):
-        _sidecar("start", 120)
+    dependencies.start("mortal")
 
 
 def stop_mortal() -> None:
-    _sidecar("stop", 60)
+    dependencies.stop("mortal")
 
 
 def start_research() -> None:
-    if _http_ok("http://127.0.0.1:8795/api/health", "service_running"):
-        return
-    if _service_py_procs(local_research=True):
-        raise PanelError("研究服务进程还在但健康检查不通，先停止再启动")
-    args = [str(_silent_venv_py()), str(SERVICE_PY), "--local-research", "--mode", "Replay", "--strategy", "mortal_raw",
-            "--executor", "simulator", "--monitor-port", "8795"]
-    if REPLAY.exists():
-        args += ["--replay", str(REPLAY)]
-    p = _spawn(args, LOGS / "local_research_service.stdout.log", LOGS / "local_research_service.stderr.log")
-    (LOGS / "local_research_service.pid").write_text(str(p.pid), encoding="ascii")
-    for _ in range(40):
-        time.sleep(0.5)
-        if p.poll() is not None:
-            raise PanelError(f"研究服务启动后退出（exit {p.returncode}），见 local_research_service.stderr.log")
-        if _http_ok("http://127.0.0.1:8795/api/health", "service_running"):
-            return
-    raise PanelError("研究服务 20 秒内没有就绪")
+    dependencies.start("research")
 
 
 def stop_research() -> None:
-    _kill_tree(_service_py_procs(local_research=True))
-    (LOGS / "local_research_service.pid").unlink(missing_ok=True)
+    dependencies.stop("research")
 
 
 import threading as _threading
@@ -613,7 +460,7 @@ def _male_ids() -> frozenset:
     return _male_cache["ids"]
 
 
-def skins_payload() -> Dict[str, Any]:
+def skins_payload(cache=status_cache) -> Dict[str, Any]:
     text = MHMP_YAML.read_text(encoding="utf-8")
     flags = {}
     for key in SKIN_FLAGS:
@@ -632,7 +479,7 @@ def skins_payload() -> Dict[str, Any]:
         "male_count": len(male),
         "star_total": len(stars),
         "star_female": sum(1 for c in stars if int(c) not in male),
-        "relay_running": _service("relay")["status"] != "stopped",
+        "relay_running": next(row for row in cache.get()["services"] if row["name"] == "relay")["status"] == "running",
     }
 
 
@@ -652,7 +499,11 @@ def set_skin_flags(req: SkinsReq) -> None:
     os.replace(tmp, MHMP_YAML)
 
 
-def build_control_router() -> APIRouter:
+def build_control_router(cache=status_cache) -> APIRouter:
+
+    def _service(name, force=False):
+        return next(row for row in cache.get(force)["services"] if row["name"] == name)
+
     r = APIRouter(prefix="/api", tags=["control-panel"])
 
     def _check(name: str) -> None:
@@ -664,14 +515,14 @@ def build_control_router() -> APIRouter:
         with _locks[name]:
             try:
                 ACTIONS[(name, action)]()
-            except PanelError as e:
+            except (PanelError, ServiceError) as e:
                 raise HTTPException(500, str(e))
-        return services_payload(force=True)
+        return services_payload(force=True, cache=cache)
 
     @r.get("/services/status")
-    def services_status() -> Dict[str, Any]:
+    def services_status(force: bool = False) -> Dict[str, Any]:
         try:
-            return services_payload()
+            return services_payload(force, cache)
         except Exception as e:
             raise HTTPException(500, f"状态检查失败：{e}")
 
@@ -693,7 +544,7 @@ def build_control_router() -> APIRouter:
     @r.get("/mode")
     def get_mode() -> Dict[str, Any]:
         relay = _service("relay")
-        return {"mode": relay.get("mode", "human"), "relay_running": relay["status"] != "stopped"}
+        return {"mode": relay.get("mode", "human"), "relay_running": relay["status"] == "running"}
 
     @r.post("/mode", dependencies=LOCAL_ONLY)
     def set_mode(req: ModeReq) -> Dict[str, Any]:
@@ -709,12 +560,12 @@ def build_control_router() -> APIRouter:
                 except PanelError as e:
                     raise HTTPException(500, str(e))
         relay = _service("relay", force=True)
-        return {"mode": relay.get("mode", "human"), "relay_running": relay["status"] != "stopped"}
+        return {"mode": relay.get("mode", "human"), "relay_running": relay["status"] == "running"}
 
     @r.get("/skins")
     def get_skins() -> Dict[str, Any]:
         try:
-            return skins_payload()
+            return skins_payload(cache)
         except Exception as e:
             raise HTTPException(500, f"读取皮肤开关失败：{e}")
 
@@ -725,7 +576,7 @@ def build_control_router() -> APIRouter:
                 set_skin_flags(req)
             except Exception as e:
                 raise HTTPException(500, f"写入 mhmp.yaml 失败：{e}")
-        return skins_payload()
+        return skins_payload(cache)
 
     @r.get("/logs/{service}")
     async def logs(service: str, request: Request, backlog: int = 200) -> StreamingResponse:

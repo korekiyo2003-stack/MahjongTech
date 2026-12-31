@@ -4,6 +4,7 @@
     python icons.py 预览.png  只拼一张预览图
 素材在 tools/art（鹦鹉是群主给的表情图，雀魂表情版权归游戏方）。换角色就换素材，再改下面 APPS。
 """
+import os
 import base64
 import io
 import re
@@ -16,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-CONSOLE = Path(r"D:\AImajon\riichi-app")
+CONSOLE = Path(os.environ.get("MAHJONGTECH_CONSOLE_ROOT") or ROOT.parent / "riichi-app").resolve()
 DOTS = {"ok": "#34d399", "partial": "#fbbf24", "down": "#7c809a", "busy": "#818cf8"}
 # 素材、底色上下、头像取景（中心 x、y、边长，按原图像素算）、小尺寸取景
 APPS = {
@@ -102,6 +103,8 @@ if __name__ == "__main__":
                 for j, s in enumerate((32, 16)):
                     p = draw(app, s, k); sheet.paste(p, (660 + i * 44, r * 270 + 90 + j * 44), p)
         sheet.save(sys.argv[1]); raise SystemExit
+    if not all((CONSOLE / d).is_dir() for d in ("public", "src-tauri", "studio")):
+        raise SystemExit("请将 MAHJONGTECH_CONSOLE_ROOT 指向控制台源码。未修改图标。")
     tauri("consumer", ROOT / "desktop/src-tauri/icons")
     draw("consumer", 256).save(ROOT / "desktop/src/icon.png", optimize=True)
     tauri("console", CONSOLE / "src-tauri/icons")

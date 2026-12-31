@@ -1,4 +1,4 @@
-// 环境管理中心：环境总览、当前版本环境说明小公告、L0~L4 逐项红绿检测、单项/一键下载部署、自修复、快照回滚与全绿启动验证。
+// 环境管理中心：环境总览、当前版本环境说明小公告、L0~L4 逐项红绿检测、单项/一键下载部署、自修复、桌面设置恢复与全绿启动验证。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, on } from "../api";
 import type { EnvCenterItem, EnvCenterScan, RuntimeState } from "../types";
@@ -48,7 +48,7 @@ const BADGE_META: Record<EnvCenterItem["status"], { label: string; cls: string }
   ok: { label: "通过", cls: "bg-emerald-500/15 text-emerald-300 ring-emerald-400/30" },
   error: { label: "异常", cls: "bg-red-500/15 text-red-300 ring-red-400/35" },
   warn: { label: "警告", cls: "bg-amber-500/15 text-amber-200 ring-amber-400/35" },
-  skip: { label: "无需", cls: "bg-raised text-ink-4 ring-line" },
+  skip: { label: "未检测", cls: "bg-raised text-ink-4 ring-line" },
   working: { label: "处理中", cls: "bg-accent/15 text-accent-soft ring-accent/35" },
 };
 
@@ -71,64 +71,110 @@ export function EnvCenter({
 }) {
   const [scan, setScan] = useState<EnvCenterScan | null>(null);
   const [busy, setBusy] = useState("");
+  const [repairError,setRepairError] = useState("");
+  const [hud, setHud] = useState<EnvCenterScan["hud_state"] | null>(null);
   const [filter, setFilter] = useState<"all" | "error" | "base" | "ai" | "service">("all");
   const [noticeOpen, setNoticeOpen] = useState(true);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [launchFeedback, setLaunchFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const latestScanId = useRef(0);
+  // A delayed quick scan must never release a newer scan's busy state.
+  const requestId = useRef(0);
+  const deepPending = useRef(false);
+  const deepScanStatus = useRef<string | undefined>(undefined);
+  const performingAction = useRef(false);
 
   const acceptScan = useCallback((next: EnvCenterScan) => {
     // P1-02: 按单调递增 scan_id 接收最新批次，旧任务迟到绝不覆盖新结果
-    if (next.scan_id < latestScanId.current) return;
+    if (next.scan_id < latestScanId.current) return false;
     latestScanId.current = next.scan_id;
+    deepScanStatus.current = next.deep ? next.summary.runtime_states?.join(",") : undefined;
     setScan(next);
+    setHud(next.hud_state);
+    return true;
   }, []);
 
   const doScan = useCallback(
     async (deep = false, showToast = false) => {
+      if (deepPending.current) return;
+      const request = ++requestId.current;
+      deepPending.current = deep;
       setBusy(deep ? "deep_scan" : "scan");
       try {
         const res = await api.envCenterScan(deep);
-        acceptScan(res);
+        if (request !== requestId.current || !acceptScan(res)) return;
         if (showToast) {
+          onSync();
           const { error_count, required_ok, required_total } = res.summary;
-          if (error_count === 0 && required_ok === required_total) {
+          if (res.summary.python_diagnosis) {
+            onToast(res.summary.python_diagnosis.message, "error");
+          } else if (res.summary.ready_to_launch && error_count === 0 && required_ok === required_total) {
             onToast(`检测完成（用时 ${res.elapsed_ms} ms）：${required_ok}/${required_total} 项必装环境全部绿色通过`, "info");
           } else {
-            onToast(`本次检测发现 ${error_count} 项异常，请点击「一键维修异常环境」或逐项安装`, "error");
+            const pending = res.items.filter((item) => item.required && item.status !== "ok");
+            onToast(pending.length ? `仍需处理 ${pending.map((item) => item.name).join("、")}，请查看各项详情` : "检测尚未全部通过，请查看逐项结果", "error");
           }
         }
       } catch (e) {
-        onToast(String(e));
+        if (request === requestId.current) onToast(String(e));
       } finally {
-        setBusy("");
+        if (request === requestId.current) {
+          deepPending.current = false;
+          setBusy("");
+        }
       }
     },
-    [acceptScan, onToast],
+    [acceptScan, onToast, onSync],
   );
 
+  const runtimeStatus = runtime.parts.map((part) => part.state).join(",");
   useEffect(() => {
-    void doScan(false, false);
+    // Updating the top-level runtime state after a deep scan must not erase
+    // its import diagnostics by immediately launching a shallow scan.
+    if (!runtime.running && !performingAction.current && deepScanStatus.current !== runtimeStatus) {
+      void doScan(false, false);
+    }
     return on<EnvCenterScan>("env-center", acceptScan);
-  }, [doScan, acceptScan]);
+  }, [doScan, acceptScan, runtime.running, runtimeStatus]);
+
+  useEffect(() => on<EnvCenterScan["hud_state"]>("hud-state", setHud), []);
 
   const runAction = async (op: string, target?: string, okMsg?: string) => {
+    if (performingAction.current || deepPending.current) return;
+    ++requestId.current;
+    performingAction.current = true;
+    setRepairError("");
     setBusy(`${op}:${target ?? ""}`);
     setLaunchFeedback(null);
     try {
       const res = await api.envCenterAction(op, target);
       if (res && typeof (res as EnvCenterScan).scan_id === "number") {
-        acceptScan(res);
+        if (!acceptScan(res)) return;
         onSync();
-        if (okMsg) onToast(okMsg, "info");
+        const single = (op === "install_one" || op === "reinstall_one") && target !== "uncert";
+        const item = res.items.find((entry) => entry.id === target);
+        if ((op === "install_missing" || op === "repair_all") && res.summary.python_diagnosis) {
+          onToast(res.summary.python_diagnosis.message, "error");
+        } else if ((op === "install_missing" || op === "repair_all") && !res.summary.ready_to_launch) {
+          const missing = res.items.filter((item) => item.required && item.status !== "ok");
+          onToast(missing.length ? `仍需处理 ${missing.map((item) => item.name).join("、")}，请查看各项详情` : "请重新检测后再启动", "error");
+        } else if (single && item?.status !== "ok") {
+          onToast(item?.detail || "尚未确认该组件可用，请重新检测", "error");
+          if (target === "game") onGame();
+        } else if (okMsg) {
+          onToast(okMsg, "info");
+        }
       } else {
         const anyRes = res as unknown as { path?: string };
         if (anyRes?.path) onToast(`诊断报告已导出（已脱敏）：${anyRes.path}`, "info");
       }
     } catch (e) {
-      onToast(String(e));
-      void doScan(false, false);
+      setRepairError(String(e));
+      onToast(String(e),"error");
+      if (target === "game") onGame();
+      else await doScan(false, false);
     } finally {
+      performingAction.current = false;
       setBusy("");
     }
   };
@@ -138,10 +184,9 @@ export function EnvCenter({
     if (item.action === "uncert") return void runAction("install_one", "uncert", "已移除本机证书并停止中继");
     if (item.action === "open_models") return onModels();
     if (item.action === "fix_game") {
-      return void runAction("install_one", "game", "已自动定位雀魂客户端").catch(() => onGame());
+      return void runAction("install_one", "game", "已自动定位雀魂客户端");
     }
     if (item.action === "fix_port") return void runAction("install_one", "ports", "已自动切换到空闲端口");
-    if (item.action === "repair_folder") return void runAction("install_one", "system", "目录权限已检查并修复");
     if (item.action === "install_python") return void runAction("install_one", "python", "Python 3.12.10 沙盒已安装并校验通过");
     if (item.action === "reinstall_python") return void runAction("reinstall_one", "python", "Python 3.12.10 沙盒已重新部署");
     if (item.action === "install_relay") return void runAction("install_one", "relay", "皮肤中继组件已安装通过");
@@ -165,6 +210,10 @@ export function EnvCenter({
   };
 
   const handleLaunchVerify = async () => {
+    if (performingAction.current || deepPending.current) return;
+    ++requestId.current;
+    performingAction.current = true;
+    setRepairError("");
     setBusy("launch");
     setLaunchFeedback(null);
     try {
@@ -178,6 +227,7 @@ export function EnvCenter({
       setLaunchFeedback({ ok: false, message: msg });
       onToast(msg);
     } finally {
+      performingAction.current = false;
       setBusy("");
     }
   };
@@ -185,7 +235,13 @@ export function EnvCenter({
   const working = locked || runtime.running || !!busy;
   const pct = runtime.total ? Math.min(100, (runtime.done / runtime.total) * 100) : 0;
   const summary = scan?.summary;
+  const diagnosis = summary?.python_diagnosis;
   const items = scan?.items ?? [];
+  const mode = hud?.estop ? "已紧急停止"
+    : hud?.execution_mode === "real" ? "实际执行模式（可自动操作）"
+    : hud?.execution_mode === "simulation" ? "模拟模式（仅提示）"
+    : "操作模式未确认";
+  const runtimeMissing = items.some((it) => ["python", "relay", "review", "hud", "scripts"].includes(it.id) && it.status === "error");
   const shownItems = items.filter((it) => {
     if (filter === "all") return true;
     if (filter === "error") return it.status === "error" || it.status === "warn";
@@ -211,12 +267,12 @@ export function EnvCenter({
                 >
                   {summary.ready_to_launch
                     ? `全部必装通过 (${summary.required_ok}/${summary.required_total}) · 可以启动`
-                    : `必装通过 ${summary.required_ok}/${summary.required_total} · ${summary.error_count} 项异常`}
+                    : `必装通过 ${summary.required_ok}/${summary.required_total} · ${summary.error_count ? summary.error_count + " 项异常" : "仍有待确认项"}`}
                 </span>
               )}
               {summary && (
-                <span className="rounded-full bg-inset px-2.5 py-0.5 text-[11.5px] text-ink-3 ring-1 ring-line-soft">
-                  {summary.mode_label}
+                <span className={`rounded-full bg-inset px-2.5 py-0.5 text-[11.5px] ring-1 ring-line-soft ${hud?.execution_mode === "real" && !hud.estop ? "text-amber-300" : "text-ink-3"}`}>
+                  {mode}
                 </span>
               )}
             </div>
@@ -225,10 +281,26 @@ export function EnvCenter({
                 ? `当前软件 v${scan.app_version} · 最近检测 ${formatTime(scan.checked_ms)}（耗时 ${scan.elapsed_ms} ms） · 悬浮窗端口 ${summary?.hud_port} · 中继端口 ${summary?.relay_port}`
                 : "正在检测本机运行环境、版本兼容性与服务状态…"}
             </p>
-            {summary && summary.root_causes.length > 0 && (
-              <p className="mt-2 rounded-lg border-l-2 border-red-400 bg-red-400/10 px-3 py-1.5 text-xs text-red-200">
-                共同根因定位：检测到上游基础组件（{summary.root_causes.join("、")}）缺失或损坏，点击「一键下载安装缺失环境」即可一次性解锁全部依赖项。
+            {summary?.external_python && (
+              <p className="mt-1 text-xs text-emerald-300">已复用本机 Python 3.12 x64，所需依赖已通过验证。</p>
+            )}
+            {summary && summary.download_bytes > 0 && (
+              <p className="mt-1 text-xs text-ink-2">
+                如选择独立沙盒，需下载 {formatSize(summary.download_bytes)}，安装至少需要 {Math.ceil(summary.install_bytes / 1048576)} MiB 可用空间。
               </p>
+            )}
+            {diagnosis && !runtime.running && (
+              <div className="mt-2 rounded-lg border-l-2 border-red-400 bg-red-400/10 px-3 py-2 text-xs leading-5 text-red-200" data-testid="python-diagnosis">
+                <p>{diagnosis.message}请点「一键维修异常环境」，自动修复独立环境，无需修改系统 Python 或 PATH。</p>
+                {diagnosis.missing.length > 0 && (
+                  <details className="mt-1" open={diagnosis.missing.length <= 4}>
+                    <summary className="cursor-pointer">查看 {diagnosis.missing.length} 项缺失或版本不匹配的依赖</summary>
+                    <ul className="selectable mt-1 max-h-44 list-disc overflow-y-auto break-all pl-5 font-mono">
+                      {diagnosis.missing.map((spec) => <li key={spec}>{spec}</li>)}
+                    </ul>
+                  </details>
+                )}
+              </div>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -242,22 +314,25 @@ export function EnvCenter({
                   {busy === "deep_scan" || busy === "scan" ? <Spinner /> : <IconRefresh />}
                   一键检测全部环境
                 </button>
-                <button
-                  className={`${btn.base} ${summary?.ready_to_launch ? btn.secondary : btn.primary}`}
-                  disabled={working}
-                  onClick={() => void runAction("install_missing", undefined, "缺失环境已下载部署并校验通过")}
-                >
-                  {busy.startsWith("install_missing") && <Spinner />}
-                  一键下载安装缺失环境
-                </button>
+                {runtimeMissing && (
+                  <button
+                    className={`${btn.base} ${btn.primary}`}
+                    disabled={working}
+                    onClick={() => void runAction("install_missing", undefined, "运行环境已通过检测")}
+                  >
+                    {busy.startsWith("install_missing") && <Spinner />}
+                    {summary?.download_bytes ? "一键下载安装缺失环境" : "补齐运行环境"}
+                  </button>
+                )}
                 <button
                   className={`${btn.base} ${btn.secondary}`}
                   disabled={working}
-                  onClick={() => void runAction("repair_all", undefined, "异常环境已完成自修复并重新检测")}
+                  onClick={() => void runAction("repair_all", undefined, "必需环境复检通过，请检查下方可选项")}
                 >
                   {busy.startsWith("repair_all") && <Spinner />}
                   一键维修异常环境
                 </button>
+                {repairError && <div role="alert" className="basis-full whitespace-pre-wrap break-words text-sm text-red-400">{repairError}<button className={btn.base} disabled={working} onClick={()=>void runAction("repair_all",undefined,"已重新检测")}>重试修复</button></div>}
                 <button
                   className={`${btn.base} ${summary?.ready_to_launch ? "bg-emerald-500/85 text-white hover:bg-emerald-500 shadow-[0_8px_24px_-8px_rgba(16,185,129,0.7)]" : btn.secondary}`}
                   disabled={working}
@@ -352,7 +427,9 @@ export function EnvCenter({
                             </td>
                             <td className="py-2 pr-3 text-[11px] text-ink-4">{row.source}</td>
                             <td className="py-2 text-right whitespace-nowrap">
-                              {row.action === "none" ? (
+                              {row.action.startsWith("install_") && scan.items.some((it) => it.id === row.action.slice(8) && (it.status === "ok" || it.status === "skip")) ? (
+                                <span className="text-[11px] text-emerald-300">无需安装</span>
+                              ) : row.action === "none" ? (
                                 <span className="text-[11px] text-ink-4">消费端无需安装</span>
                               ) : (
                                 <button
@@ -416,8 +493,10 @@ export function EnvCenter({
             const meta = BADGE_META[it.status];
             const isOpen = !!expanded[it.id];
             const needsInstall = it.status === "error" || it.status === "warn";
+            const checkOnly = summary?.external_python && it.action.startsWith("reinstall_");
             const actionLabel =
-              it.action === "open_models"
+              checkOnly ? "重测"
+              : it.action === "open_models"
                 ? "去下载模型"
                 : it.action === "install_cert"
                   ? "安装证书"
@@ -427,9 +506,7 @@ export function EnvCenter({
                     ? "自动换端口"
                     : it.action === "fix_game"
                       ? "自动查找"
-                      : it.action === "repair_folder"
-                        ? "修复权限"
-                        : it.action === "check"
+                      : it.action === "check"
                           ? "重测"
                           : needsInstall
                             ? "下载安装 / 修复"
@@ -451,7 +528,7 @@ export function EnvCenter({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold text-ink">{it.name}</span>
-                      <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${meta.cls}`}>{meta.label}</span>
+                      <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${meta.cls}`}>{it.status === "skip" && !it.required && ["cert", "game"].includes(it.id) ? "无需" : meta.label}</span>
                       <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10.5px] text-ink-4">{it.level}</span>
                       {it.required && <span className="text-[11px] text-ink-4">必装</span>}
                       {it.blocked_by && (
@@ -473,7 +550,7 @@ export function EnvCenter({
                       type="button"
                       className={`${btn.base} ${needsInstall ? btn.primary : btn.secondary} !px-3 !py-1.5 !text-xs`}
                       disabled={working}
-                      onClick={() => handleItemAction(it)}
+                      onClick={() => checkOnly ? void doScan(true, true) : handleItemAction(it)}
                     >
                       {actionLabel}
                     </button>
@@ -498,7 +575,7 @@ export function EnvCenter({
         </div>
       </section>
 
-      {/* 4. 硬件概览 + 稳定环境快照回滚 + 脱敏诊断报告 */}
+      {/* 4. 硬件概览 + 桌面设置备份 + 脱敏诊断报告 */}
       {scan && (
         <div className="grid gap-4 lg:grid-cols-2">
           <section className="card-edge rounded-2xl p-5">
@@ -540,15 +617,15 @@ export function EnvCenter({
 
           <section className="card-edge rounded-2xl p-5">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-sm font-semibold text-ink">稳定环境快照与诊断报告</h3>
+              <h3 className="text-sm font-semibold text-ink">桌面设置备份与诊断报告</h3>
               <div className="ml-auto flex gap-1.5">
                 <button
                   type="button"
                   className={`${btn.base} ${btn.secondary} !px-2.5 !py-1 !text-xs`}
                   disabled={working}
-                  onClick={() => void runAction("save_snapshot", "手动保存稳定环境", "已保存当前稳定环境快照")}
+                  onClick={() => void runAction("save_snapshot", "手动保存桌面设置", "已备份当前桌面设置")}
                 >
-                  保存快照
+                  备份设置
                 </button>
                 <button
                   type="button"
@@ -560,9 +637,10 @@ export function EnvCenter({
                 </button>
               </div>
             </div>
+            <p className="mt-2 text-xs leading-5 text-ink-3">恢复会覆盖当前桌面设置。应用、Python 和依赖包的版本保持不变。</p>
             {scan.snapshots.length === 0 ? (
               <p className="mt-3 text-xs leading-5 text-ink-4">
-                暂无快照。全部环境绿色通过后会自动记录稳定快照，也可以点击右上角「保存快照」，后续升级异常时可一键恢复。
+                暂无备份。可手动备份当前设置，安装、维修或启动验证成功后也会自动备份。
               </p>
             ) : (
               <ul className="mt-3 space-y-2">
@@ -574,10 +652,10 @@ export function EnvCenter({
                     <button
                       type="button"
                       disabled={working}
-                      onClick={() => void runAction("restore_snapshot", sn.id, "已按稳定快照恢复环境并重新检测")}
+                      onClick={() => void runAction("restore_snapshot", sn.id, "已恢复桌面设置并核对保存结果")}
                       className="rounded bg-raised px-2 py-0.5 text-[11px] text-ink hover:bg-accent/20"
                     >
-                      恢复
+                      恢复设置
                     </button>
                   </li>
                 ))}

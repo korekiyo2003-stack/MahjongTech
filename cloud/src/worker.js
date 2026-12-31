@@ -140,12 +140,13 @@ export class Ledger extends DurableObject {
     const rules = this.rules();
     if (rules.min && (!version || below(version, rules.min))) return "outdated";
     const seen = this.one("SELECT last_seen FROM devices WHERE qq=? AND device=?", qq, device);
-    if (!seen) {
-      if (rules.devices && this.one("SELECT count(*) AS n FROM devices WHERE qq=? AND last_seen>?", qq, now - 30 * DAY).n >= rules.devices) {
+    const cutoff = now - 30 * DAY;
+    if (!seen || seen.last_seen <= cutoff) {
+      if (rules.devices && this.one("SELECT count(*) AS n FROM devices WHERE qq=? AND last_seen>?", qq, cutoff).n >= rules.devices) {
         this.note("devices", qq, "设备数已满，新电脑没有放行");
         return "devices";
       }
-      this.sql.exec("INSERT INTO devices VALUES(?,?,?,?,?,?)", qq, device, now, now, place, version);
+      this.sql.exec("INSERT INTO devices VALUES(?,?,?,?,?,?) ON CONFLICT(qq,device) DO UPDATE SET last_seen=excluded.last_seen, place=excluded.place, version=excluded.version", qq, device, now, now, place, version);
       this.sql.exec("DELETE FROM devices WHERE qq=? AND device NOT IN (SELECT device FROM devices WHERE qq=? ORDER BY last_seen DESC LIMIT 50)", qq, qq);
       this.note("login", qq, place);
     } else if (now - seen.last_seen > 3 * MIN) {
@@ -178,8 +179,8 @@ export class Ledger extends DurableObject {
       now,
       users: this.all(
         "SELECT u.qq, u.note, u.enabled, u.created, u.last_login AS lastLogin, count(d.device) AS devices, " +
-        "coalesce(sum(d.last_seen > ?), 0) AS online FROM users u LEFT JOIN devices d ON d.qq=u.qq GROUP BY u.qq ORDER BY u.created DESC, u.qq",
-        now - ONLINE),
+        "coalesce(sum(d.last_seen > ?), 0) AS online FROM users u LEFT JOIN devices d ON d.qq=u.qq AND d.last_seen>? GROUP BY u.qq ORDER BY u.created DESC, u.qq",
+        now - ONLINE, now - 30 * DAY),
       refused: this.all("SELECT qq, tries, last, place FROM refused ORDER BY last DESC LIMIT 50"),
       applications: this.all("SELECT code AS id, qq, created FROM group_pairs WHERE status='pending' AND expires>? ORDER BY created LIMIT 300", now),
       rules: this.rules(),
@@ -276,7 +277,13 @@ export { Board };
 const ledger = env => env.LEDGER.get(env.LEDGER.idFromName("main"));
 const board = env => env.BOARD.get(env.BOARD.idFromName("main"));
 
-async function readBoard(env) {
+async function readBoard(env, check) {
+  // 安装前只确认当前的发放记录，并把请求随机数包含在签名内。
+  if (check !== null) {
+    if (!isHex32(check)) throw new Fault(400, "bad_input");
+    const body = JSON.stringify({ kind: "release", check, release: await board(env).release() });
+    return json({ body, signature: await sign(env, body) }, 200, { "Cache-Control": "no-store" });
+  }
   const text = JSON.stringify(await board(env).view());
   return json({ body: text, signature: await sign(env, text) }, 200, { "Cache-Control": "public, max-age=30" });
 }
@@ -288,7 +295,7 @@ async function runMirrorSync(env) {
   ]);
   const text = JSON.stringify(view);
   const boardEnvelope = JSON.stringify({ body: text, signature: await sign(env, text) });
-  const versions = [...new Set(["1.0.1", "1.1.0", "1.2.0", "1.2.1", "1.2.2", "1.3.0", "1.3.1", "1.3.2", "1.3.3", ...builds.map(b => b.version)])];
+  const versions = [...new Set(["1.0.1", "1.1.0", "1.2.0", "1.2.1", "1.2.2", "1.3.0", "1.3.1", "1.3.2", "1.3.3", "1.3.4", "1.3.5", "1.3.6", "1.3.7", "1.3.8", "1.3.9", "1.3.10", ...builds.map(b => b.version)])];
   return syncMirror({
     env, boardEnvelope, users, min: rules.min, versions, images,
     packKeyOf: v => packKey(env, v),
@@ -488,8 +495,10 @@ async function admin(request, env, op, origin) {
       if (!(await board(env).editBuild(q.version, notesOf(q.notes), app))) throw new Fault(404, "no_build");
       return json({ ok: true });
     case "build-publish": {
-      need(isVersion(q.version) && (q.must === undefined || typeof q.must === "boolean"));
-      if (!(await board(env).publishBuild(q.version, app))) throw new Fault(404, "no_build");
+      need(isVersion(q.version) && (q.must === undefined || typeof q.must === "boolean") && (q.sha256 === undefined || isHex64(q.sha256)));
+      const result = await board(env).publishBuild(q.version, app, q.sha256);
+      if (!result) throw new Fault(404, "no_build");
+      if (result !== true) throw new Fault(409, result);
       if (app === "desk") { await db.note("release", "", "开发端 发放 " + q.version); return json({ ok: true }); }
       const rules = await db.rules();
       // 最低版本不能高过正在发放的版本，否则大家登不进来也更新不了
@@ -614,7 +623,7 @@ export default {
     try {
       if (path === "/v1/login" && request.method === "POST") return await login(request, env);
       if (path === "/v1/qq-group/application" && request.method === "POST") return await groupApply(request, env);
-      if (path === "/v1/board" && request.method === "GET") return await readBoard(env);
+      if (path === "/v1/board" && request.method === "GET") return await readBoard(env, url.searchParams.get("check"));
       if (/^\/v1\/img\/[0-9a-f]{64}$/.test(path) && request.method === "GET") return await readImage(env, path.slice(8));
       if (/^\/v1\/app\/[0-9a-f]{64}$/.test(path) && request.method === "GET") return await readApp(request, env, path.slice(8));
       if (path.startsWith("/admin/api/") && request.method === "POST") {

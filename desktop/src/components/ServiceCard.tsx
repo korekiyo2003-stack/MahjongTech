@@ -172,25 +172,3 @@ function Pulse({ state }: { state: string }) {
     </svg>
   );
 }
-
-export function ServiceCardSkeleton() {
-  return (
-    <div className="card-edge rounded-2xl" aria-hidden>
-      <div className="flex flex-col gap-3 p-4">
-        <div className="flex items-start gap-3">
-          <div className="skeleton size-10 shrink-0 rounded-xl" />
-          <div className="flex flex-1 flex-col gap-2 pt-1">
-            <div className="skeleton h-4 w-24" />
-            <div className="skeleton h-3 w-36" />
-          </div>
-        </div>
-        <div className="skeleton h-4 w-28" />
-        <div className="skeleton h-14 w-full rounded-xl" />
-        <div className="flex gap-2">
-          <div className="skeleton h-8 flex-1 rounded-lg" />
-          <div className="skeleton h-8 flex-1 rounded-lg" />
-        </div>
-      </div>
-    </div>
-  );
-}

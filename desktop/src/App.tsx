@@ -3,6 +3,7 @@ import { api, on } from "./api";
 import { markSeen, seenPosts, stampOf, useBoard } from "./board";
 import { Backdrop } from "./components/Backdrop";
 import { DesignPage } from "./components/DesignPage";
+import { SERVERS, ServerPicker } from "./components/GameServers";
 import { GlossaryPage } from "./components/GlossaryPage";
 import { BoardCard, HomePage } from "./components/HomePage";
 import { HudStudioPage } from "./components/HudStudioPage";
@@ -24,6 +25,7 @@ import { StartupTimes } from "./components/StartupTimes";
 import { TacticsPage } from "./components/TacticsPage";
 import { Toasts, type Toast } from "./components/Toasts";
 import { Mark } from "./Login";
+import { setDesign, type Design } from "./design";
 import type { ChainState, RuntimeState, Settings, Snapshot, Status, StepId } from "./types";
 import { STEP_META, STEP_ORDER, btn } from "./ui";
 
@@ -37,7 +39,9 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
   const [now, setNow] = useState(Date.now());
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [logFor, setLogFor] = useState<StepId | null>(null);
+  const [showMissing, setShowMissing] = useState(false);
   const [askCert, setAskCert] = useState<Run | null>(null);
+  const [webChoice, setWebChoice] = useState<string>("");
   const [askGameMode, setAskGameMode] = useState<Run | null>(null);
   const [closing, setClosing] = useState(false);
   const [remember, setRemember] = useState(false);
@@ -53,12 +57,32 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
     setToasts((t) => [...t.slice(-3), { id, kind, text }]);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 9000 : 5000);
   }, []);
+  useEffect(() => {
+    const failed = () => toast("主题已在本地应用，HUD 未确认同步，请检查设置文件和服务状态");
+    window.addEventListener("hud-design-save-failed", failed);
+    return () => window.removeEventListener("hud-design-save-failed", failed);
+  }, [toast]);
   const up = useUpdate(toast);
-  const put = useCallback(<K extends keyof Snapshot>(key: K, value: Snapshot[K]) => setSnap((s) => s && { ...s, [key]: value }), []);
-  const load = useCallback(() => {
-    setFailed("");
-    api.snapshot().then(setSnap, (e) => setFailed(String(e)));
+  const settingsRevision = useRef(0);
+  const snapshotRequest = useRef(0);
+  const put = useCallback(<K extends keyof Snapshot>(key: K, value: Snapshot[K]) => {
+    if (key === "settings") settingsRevision.current++;
+    setSnap((s) => s && { ...s, [key]: value });
   }, []);
+  const refreshSnapshot = useCallback((silent: boolean) => {
+    const request = ++snapshotRequest.current;
+    const revision = settingsRevision.current;
+    if (!silent) setFailed("");
+    api.snapshot().then((next) => {
+      if (request !== snapshotRequest.current) return;
+      // A slow environment refresh can finish after the user saved a different server.
+      const keepSettings = revision !== settingsRevision.current;
+      setSnap((prev) => prev && keepSettings ? { ...next, settings: prev.settings } : next);
+    }, (e) => {
+      if (!silent && request === snapshotRequest.current) setFailed(String(e));
+    });
+  }, []);
+  const load = useCallback(() => refreshSnapshot(false), [refreshSnapshot]);
 
   const [hudRunning, setHudRunning] = useState(false);
   const [backendRunning, setBackendRunning] = useState(false);
@@ -70,11 +94,19 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
       setHudRunning(!!h?.running);
       setBackendRunning(!!h?.backend_running);
     }, () => {});
+    if (!localStorage.getItem("mahjongtech.design")) {
+      api.hudPreferences().then((h) => {
+        const saved = h?.preferences?.design;
+        if (saved && typeof saved === "object" && Object.keys(saved).length > 0) {
+          setDesign(saved as Partial<Design>, false);
+        }
+      }, () => {});
+    }
     const t = setInterval(() => setNow(Date.now()), 1000);
     const offs = [
       on<ChainState>("chain", (c) => {
         put("chain", c);
-        if (!c.running) api.snapshot().then((s) => setSnap(s), () => {});
+        if (!c.running) refreshSnapshot(true);
       }),
       on<Status>("status", (s) => put("status", s)),
       on<RuntimeState>("runtime", (r) => put("runtime", r)),
@@ -91,27 +123,39 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
       clearInterval(t);
       offs.forEach((f) => f());
     };
-  }, [load, put, toast]);
+  }, [load, put, toast, refreshSnapshot]);
 
   // ---------------------------------------------------------------- 操作
   // 网页版只在专用窗口里认证书，不用装
   const trusted = !!snap && (snap.settings.web || snap.status.trusted);
+  const checkRuntime = useCallback((state: RuntimeState) => {
+    if (state.running) {
+      toast("正在准备运行环境，请稍后再试", "info");
+      return false;
+    }
+    const missing = !!state.python_diagnosis || state.parts.some((p) => p.id !== "scripts" && p.state !== "ok");
+    setShowMissing(missing);
+    return !missing;
+  }, [toast]);
   const go = useCallback((r: Run) => void api.run(r.op, r.step).catch((e) => toast(String(e))), [toast]);
   const run = useCallback(
     (op: Run["op"], step?: StepId) => {
       const r = { op, step };
-      // P1-05: 新手首次点「全部启动」还没找到客户端时，弹出友好二选一引导，而不是直接报红或强弹 UAC
-      if (op === "up" && snap && !snap.settings.web && snap.settings.launch_game && !snap.settings.game && !trusted) {
+      if (snap && (op === "up" || (op === "start" && ["env", "relay", "cert"].includes(step ?? ""))) && !checkRuntime(snap.runtime)) return;
+      // P1-05: 新手首次点「全部启动」还没找到客户端时，提供三个区服与本机客户端入口
+      if (op === "up" && snap && !snap.settings.web && snap.settings.launch_game && !snap.settings.game) {
+        setWebChoice("");
         setAskGameMode(r);
         return;
       }
       if (needsCert(r) && !trusted) setAskCert(r);
       else go(r);
     },
-    [trusted, snap, go],
+    [trusted, snap, go, checkRuntime],
   );
   const prepareCapture = useCallback(async () => {
     if (!snap) return;
+    if (!checkRuntime(snap.runtime)) return;
     let cur = snap;
     if (!cur.settings.collect_replays) {
       const saved = await api.save({ collect_replays: true });
@@ -119,21 +163,12 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
       put("settings", saved);
       toast("已开启「收录已结束的四人牌谱」开关", "info");
     }
-    if (!cur.runtime.parts.every((p) => p.state === "ok")) {
-      const scan = await api.envCenterAction("install_missing");
-      const fresh = await api.snapshot();
-      setSnap(fresh);
-      cur = fresh;
-      if (!fresh.runtime.parts.every((p) => p.state === "ok")) {
-        throw new Error(scan?.summary?.root_causes?.[0] || "部分收录所需组件未能自动装齐，请打开「环境管理中心」查看");
-      }
-      toast("收录与复盘所需运行环境已部署通过", "info");
-    }
     const curTrusted = cur.settings.web || cur.status.trusted;
     const relayOn = cur.status.services.find((s) => s.id === "relay")?.status === "running";
     if (!relayOn) {
       const r: Run = { op: "up" };
-      if (!cur.settings.web && cur.settings.launch_game && !cur.settings.game && !curTrusted) {
+      if (!cur.settings.web && cur.settings.launch_game && !cur.settings.game) {
+        setWebChoice("");
         setAskGameMode(r);
         return;
       }
@@ -144,9 +179,10 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
       put("status", st);
       toast("数据收录环境已就绪，正在后台监听四人牌谱", "info");
     }
-  }, [snap, put, go, toast]);
+  }, [snap, put, go, toast, checkRuntime]);
   const save = useCallback(
     (change: Partial<Settings>) => {
+      settingsRevision.current++;
       setSnap((s) => s && { ...s, settings: { ...s.settings, ...change } });
       api.save(change).then(
         (s) => put("settings", s),
@@ -167,8 +203,8 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
     if (prev && prev !== snap.version) {
       toast(`已自动升级至 麻将科技 v${snap.version}，全部牌谱、模型与设置已保留`, "info");
     }
-    if (snap.settings.auto_up && trusted && !snap.chain.running) go({ op: "up" });
-  }, [snap, trusted, go, toast]);
+    if (checkRuntime(snap.runtime) && snap.settings.auto_up && trusted && !snap.chain.running) run("up");
+  }, [snap, trusted, run, toast, checkRuntime]);
 
   // ---------------------------------------------------------------- 切换页面
   // P1-06: 只有在皮肤中继收到真实雀魂连接后才标记首次使用完成，避免先开游戏就误打勾
@@ -238,6 +274,7 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
     );
 
   const { settings, chain, status, runtime, models } = snap;
+  const launchServer = SERVERS.find(item => item.site === (webChoice || settings.site)) ?? SERVERS[0];
   const row = (id: StepId) => status.services.find((s) => s.id === id);
   const ids = STEP_ORDER.filter((id) => id !== "game" || settings.launch_game);
   // 网页版开没开只能从中继的连接看出来，所以不算进正常数
@@ -264,29 +301,19 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
   };
   const groups = NAV_GROUPS.map((g) => ({ ...g, items: g.items.map((it) => ({ ...it, badge: marks[it.key] || undefined })) }));
 
-  const envOk = runtime.parts.every((p) => p.state === "ok");
+  const diagnosis = runtime.python_diagnosis;
+  const missing = runtime.parts.filter((p) => p.id !== "scripts" && p.state !== "ok");
+  const envOk = !diagnosis && runtime.parts.every((p) => p.state === "ok");
   const guide: GuideStep[] = [
     {
-      title: "安装运行环境",
-      text: runtime.running ? "正在下载和安装，可以先看看新闻。" : `装到 ${runtime.folder}`,
+      title: "检查运行环境",
+      text: runtime.running ? "正在安装组件，可以先看看新闻。" : envOk ? "已检测到兼容的运行环境。" : "已自动检测本机环境，查看缺失组件后可自行选择安装。",
       done: envOk,
-      action: runtime.running ? "查看进度" : "一键安装",
-      more: runtime.running ? undefined : { text: "换安装位置", run: () => select("env") },
-      run: () => {
-        select("env");
-        if (!runtime.running) {
-          api.envCenterAction("install_missing").then((scan) => {
-            put("runtime", { ...runtime, running: false });
-            api.snapshot().then(setSnap, () => {});
-            if (scan?.summary?.ready_to_launch) {
-              toast("全部必装运行环境已部署并校验通过", "info");
-            }
-          }, (e) => toast(String(e)));
-        }
-      },
+      action: runtime.running ? "查看进度" : "查看检测结果",
+      run: () => select("env"),
     },
-    { title: "找到雀魂", text: settings.web ? "现在用网页版，不用找客户端。" : "自动查找 Steam 客户端，也可以手动选择，或者改用网页版。", done: settings.web || !!settings.game, action: "去设置", run: () => select("game") },
-    { title: "全部启动", text: "启动皮肤中继并打开雀魂。以后每次只用点右上角这一个按钮。", done: used, action: "全部启动", run: () => run("up") },
+    { title: "选择启动方式", text: !settings.launch_game ? "已选择手动打开游戏。" : settings.web ? "已选择网页版。" : "自动查找 Steam 客户端，也可以手动选择，或者改用网页版。", done: !settings.launch_game || settings.web || !!settings.game, action: "去设置", run: () => select("game") },
+    { title: "全部启动", text: settings.launch_game ? "启动皮肤中继并打开雀魂。首次连接成功后会自动打勾。" : "启动皮肤中继后，请手动打开雀魂。首次连接成功后会自动打勾。", done: used, action: "全部启动", run: () => run("up") },
   ];
 
   const leave = (how: "quit" | "minimize") => {
@@ -326,6 +353,7 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
             className={`${btn.base} ${btn.secondary}`}
             disabled={hudBusy}
             onClick={() => {
+              if (!hudRunning && !checkRuntime(runtime)) return;
               setHudBusy(true);
               const req = hudRunning ? api.closeHud().then(() => setHudRunning(false)) : api.openHud().then((r) => setHudRunning(!!r?.running));
               req.catch((e) => toast(String(e))).finally(() => setHudBusy(false));
@@ -375,7 +403,7 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
                 onRetry={() => run("up")}
                 onOpenEnv={() => select("env")}
                 onFixStep={(id) => fix(id)}
-                onOpenHud={() => void api.openHud().then((r) => setHudRunning(!!r?.running)).catch((e) => toast(String(e)))}
+                onOpenHud={() => checkRuntime(runtime) && void api.openHud().then((r) => setHudRunning(!!r?.running)).catch((e) => toast(String(e)))}
                 onReport={() => void api.report().then((p) => toast(`已导出脱敏诊断报告：${p}`, "info")).catch((e) => toast(String(e)))}
                 onToast={toast}
               />
@@ -418,12 +446,12 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
                 </section>
               </div>
             )}
-            {page === "game" && <GamePage settings={settings} row={row("game")} onSave={save} onSettings={(s) => put("settings", s)} onToast={toast} />}
-            {page === "env" && <EnvPage runtime={runtime} settings={settings} trusted={status.trusted} locked={chain.running} onRuntime={(r) => { put("runtime", r); api.refresh().then((s) => put("status", s), () => {}); }} onSave={save} onCert={() => run("start", "cert")} onModels={() => select("models")} onGame={() => select("game")} onToast={toast} />}
+            {page === "game" && <GamePage settings={settings} row={row("game")} locked={chain.running} onSettings={(s) => put("settings", s)} onToast={toast} />}
+            {page === "env" && <EnvPage onSync={load} runtime={runtime} settings={settings} trusted={status.trusted} locked={chain.running} onRuntime={(r) => { put("runtime", r); api.refresh().then((s) => put("status", s), () => {}); }} onSave={save} onCert={() => run("start", "cert")} onModels={() => select("models")} onGame={() => select("game")} onToast={toast} />}
             {page === "skin" && <SkinPage settings={settings} relay={row("relay")} onSave={save} onStart={() => run("start", "relay")} />}
             {page === "hud" && <HudStudioPage onToast={toast} onOpenDesign={() => select("design")} onOpenReview={() => select("review")} hudRunning={hudRunning} />}
             {page === "design" && <DesignPage onToast={toast} onOpenHudStudio={() => select("hud")} />}
-            {page === "start" && <StartPage settings={settings} version={snap.version} qq={qq} up={up} onSave={save} onLogout={onLogout} />}
+            {page === "start" && <StartPage onSteam={()=>void load()} settings={settings} version={snap.version} qq={qq} up={up} onSave={save} onLogout={onLogout} />}
             {page === "tactics" && (
               <TacticsPage
                 settings={settings}
@@ -460,11 +488,34 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
         onLogout={onLogout}
       />
 
+      {showMissing && !runtime.running && (diagnosis || missing.length > 0) && (
+        <Modal title="需要补充运行环境" onClose={() => setShowMissing(false)}>
+          <div className="flex flex-col gap-4" data-testid="runtime-missing-dialog">
+            <h2 className="text-base font-semibold text-ink">{diagnosis?.message ?? "部分组件缺失或版本不兼容。"}</h2>
+            {diagnosis ? diagnosis.missing.length > 0 && (
+              <ul className="list-disc break-all pl-5 text-sm text-ink selectable">
+                {diagnosis.missing.slice(0, 4).map((name) => <li key={name}>{name}</li>)}
+                {diagnosis.missing.length > 4 && <li>另有 {diagnosis.missing.length - 4} 项，可在环境管理中心查看全部。</li>}
+              </ul>
+            ) : (
+              <ul className="list-disc pl-5 text-sm text-ink">{missing.map((part) => <li key={part.id}>{part.name}</li>)}</ul>
+            )}
+            <p className="text-sm text-ink-2">可以准备好本机环境后重新检测，也可以在环境管理中心选择安装独立沙盒。现有 Python 保持不变。</p>
+            <div className="flex justify-end gap-2">
+              <button className={btn.base + " " + btn.secondary} onClick={() => setShowMissing(false)}>暂不处理</button>
+              <button className={btn.base + " " + btn.primary} onClick={() => { setShowMissing(false); select("env"); }}>查看环境</button>
+            </div>
+          </div>
+        </Modal>
+      )}
       {askGameMode && (
         <Modal title="选择游玩方式" onClose={() => setAskGameMode(null)}>
           <div className="p-6" data-testid="game-mode-dialog">
             <h2 className="text-base font-semibold text-ink">还没找到雀魂客户端，要用哪种方式游玩？</h2>
-            <p className="mt-2 text-sm leading-6 text-ink-2">请选择你平时打开雀魂的方式；随时可以在「游戏与地址」里更改：</p>
+            <p className="mt-2 text-sm leading-6 text-ink-2">选择账号所在区服，或在下方查找本机客户端。之后可以在「游戏与地址」中更改。</p>
+            <div className="mt-4">
+              <ServerPicker value={launchServer.site} onSelect={server => server && setWebChoice(server.site)} />
+            </div>
             <div className="mt-4 grid gap-2.5">
               <button
                 type="button"
@@ -472,16 +523,15 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
                 onClick={() => {
                   const r = askGameMode;
                   setAskGameMode(null);
-                  setSnap((s) => s && { ...s, settings: { ...s.settings, web: true } });
-                  void api.save({ web: true }).then((s) => {
+                  void api.save({ web: true, site: launchServer.site }).then((s) => {
                     put("settings", s);
                     go(r);
                   }, (e) => toast(String(e)));
                 }}
               >
                 <span>
-                  <span className="block font-semibold">用浏览器网页版游玩（推荐新手，免装系统证书）</span>
-                  <span className="block text-xs font-normal text-white/80">自动在独立浏览器窗口打开雀魂，直接加载全皮肤与实时悬浮窗</span>
+                  <span className="block font-semibold">使用{launchServer.name}网页版</span>
+                  <span className="block text-xs font-normal text-white/80">在独立浏览器中打开 {launchServer.site}</span>
                 </span>
               </button>
               <button
@@ -503,7 +553,6 @@ export function App({ qq, online, onLogout }: { qq: string; online: boolean; onL
                 onClick={() => {
                   const r = askGameMode;
                   setAskGameMode(null);
-                  setSnap((s) => s && { ...s, settings: { ...s.settings, launch_game: false } });
                   void api.save({ launch_game: false }).then((s) => {
                     put("settings", s);
                     if (trusted) go(r);

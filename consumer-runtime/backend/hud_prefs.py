@@ -11,9 +11,12 @@ Supports:
 """
 from __future__ import annotations
 
+from backend.service_health import faults
+
 import copy
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -121,27 +124,22 @@ class HudPreferencesStore:
         self._load()
 
     def _load(self) -> None:
-        try:
-            if self.path.is_file():
-                st = self.path.stat()
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    self._data = self._sanitize(_deep_merge(DEFAULT_HUD_PREFS, raw))
-                    self._mtime_ns = st.st_mtime_ns
-        except Exception:
-            self._data = copy.deepcopy(DEFAULT_HUD_PREFS)
+        self._reload_if_disk_changed()
 
     def _reload_if_disk_changed(self) -> None:
         try:
-            if self.path.is_file():
-                m = self.path.stat().st_mtime_ns
-                if m != self._mtime_ns:
-                    raw = json.loads(self.path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        self._data = self._sanitize(_deep_merge(DEFAULT_HUD_PREFS, raw))
-                        self._mtime_ns = m
-        except Exception:
-            pass
+            if not self.path.is_file():
+                return
+            m = self.path.stat().st_mtime_ns
+            if m != self._mtime_ns:
+                raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw, dict):
+                    raise ValueError("Expected preferences object")
+                self._data = self._sanitize(_deep_merge(DEFAULT_HUD_PREFS, raw))
+                self._mtime_ns = m
+                faults.recovered("hud.preferences_reload")
+        except (OSError, ValueError, TypeError, OverflowError, AttributeError) as exc:
+            faults.record("hud.preferences_reload", exc)
 
     @staticmethod
     def _sanitize(d: Dict[str, Any], patch: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -233,19 +231,30 @@ class HudPreferencesStore:
         if not isinstance(patch, dict):
             return self.get()
         with self._lock:
-            self._reload_if_disk_changed()
-            merged = _deep_merge(self._data, patch)
+            if persist and self.path.exists():
+                disk = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                if not isinstance(disk, dict):
+                    raise ValueError("HUD 配置必须是 JSON 对象")
+                previous = self._sanitize(_deep_merge(DEFAULT_HUD_PREFS, disk))
+            else:
+                self._reload_if_disk_changed()
+                previous = self._data
+            merged = _deep_merge(previous, patch)
             merged = self._sanitize(merged, patch=patch)
             merged["updated_ms"] = int(time.time() * 1000)
-            self._data = merged
             if persist:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = None
                 try:
-                    self.path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = self.path.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, encoding="utf-8",
+                                                     prefix=self.path.name, delete=False) as file:
+                        tmp = Path(file.name)
+                        file.write(json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
                     os.replace(tmp, self.path)
-                    if self.path.is_file():
-                        self._mtime_ns = self.path.stat().st_mtime_ns
-                except Exception:
-                    pass
+                    tmp = None
+                    self._mtime_ns = 0
+                finally:
+                    if tmp is not None:
+                        tmp.unlink(missing_ok=True)
+            self._data = merged
             return copy.deepcopy(self._data)

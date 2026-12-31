@@ -1,7 +1,7 @@
 import type { StepId, SvcStatus } from "./types";
 
 export const STEP_META: Record<StepId, { name: string; role: string }> = {
-  env: { name: "运行环境", role: "Python 沙盒和组件" },
+  env: { name: "运行环境", role: "Python 和运行组件" },
   cert: { name: "本机证书", role: "让雀魂信任本机中继" },
   port: { name: "端口", role: "被占用时自动换一个" },
   relay: { name: "皮肤中继", role: "换皮肤、收录打完的牌谱" },

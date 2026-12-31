@@ -523,10 +523,14 @@ fn load_prefs_into_state() {
     }
 }
 
+fn pane_url(pane: &str, port: u16) -> Result<tauri::Url, String> {
+    format!("http://127.0.0.1:{port}/hud/?pane={pane}").parse()
+        .map_err(|e| format!("悬浮窗地址无效：{e}"))
+}
+
 fn create_pane_window(app: &AppHandle, pane: &str, layout: u8) -> Result<WebviewWindow, String> {
     let label = pane_label(pane);
-    let url_str = format!("http://127.0.0.1:{}/hud/?pane={pane}", tray::hud_port());
-    let url: tauri::Url = url_str.parse().map_err(|e| format!("悬浮窗地址无效：{e}"))?;
+    let url = pane_url(pane, tray::hud_port())?;
     let wa = primary_work_area(app);
     let (bounds, init_state, always_on_top, minimized) = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,10 +601,10 @@ pub fn apply_layout(app: &AppHandle, next_layout: u8, reload_existing: bool) -> 
     for &pane in target_panes {
         let label = pane_label(pane);
         if let Some(existing) = app.get_webview_window(&label) {
-            if reload_existing {
-                if let Ok(u) = format!("http://127.0.0.1:{}/hud/?pane={pane}", tray::hud_port()).parse() {
-                    let _ = existing.navigate(u);
-                }
+            let target = pane_url(pane, tray::hud_port())?;
+            // Preserve the running page on ordinary focus. A port change needs a new origin.
+            if reload_existing || existing.url().map_or(true, |u| u.origin() != target.origin()) {
+                existing.navigate(target).map_err(|e| format!("悬浮窗 {pane} 切换地址失败：{e}"))?;
             }
             let (minimized, always_on_top, bounds) = {
                 let st = STATE.lock().unwrap_or_else(|e| e.into_inner());

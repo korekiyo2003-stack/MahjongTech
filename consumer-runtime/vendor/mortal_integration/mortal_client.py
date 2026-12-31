@@ -195,6 +195,9 @@ class _SingleWriteHTTPClient:
                     self._sock.settimeout(to)
                     self._sock.sendall(head + body)
                     return self._read_response(self._sock)
+                except (ConnectionRefusedError, TimeoutError):
+                    self.close()
+                    raise
                 except (OSError, ValueError):
                     self.close()
                     if attempt == 1:
@@ -237,6 +240,7 @@ class MortalClient:
 
     def __init__(self, config: Optional[MortalClientConfig] = None) -> None:
         self.config = config or MortalClientConfig()
+        self.health_validator = None
         self.base_url = self.config.base_url.rstrip("/")
         parsed = urlparse(self.base_url)
         self._host = parsed.hostname or "127.0.0.1"
@@ -373,7 +377,8 @@ class MortalClient:
             else:
                 body = resp.json()
                 hs = MortalHealthStatus(
-                    ok=(body.get("status") == "ok"),
+                    ok=(self.health_validator(body, self._port) if self.health_validator is not None
+                            else body.get("status") == "ok"),
                     status=str(body.get("status", "unknown")),
                     engine=str(body.get("engine", "")),
                     strength_tier=str(body.get("strength_tier", "")),
@@ -480,6 +485,9 @@ class MortalClient:
         if self._fast_client is not None:
             try:
                 return self._fast_client.post_json(endpoint, payload, timeout=timeout)
+            except (ConnectionRefusedError, TimeoutError):
+                # Connection failures follow the caller's retry policy, not framing recovery.
+                raise
             except Exception:
                 # Fallback to requests.Session once if fast socket hits an unusual framing issue
                 pass

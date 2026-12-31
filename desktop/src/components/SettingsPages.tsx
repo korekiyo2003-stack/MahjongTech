@@ -3,6 +3,8 @@ import { useState } from "react";
 import { api } from "../api";
 import type { RuntimeState, ServiceRow, Settings } from "../types";
 import { btn, formatSize } from "../ui";
+import { SteamClients } from "./SteamClients";
+import { OfficialLinks, SERVERS, ServerPicker, type Server } from "./GameServers";
 import { EnvCenter } from "./EnvCenter";
 import { IconCheck, IconFolder, IconRefresh } from "./Icons";
 import { PlacePanel, RecoverPanel } from "./Recovery";
@@ -14,14 +16,8 @@ import { Spinner } from "./Spinner";
 export type Say = (text: string, kind?: "error" | "info") => void;
 type Save = (change: Partial<Settings>) => void;
 
-const SITES: [string, string][] = [
-  ["https://game.maj-soul.com/1/", "国服"],
-  ["https://game.mahjongsoul.com/", "日服"],
-  ["https://mahjongsoul.game.yo-star.com/", "国际服"],
-];
-
 // ------------------------------------------------------------------ 游戏与地址
-export function GamePage({ settings, row, onSave, onSettings, onToast }: { settings: Settings; row?: ServiceRow; onSave: Save; onSettings: (s: Settings) => void; onToast: Say }) {
+export function GamePage({ settings, row, locked, onSettings, onToast }: { settings: Settings; row?: ServiceRow; locked: boolean; onSettings: (s: Settings) => void; onToast: Say }) {
   const [path, setPath] = useState(settings.game);
   const [found, setFound] = useState<{ path: string; from: "steam" | "local" }[] | null>(null);
   const [busy, setBusy] = useState("");
@@ -62,24 +58,37 @@ export function GamePage({ settings, row, onSave, onSettings, onToast }: { setti
       onToast("客户端位置已保存", "info");
     });
 
+  const selected = settings.web ? SERVERS.find(item => item.site === settings.site) : undefined;
+  const chooseServer = (server: Server | null) => {
+    if (locked || busy) return;
+    void act("server", async () => {
+      const previous = SERVERS.find(item => item.site === settings.site);
+      const updated = await api.save(server ? { web: true, site: server.site } : previous ? { web: false } : { web: false, site: SERVERS[0].site });
+      onSettings(updated);
+      onToast(`已保存。下次启动使用${server?.name ?? "本机客户端"}`, "info");
+    });
+  };
+
   return (
     <div className="flex flex-col gap-5 pb-6" data-testid="game-page">
-      <PageHead path="game" cmd={settings.web ? "mode=web" : "mode=client"} title="游戏与地址" note="选用哪种方式玩雀魂，并告诉软件客户端装在哪里。只读取安装位置并核对发行方签名，不改动游戏文件。" />
-      <Panel title="用什么玩">
-        <Choice
-          name="mode"
-          value={settings.web ? "web" : "client"}
-          onChange={(v) => onSave({ web: v === "web" })}
-          options={[
-            ["client", "Steam 客户端", "要装一份本机证书，启动中继时 Windows 会问管理员许可"],
-            ["web", "网页版", "在单独的 Edge 或 Chrome 窗口里打开，不用管理员许可，也不用装证书。窗口顶上会提示「不受支持的命令行标记」，是正常的，关掉就行"],
-          ]}
-        />
+      <PageHead path="game" cmd={settings.web ? "mode=web" : "mode=client"} title="游戏与地址"
+        note="选择账号所在区服。切换入口会保留本机游戏路径，不会迁移账号或修改 Steam 文件。" />
+      <Panel title="默认启动入口" note={locked ? "启动中，完成后可以切换" : busy === "server" ? "正在保存…" : "下次启动生效"}>
+        <ServerPicker withClient value={settings.web ? settings.site : "client"} disabled={!!busy || locked} onSelect={chooseServer} />
+        <p className="mt-3 text-sm leading-6 text-ink-2">
+          {settings.web ? "软件启动游戏时会使用所选网页版。也可以单独用默认浏览器打开官网。" :
+            "本机客户端连接哪个服务器取决于发行版本。Steam 国际中文服用户使用日服账号时，请选「日服」。"}
+        </p>
+        {!settings.launch_game && <p className="mt-2 text-xs text-ink-3">自动打开游戏已关闭。选服不会更改此设置。</p>}
       </Panel>
-
       {settings.web ? (
-        <Panel title="网页版地址">
-          <Choice name="site" value={settings.site} onChange={(site) => onSave({ site })} options={SITES.map(([url, name]) => [url, name, url] as const)} />
+        <Panel title={selected ? `${selected.name}网页版` : "请重新选择服务器"}>
+          {selected ? (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="selectable break-all font-mono text-sm text-ink-2">{selected.site}</span>
+              <OfficialLinks single={selected} />
+            </div>
+          ) : <p className="text-sm text-amber-200">已保存的地址不在官方入口列表中。</p>}
         </Panel>
       ) : (
         <Panel title="客户端位置" note={row?.status === "error" ? <span className="text-red-300">{row.message}</span> : settings.game ? "已保存" : "还没设置"}>
@@ -93,7 +102,7 @@ export function GamePage({ settings, row, onSave, onSettings, onToast }: { setti
             <input
               value={path}
               onChange={(e) => setPath(e.target.value)}
-              placeholder="例如 D:\SteamLibrary\steamapps\common\MahjongSoul\Jantama_MahjongSoul.exe"
+              placeholder="请选择 Jantama_MahjongSoul.exe"
               aria-label="客户端位置"
               spellCheck={false}
               className="field min-w-64 flex-1 font-mono !text-[13px]"
@@ -140,11 +149,12 @@ export function GamePage({ settings, row, onSave, onSettings, onToast }: { setti
 }
 
 // ------------------------------------------------------------------ 运行环境
-export function EnvPage({ runtime, settings, locked, onRuntime, onSave, onCert, onModels, onGame, onToast }: {
+export function EnvPage({ onSync, runtime, settings, locked, onRuntime, onSave, onCert, onModels, onGame, onToast }: {
   runtime: RuntimeState;
   settings: Settings;
   trusted?: boolean;
   locked: boolean;
+  onSync: () => void;
   onRuntime: (r: RuntimeState) => void;
   onSave: Save;
   /** 装证书要先让用户看过说明 */
@@ -155,7 +165,7 @@ export function EnvPage({ runtime, settings, locked, onRuntime, onSave, onCert, 
 }) {
   const [busy, setBusy] = useState("");
   const good = runtime.parts.filter((p) => p.state === "ok").length;
-  const all = good === runtime.parts.length;
+  const all = !runtime.python_diagnosis && good === runtime.parts.length;
   const run = async (op: "check" | "fix" | "all" | "stop" | "uncert", done?: string) => {
     setBusy(op);
     try {
@@ -163,8 +173,15 @@ export function EnvPage({ runtime, settings, locked, onRuntime, onSave, onCert, 
       onRuntime(next);
       // P1-02: 始终使用本次接口返回结果生成提示，避免旧状态反串
       if (op === "check") {
-        const badCount = next.parts.filter((p) => p.state !== "ok").length;
-        onToast(badCount === 0 ? "本次检查全部基础组件正常" : `本次检查发现 ${badCount} 项缺失或异常，点击一键补齐即可安装`, badCount === 0 ? "info" : "error");
+        // A second interpreter or a different set of missing pins can have the
+        // same component badges. Refresh the detailed scan in that case too.
+        if (next.parts.every((p, i) => p.state === runtime.parts[i]?.state)) await api.envCenterScan(false);
+        const failed = next.parts.filter((p) => p.state !== "ok");
+        if (next.python_diagnosis) onToast(next.python_diagnosis.message, "error");
+        else if (failed.length) onToast(`未通过检测的组件有${failed.map((p) => p.name).join("、")}，请查看下方状态`, "error");
+        else onToast("本次检查全部基础组件正常", "info");
+      } else if ((op === "fix" || op === "all") && next.parts.some((p) => p.state !== "ok")) {
+        onToast("仍有组件未通过检测，请查看下方状态并重新检查", "error");
       } else if (done) {
         onToast(done, "info");
       }
@@ -191,7 +208,7 @@ export function EnvPage({ runtime, settings, locked, onRuntime, onSave, onCert, 
 
   return (
     <div className="flex flex-col gap-5 pb-6" data-testid="env-page">
-      <PageHead path="env" cmd={`check ${good}/${runtime.parts.length}`} title="环境管理中心" note="统一查看当前版本环境说明小公告、红绿逐项检测、单项/一键下载部署、自修复与全绿启动验证。独立沙盒不影响系统 Python。">
+      <PageHead path="env" cmd={`check ${good}/${runtime.parts.length}`} title="环境管理中心" note="自动检测已有的 Python 3.12 x64 和依赖。若缺少组件，可选择安装到本程序的独立目录，不会更改系统 Python。">
         {runtime.running ? (
           <button className={`${btn.base} ${btn.secondary}`} onClick={() => api.environment("stop").catch(() => {})}>
             取消下载
@@ -203,7 +220,7 @@ export function EnvPage({ runtime, settings, locked, onRuntime, onSave, onCert, 
               快速检查
             </button>
             <button className={`${btn.base} ${btn.primary}`} disabled={off || all} onClick={() => run("fix", "环境已装好")}>
-              {all ? "基础组件正常" : good ? "一键补齐缺失" : `一键安装（约 ${formatSize(runtime.size)}）`}
+              {all ? "基础组件正常" : good ? "一键修复并复检" : `一键安装（约 ${formatSize(runtime.size)}）`}
             </button>
           </>
         )}
@@ -211,13 +228,11 @@ export function EnvPage({ runtime, settings, locked, onRuntime, onSave, onCert, 
 
       <EnvCenter
         runtime={runtime}
-        locked={locked}
+        locked={locked || !!busy}
         onCert={onCert}
         onModels={onModels}
         onGame={onGame}
-        onSync={() => {
-          api.snapshot().then((s) => onRuntime(s.runtime), () => {});
-        }}
+        onSync={onSync}
         onToast={onToast}
       />
 
@@ -298,10 +313,11 @@ export function SkinPage({ settings, relay, onSave, onStart }: { settings: Setti
 }
 
 // ------------------------------------------------------------------ 启动与退出
-export function StartPage({ settings, version, qq, up, onSave, onLogout }: { settings: Settings; version: string; qq: string; up: ReturnType<typeof useUpdate>; onSave: Save; onLogout: () => void }) {
+export function StartPage({ onSteam, settings, version, qq, up, onSave, onLogout }: { onSteam:()=>void; settings: Settings; version: string; qq: string; up: ReturnType<typeof useUpdate>; onSave: Save; onLogout: () => void }) {
   return (
     <div className="flex flex-col gap-5 pb-6" data-testid="start-page">
       <PageHead path="settings" cmd={`exit=${settings.exit}`} title="启动与更新" />
+      <SteamClients onSaved={onSteam} />
       <div className="grid items-start gap-5 lg:grid-cols-2">
         <Panel title="启动">
           <Toggle label="登录后自动全部启动" hint="打开软件登录成功，就按启动链路走一遍" checked={settings.auto_up} onChange={(auto_up) => onSave({ auto_up })} />

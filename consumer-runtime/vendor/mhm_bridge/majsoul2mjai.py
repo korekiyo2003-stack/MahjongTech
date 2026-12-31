@@ -119,13 +119,13 @@ class MajsoulBridge:
                 for msg in syncGame_msgs:
                     reacts.append(self.input(msg))
                 if len(reacts)>=1:
-                    self.syncing = False
                     # list中最后一组数据  
                     return reacts[-1]
                 else:
                     return None
             finally:
                 self._sync_depth = max(0, self._sync_depth - 1)
+                self.syncing = self._sync_depth > 0
                 
         # ready
         if method == '.lq.FastTest.fetchGamePlayerState' and parse_msg['type'] == MsgType.Res:

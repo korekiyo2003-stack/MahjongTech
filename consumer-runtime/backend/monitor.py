@@ -11,13 +11,18 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import asdict, dataclass, field
 import asyncio
+from . import continuation
 import ctypes
 import json
 import logging
 import os
+
+# Process-local acceptance restriction. Never grants execution or overrides stop.
+_QUEUE_CHECK_ONLY = os.environ.get("MAHJONGTECH_QUEUE_CHECK_ONLY") == "1"
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -29,6 +34,9 @@ from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel
 
 import requests
+from backend import hud_config
+from backend.service_health import atomic_text, faults
+from backend.hud_config import MORTAL_URL
 from backend.majsoul_adapter import check_proxy_alive, detect_game_window, enrich_window_info, _input_guard
 from backend.screen_vision import (
     CANONICAL_UI_POINTS_720P,
@@ -41,20 +49,21 @@ from backend.screen_vision import (
     capture_window_client_rgb_pair,
     evaluate_ranked_tier_eligibility,
     extract_primary_level,
-    queue_timer_signatures_differ,
+    get_last_capture_error,
     resolve_highest_eligible_tier,
+    save_rgb_image,
 )
 try:
     from PIL import Image
 except ImportError:
     Image = None  # type: ignore[assignment]
-from backend.training_recorder import TrainingDataRecorder, default_training_data_dir
+from backend.training_recorder import TrainingDataRecorder, default_training_data_dir, replay_collection_enabled
 
 _RELAY_SIBLING = Path(__file__).resolve().parents[2] / "relay"
 if _RELAY_SIBLING.is_dir() and str(_RELAY_SIBLING) not in sys.path:
     sys.path.insert(0, str(_RELAY_SIBLING))
 
-from backend.live_engine_router import LiveEngineRouter  # noqa: E402
+from backend.live_engine_router import LiveEngineRouter, ModelChanged  # noqa: E402
 from mortal_integration.decision_engine import (  # noqa: E402
     DecisionEngine,
     DecisionResult,
@@ -227,7 +236,7 @@ class MonitorConfig:
 
     execution_mode: str = "simulation"  # "simulation" | "real"
     default_execution_mode: str = "simulation"  # "simulation" | "real"
-    auto_switch_real_on_game: bool = True
+    auto_switch_real_on_game: bool = False
     click_delivery_mode: str = "auto"  # "auto" | "post_message" | "foreground"
     random_delay_enabled: bool = True
     normal_delay_min_sec: float = 0.0
@@ -236,15 +245,15 @@ class MonitorConfig:
     long_delay_max_sec: float = 15.0
     max_long_delays_per_round: int = 1
     mortal_url: str = field(
-        default_factory=lambda: os.environ.get("MORTAL_URL", "http://127.0.0.1:8790")
+        default_factory=lambda: MORTAL_URL
     )
-    mortal_timeout_sec: float = 5.0
+    mortal_timeout_sec: float = field(default_factory=lambda: hud_config.SERVICE["mortal_timeout_sec"])
     auto_refocus_window: bool = True
     restore_focus_after_click: bool = True
     fallback_to_click_queue: bool = True
     strategy: str = "mortal_raw"
     hero_seat: int = 0
-    record_training_data: bool = True
+    record_training_data: bool = False
     training_data_dir: str = field(default_factory=default_training_data_dir)
     real_click_settle_sec: float = 0.40
     action_popup_settle_sec: float = 0.65
@@ -440,7 +449,8 @@ def restore_window_focus(
             if attached:
                 u32.AttachThreadInput(cur_tid, fg_tid, False)
         return int(u32.GetForegroundWindow() or 0) == t_hwnd
-    except Exception:
+    except Exception as exc:
+        faults.record("monitor.focus", exc)
         return False
 
 
@@ -455,11 +465,12 @@ class MonitorController:
     ) -> None:
         self.runtime = runtime
         self.config = config or MonitorConfig()
+        self._config_error = None
+        self._saved_config = {}
         self.config_path = Path(config_path) if config_path is not None else None
         self._lock = threading.RLock()
 
-        if self.config_path is not None:
-            self._load_persisted_config()
+        self._load_persisted_config()
 
         self.strategy_manager = StrategyManager(initial_strategy=self.config.strategy)
         self.config.strategy = self.strategy_manager.active_name
@@ -467,6 +478,11 @@ class MonitorController:
         self.state_engine = MJAIEventStateEngine(hero_seat=self.config.hero_seat)
         self._reach_inflight=threading.Lock()
         self.mortal_client = self._create_mortal_client()
+        self._model_revision = self.mortal_client.revision
+        self._service_stamp = None
+        self._service_warning = None
+        self._service_defaults = (self.config.mortal_url, self.config.mortal_timeout_sec)
+        self._last_service_values = self._service_defaults
         self.training_recorder = TrainingDataRecorder(
             output_dir=self.config.training_data_dir,
             enabled=self.config.record_training_data,
@@ -556,6 +572,9 @@ class MonitorController:
         self._relay_retries = 0
         self._relay_next = 0.
         self._relay_phase = "waiting"
+        self._resync_due = 0.0
+        self._resync_attempts = 0
+        self._resync_lock = threading.Lock()
         self._force_resync_requested = False
         self._watcher_thread: Optional[threading.Thread] = None
         self._redo_timer: Optional[threading.Timer] = None
@@ -598,18 +617,19 @@ class MonitorController:
         self._hero_level3_id: Optional[int] = None
         self._hero_gold: Optional[int] = None
         self._match_started_at: float = 0.0
+        self._rank_cache_dirty = False
         try:
             if self._account_rank_cache_path.exists():
-                _rc = json.loads(self._account_rank_cache_path.read_text(encoding="utf-8-sig"))
-                if isinstance(_rc, dict):
-                    if _rc.get("hero_level_id") is not None:
-                        self._hero_level_id = int(_rc["hero_level_id"])
-                    if _rc.get("hero_level3_id") is not None:
-                        self._hero_level3_id = int(_rc["hero_level3_id"])
-                    if _rc.get("hero_gold") is not None:
-                        self._hero_gold = int(_rc["hero_gold"])
-        except Exception:
-            pass
+                cached = json.loads(self._account_rank_cache_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(cached, dict):
+                    raise ValueError("Invalid rank cache")
+                for key in ("hero_level_id", "hero_level3_id", "hero_gold"):
+                    if cached.get(key) is not None:
+                        value = self._rank_number(cached[key], key)
+                        if value is not None:
+                            setattr(self, "_" + key, value)
+        except (OSError, ValueError) as exc:
+            faults.record("monitor.rank_read", exc)
         self._visual_badge_level_id: Optional[int] = None
         self._visual_badge_source: Optional[str] = None
         self._runtime_blocked_tiers: set[str] = set()
@@ -618,8 +638,9 @@ class MonitorController:
         self._auto_next_wake_event = threading.Event()
         self._auto_next_thread: Optional[threading.Thread] = None
         self._auto_next_match_started: bool = False
+        self._match_start_seen = False
         self._auto_next_match_error: Optional[Dict[str, Any]] = None
-        self._match_req_seq: int = 0
+        self._match_req_seq: int = 0  # Advances only on successful queue observations.
         self._match_queue_confirmed: bool = False
         self._match_queue_protocol_confirmed: bool = False
         self._match_queue_confirmed_at: float = 0.0
@@ -644,6 +665,7 @@ class MonitorController:
             "games_started": 0,
             "games_finished": 0,
             "last_screen": None,
+            "table_theme": None,
             "last_confidence": 0.0,
             "last_action": None,
             "last_error": None,
@@ -668,26 +690,53 @@ class MonitorController:
         if interaction is not None and hasattr(interaction, "set_background_mode"):
             try:
                 interaction.set_background_mode(self._effective_bg_mode())
-            except Exception:
-                pass
+                faults.recovered("monitor.delivery_sync")
+            except Exception as exc:
+                faults.record("monitor.delivery_sync", exc)
 
     def _load_persisted_config(self) -> None:
-        if self.config_path is None or not self.config_path.exists():
-            return
-        try:
-            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if not isinstance(raw, dict):
-            return
-        # P0-03: 首次启动、重启、恢复和重连均强制以只读模拟模式启动，不自动开启真实点击或自动续局
-        dm = str(raw.get("default_execution_mode") or "simulation").strip().lower()
-        if dm not in VALID_EXECUTION_MODES:
-            dm = "simulation"
-        self.config.default_execution_mode = "simulation"
-        self.config.execution_mode = "simulation"
+        from copy import copy
+        import math
+        # Input permissions belong to this session alone, including missing or damaged files.
+        self.config.execution_mode = self.config.default_execution_mode = "simulation"
         self.config.auto_switch_real_on_game = False
         self.config.auto_next_enabled = False
+        self.config.record_training_data = False
+        if self.config_path is None:
+            return
+        original = self.config
+        try:
+            try:
+                text = self.config_path.read_text(encoding="utf-8-sig")
+            except FileNotFoundError:
+                return
+            raw = json.loads(text)
+            if not isinstance(raw, dict):
+                raise ValueError("Invalid Monitor settings")
+            self.config = copy(original)
+            for key in ("random_delay_enabled", "auto_refocus_window", "restore_focus_after_click",
+                        "afk_auto_recover", "auto_next_enabled", "epsilon_enabled"):
+                value = raw.get(key)
+                if value is None or isinstance(value, bool):
+                    continue
+                flag = str(value).strip().lower()
+                if flag not in ("true", "false", "1", "0"):
+                    raise ValueError("Invalid boolean")
+                raw[key] = flag in ("true", "1")
+            for key, value in raw.items():
+                if value is not None and (key.endswith("_sec") or key == "epsilon") and hasattr(original, key):
+                    if isinstance(value, bool) or not math.isfinite(float(value)):
+                        raise ValueError("Invalid numeric setting")
+            self._apply_persisted_config(raw)
+            self._saved_config = raw
+            self._config_error = None
+            faults.recovered("monitor.settings_read")
+        except (OSError, TypeError, ValueError, OverflowError) as exc:
+            self.config = original
+            self._config_error = "read_failed"
+            faults.record("monitor.settings_read", exc)
+
+    def _apply_persisted_config(self, raw):
         cdm = str(raw.get("click_delivery_mode") or "").strip().lower()
         if cdm in VALID_CLICK_DELIVERY_MODES:
             self.config.click_delivery_mode = cdm
@@ -720,8 +769,6 @@ class MonitorController:
             self.config.restore_focus_after_click = bool(raw["restore_focus_after_click"])
         if "afk_auto_recover" in raw and raw["afk_auto_recover"] is not None:
             self.config.afk_auto_recover = bool(raw["afk_auto_recover"])
-        if "auto_next_enabled" in raw and raw["auto_next_enabled"] is not None:
-            self.config.auto_next_enabled = bool(raw["auto_next_enabled"])
         ant = str(raw.get("auto_next_tier") or "").strip().lower()
         if ant in VALID_AUTO_NEXT_TIERS:
             self.config.auto_next_tier = ant
@@ -741,14 +788,14 @@ class MonitorController:
             self.config.epsilon = max(0.0, min(1.0, float(raw["epsilon"])))
 
     def _save_persisted_config(self) -> None:
-        if self.config_path is None:
+        if self.config_path is None or getattr(self, "_config_error", None) == "read_failed":
             return
         try:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
-                "execution_mode": self.config.execution_mode,
-                "default_execution_mode": self.config.default_execution_mode,
-                "auto_switch_real_on_game": self.config.auto_switch_real_on_game,
+                "execution_mode": "simulation",
+                "default_execution_mode": "simulation",
+                "auto_switch_real_on_game": False,
+                "record_training_data": False,
                 "click_delivery_mode": self.config.click_delivery_mode,
                 "auto_refocus_window": self.config.auto_refocus_window,
                 "restore_focus_after_click": self.config.restore_focus_after_click,
@@ -768,7 +815,7 @@ class MonitorController:
                 "max_click_retries": self.config.max_click_retries,
                 "afk_auto_recover": self.config.afk_auto_recover,
                 "afk_stall_timeout_sec": self.config.afk_stall_timeout_sec,
-                "auto_next_enabled": self.config.auto_next_enabled,
+                "auto_next_enabled": False,
                 "auto_next_tier": self.config.auto_next_tier,
                 "epsilon_enabled": self.config.epsilon_enabled,
                 "epsilon": self.config.epsilon,
@@ -777,11 +824,14 @@ class MonitorController:
                 "auto_next_max_games": self.config.auto_next_max_games,
                 "auto_next_settle_wait_sec": self.config.auto_next_settle_wait_sec,
             }
-            tmp = self.config_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            tmp.replace(self.config_path)
+            merged = {**getattr(self, "_saved_config", {}), **payload}
+            atomic_text(self.config_path, json.dumps(merged, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+            self._saved_config = merged
+            self._config_error = None
+            faults.recovered("monitor.settings_write")
         except Exception as exc:
-            _logger.warning("Failed to persist monitor config: %s", exc)
+            self._config_error = "write_failed"
+            faults.record("monitor.settings_write", exc)
 
     def _create_mortal_client(self) -> LiveEngineRouter:
         return LiveEngineRouter(
@@ -802,8 +852,8 @@ class MonitorController:
                     "message": message,
                 }
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            faults.record("monitor.trace", exc)
 
     def _record_anomaly(
         self,
@@ -875,17 +925,145 @@ class MonitorController:
             self._latest_risk_analysis={}
             self._verify_cond.notify_all()
 
+    def sync_model_revision(self):
+        with self._lock:
+            revision = self.mortal_client.revision
+            if self._model_revision != revision:
+                self.invalidate_recommendation()
+                self._model_revision = revision
+
+    def _poll_model_config(self):
+        """Reload only the inference endpoint and timeout. Bound listeners stay unchanged."""
+        try:
+            path = hud_config.config_path()
+            info = path.stat()
+            stamp = (path, info.st_mtime_ns, info.st_size, os.getenv("MORTAL_URL"),
+                     os.getenv("RIICHI_MORTAL_PORT"), os.getenv("RIICHI_MORTAL_TIMEOUT_SEC"))
+            if self._service_stamp == stamp and not self._service_warning:
+                return
+            service = hud_config.load()["service"]
+            url = service["mortal_url"]
+            timeout = service["mortal_timeout_sec"]
+            with self._lock:
+                previous_url, previous_timeout = self._last_service_values
+                if url != previous_url or timeout != previous_timeout:
+                    self._apply_model_endpoint(url if url != previous_url else self.config.mortal_url,
+                                               timeout if timeout != previous_timeout else self.config.mortal_timeout_sec)
+                self._last_service_values = url, timeout
+                self._service_stamp = stamp
+                self._service_warning = None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, hud_config.yaml.YAMLError) as exc:
+            faults.record("monitor.config", exc)
+            self._service_warning = "模型服务配置无效，继续使用上次有效配置"
+
+    def _apply_model_endpoint(self, url, timeout):
+        url, _, timeout = hud_config.validate_endpoint(url, timeout, hud_config.SERVICE)
+        if self.mortal_client.update_http_config(base_url=url, timeout_sec=timeout):
+            self.config.mortal_url = url.strip().rstrip("/")
+            self.config.mortal_timeout_sec = timeout
+            self.invalidate_recommendation()
+            self._model_revision = self.mortal_client.revision
+
     def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(patch, dict):
             raise ValueError("config patch must be an object")
+        if patch.get("auto_next_max_games") is not None:
+            patch = dict(patch, auto_next_max_games=continuation.parse_limit(patch["auto_next_max_games"]))
+        if patch.get("live_model_id") is not None and all(k == "live_model_id" or v is None for k, v in patch.items()):
+            # Worker startup may take seconds. Keep HUD reads available during warmup.
+            self.mortal_client.set_live_model(str(patch["live_model_id"]), warmup=True)
+            self.sync_model_revision()
+            with self._lock:
+                return self.config.to_dict()
         with self._lock:
-            rebuild_client = False
+            if patch.get("auto_switch_real_on_game") or str(patch.get("default_execution_mode")).lower().strip() == "real":
+                raise ValueError("真实操作只能在当前会话手动开启")
+            if (str(patch.get("execution_mode")).strip().lower() == "real" or patch.get("auto_next_enabled")) and self._guard_stopped():
+                raise ValueError("急停生效中，不能开启真实操作或续局")
+            if patch.get("record_training_data") and not replay_collection_enabled():
+                raise ValueError("请先开启牌谱收录，再选择是否保存本次会话的训练样本")
+            # Check the full patch before changing modes or saving partial settings.
+            import math
+            for key, value in patch.items():
+                if value is None:
+                    continue
+                if key.endswith("_sec") and (isinstance(value, bool) or not math.isfinite(float(value))):
+                    raise ValueError(f"Invalid duration: {key}")
+                if key in ("max_click_retries", "max_long_delays_per_round"):
+                    int(value)
+            new_url, new_timeout = self.config.mortal_url, self.config.mortal_timeout_sec
+            if patch.get("mortal_url") is not None or patch.get("mortal_timeout_sec") is not None:
+                new_url, _, new_timeout = hud_config.validate_endpoint(
+                    new_url if patch.get("mortal_url") is None else patch["mortal_url"],
+                    new_timeout if patch.get("mortal_timeout_sec") is None else patch["mortal_timeout_sec"],
+                    hud_config.SERVICE)
             if "execution_mode" in patch and patch["execution_mode"] is not None:
                 mode = str(patch["execution_mode"]).strip().lower()
                 if mode not in VALID_EXECUTION_MODES:
                     raise ValueError(
                         f"execution_mode must be one of {VALID_EXECUTION_MODES}, got '{mode}'"
                     )
+            if "default_execution_mode" in patch and patch["default_execution_mode"] is not None:
+                dm = str(patch["default_execution_mode"]).strip().lower()
+                if dm not in VALID_EXECUTION_MODES:
+                    raise ValueError(
+                        f"default_execution_mode must be one of {VALID_EXECUTION_MODES}, got '{dm}'"
+                    )
+            if "click_delivery_mode" in patch and patch["click_delivery_mode"] is not None:
+                cdm = str(patch["click_delivery_mode"]).strip().lower()
+                if cdm not in VALID_CLICK_DELIVERY_MODES:
+                    raise ValueError(
+                        f"click_delivery_mode must be one of {VALID_CLICK_DELIVERY_MODES}, got '{cdm}'"
+                    )
+            if "strategy" in patch and patch["strategy"] is not None:
+                strategy_name = str(patch["strategy"]).strip()
+                if strategy_name not in self.strategy_manager.list_strategies():
+                    raise ValueError(f"Unknown strategy '{strategy_name}'")
+            if "hero_seat" in patch and patch["hero_seat"] is not None:
+                seat = int(patch["hero_seat"])
+                if not (0 <= seat <= 3):
+                    raise ValueError("hero_seat must be in 0..3")
+            if "training_data_dir" in patch and patch["training_data_dir"] is not None:
+                tdir = str(patch["training_data_dir"]).strip()
+                if not tdir:
+                    raise ValueError("training_data_dir cannot be empty")
+            if "auto_next_tier" in patch and patch["auto_next_tier"] is not None:
+                raw_tier = str(patch["auto_next_tier"]).strip().lower()
+                alias_tier = {"auto": "auto_highest", "highest": "auto_highest"}.get(raw_tier, raw_tier)
+                if alias_tier not in VALID_AUTO_NEXT_TIERS:
+                    raise ValueError(f"auto_next_tier must be one of {VALID_AUTO_NEXT_TIERS}, got '{raw_tier}'")
+            if "auto_next_players" in patch and patch["auto_next_players"] is not None:
+                raw_pl = str(patch["auto_next_players"]).strip().lower()
+                if raw_pl not in VALID_AUTO_NEXT_PLAYERS:
+                    raise ValueError(f"auto_next_players must be one of {VALID_AUTO_NEXT_PLAYERS}, got '{raw_pl}'")
+            if "auto_next_round_mode" in patch and patch["auto_next_round_mode"] is not None:
+                raw_rm = str(patch["auto_next_round_mode"]).strip().lower()
+                alias_rm = {"hanchan": "south", "half": "south", "半庄": "south", "tonpu": "east", "东风": "east"}.get(raw_rm, raw_rm)
+                if alias_rm not in VALID_AUTO_NEXT_ROUND_MODES:
+                    raise ValueError(
+                        f"auto_next_round_mode must be 'south'(半庄/东南) or 'east'(东风), got '{raw_rm}'"
+                    )
+
+            old_endpoint = self.config.mortal_url, self.config.mortal_timeout_sec
+            endpoint_changed = (new_url, new_timeout) != old_endpoint
+            if endpoint_changed:
+                self._apply_model_endpoint(new_url, new_timeout)
+            if patch.get("live_model_id") is not None:
+                try:
+                    self.mortal_client.set_live_model(str(patch["live_model_id"]), warmup=True)
+                except Exception:
+                    if endpoint_changed:
+                        try:
+                            self._apply_model_endpoint(*old_endpoint)
+                        except Exception as rollback:
+                            faults.record("monitor.endpoint_rollback", rollback)
+                            raise RuntimeError("恢复模型地址失败") from rollback
+                    raise
+                self.invalidate_recommendation()
+                self._model_revision = self.mortal_client.revision
+
+            persist_needed = False
+            if "execution_mode" in patch and patch["execution_mode"] is not None:
                 if mode != self.config.execution_mode:
                     prev_mode = self.config.execution_mode
                     self.config.execution_mode = mode
@@ -907,15 +1085,9 @@ class MonitorController:
                         reason,
                     )
                     self._record_trace("MONITOR", f"执行模式切换: {prev_mode} -> {mode} ({reason})")
-                    self._save_persisted_config()
+                    persist_needed = True
 
-            persist_needed = False
             if "default_execution_mode" in patch and patch["default_execution_mode"] is not None:
-                dm = str(patch["default_execution_mode"]).strip().lower()
-                if dm not in VALID_EXECUTION_MODES:
-                    raise ValueError(
-                        f"default_execution_mode must be one of {VALID_EXECUTION_MODES}, got '{dm}'"
-                    )
                 self.config.default_execution_mode = dm
                 persist_needed = True
 
@@ -924,11 +1096,6 @@ class MonitorController:
                 persist_needed = True
 
             if "click_delivery_mode" in patch and patch["click_delivery_mode"] is not None:
-                cdm = str(patch["click_delivery_mode"]).strip().lower()
-                if cdm not in VALID_CLICK_DELIVERY_MODES:
-                    raise ValueError(
-                        f"click_delivery_mode must be one of {VALID_CLICK_DELIVERY_MODES}, got '{cdm}'"
-                    )
                 self.config.click_delivery_mode = cdm
                 self._sync_executor_delivery_mode()
                 persist_needed = True
@@ -959,23 +1126,6 @@ class MonitorController:
             )
             self.delay_controller.max_long_per_round = int(self.config.max_long_delays_per_round)
 
-            if persist_needed:
-                self._save_persisted_config()
-
-            if "mortal_url" in patch and patch["mortal_url"] is not None:
-                url = str(patch["mortal_url"]).strip()
-                if not url:
-                    raise ValueError("mortal_url cannot be empty")
-                self.config.mortal_url = url
-                rebuild_client = True
-
-            if "mortal_timeout_sec" in patch and patch["mortal_timeout_sec"] is not None:
-                timeout_val = float(patch["mortal_timeout_sec"])
-                if timeout_val <= 0:
-                    raise ValueError("mortal_timeout_sec must be > 0")
-                self.config.mortal_timeout_sec = timeout_val
-                rebuild_client = True
-
             cfg_persist = False
             if "auto_refocus_window" in patch and patch["auto_refocus_window"] is not None:
                 self.config.auto_refocus_window = bool(patch["auto_refocus_window"])
@@ -989,18 +1139,12 @@ class MonitorController:
                 self.config.fallback_to_click_queue = bool(patch["fallback_to_click_queue"])
 
             if "strategy" in patch and patch["strategy"] is not None:
-                strategy_name = str(patch["strategy"]).strip()
-                if strategy_name not in self.strategy_manager.list_strategies():
-                    raise ValueError(f"Unknown strategy '{strategy_name}'")
                 if strategy_name!=self.config.strategy: self.invalidate_recommendation()
-                self.config.strategy = strategy_name
                 self.strategy_manager.set_strategy(strategy_name)
+                self.config.strategy = strategy_name
                 cfg_persist = True
 
             if "hero_seat" in patch and patch["hero_seat"] is not None:
-                seat = int(patch["hero_seat"])
-                if not (0 <= seat <= 3):
-                    raise ValueError("hero_seat must be in 0..3")
                 self.config.hero_seat = seat
                 self.state_engine.hero_seat = seat
 
@@ -1009,9 +1153,6 @@ class MonitorController:
                 self.training_recorder.set_config(enabled=self.config.record_training_data)
 
             if "training_data_dir" in patch and patch["training_data_dir"] is not None:
-                tdir = str(patch["training_data_dir"]).strip()
-                if not tdir:
-                    raise ValueError("training_data_dir cannot be empty")
                 self.config.training_data_dir = tdir
                 self.training_recorder.set_config(output_dir=tdir)
 
@@ -1051,36 +1192,24 @@ class MonitorController:
                 self.config.real_click_redo_delay_sec = max(0.0, float(patch["real_click_redo_delay_sec"]))
 
             if "auto_next_tier" in patch and patch["auto_next_tier"] is not None:
-                raw_tier = str(patch["auto_next_tier"]).strip().lower()
-                alias_tier = {"auto": "auto_highest", "highest": "auto_highest"}.get(raw_tier, raw_tier)
-                if alias_tier not in VALID_AUTO_NEXT_TIERS:
-                    raise ValueError(f"auto_next_tier must be one of {VALID_AUTO_NEXT_TIERS}, got '{raw_tier}'")
                 if alias_tier != self.config.auto_next_tier:
                     self._runtime_blocked_tiers.clear()
                 self.config.auto_next_tier = alias_tier
                 cfg_persist = True
 
             if "auto_next_players" in patch and patch["auto_next_players"] is not None:
-                raw_pl = str(patch["auto_next_players"]).strip().lower()
-                if raw_pl not in VALID_AUTO_NEXT_PLAYERS:
-                    raise ValueError(f"auto_next_players must be one of {VALID_AUTO_NEXT_PLAYERS}, got '{raw_pl}'")
                 if raw_pl != self.config.auto_next_players:
                     self._runtime_blocked_tiers.clear()
                 self.config.auto_next_players = raw_pl
                 cfg_persist = True
 
             if "auto_next_round_mode" in patch and patch["auto_next_round_mode"] is not None:
-                raw_rm = str(patch["auto_next_round_mode"]).strip().lower()
-                alias_rm = {"hanchan": "south", "half": "south", "半庄": "south", "tonpu": "east", "东风": "east"}.get(raw_rm, raw_rm)
-                if alias_rm not in VALID_AUTO_NEXT_ROUND_MODES:
-                    raise ValueError(
-                        f"auto_next_round_mode must be 'south'(半庄/东南) or 'east'(东风), got '{raw_rm}'"
-                    )
                 self.config.auto_next_round_mode = alias_rm
                 cfg_persist = True
 
             if "auto_next_max_games" in patch and patch["auto_next_max_games"] is not None:
-                self.config.auto_next_max_games = max(0, int(patch["auto_next_max_games"]))
+                self.config.auto_next_max_games = patch["auto_next_max_games"]
+                continuation.update_limit(self._auto_next_state, self.config.auto_next_max_games)
                 cfg_persist = True
 
             if "auto_next_settle_wait_sec" in patch and patch["auto_next_settle_wait_sec"] is not None:
@@ -1097,24 +1226,44 @@ class MonitorController:
 
             self._refresh_tier_eligibility_snapshot()
 
-            if cfg_persist:
+            if cfg_persist or persist_needed:
                 self._save_persisted_config()
-
-            if rebuild_client:
-                self.mortal_client.update_http_config(
-                    base_url=self.config.mortal_url,
-                    timeout_sec=float(self.config.mortal_timeout_sec),
-                )
-
-            if "live_model_id" in patch and patch["live_model_id"] is not None:
-                self.mortal_client.set_live_model(str(patch["live_model_id"]))
-                self.invalidate_recommendation()
-
             cfg_out = self.config.to_dict()
 
         if stop_auto_next_needed:
             self.abort_auto_next(reason="config_disabled", click_cancel=True)
         return cfg_out
+
+    def _guard_stopped(self) -> bool:
+        guard = getattr(getattr(getattr(self, "runtime", None), "router", None), "execution_guard", None)
+        return guard is not None and guard.is_stopped is True
+
+    def input_allowed(self) -> bool:
+        return (self.config.execution_mode == "real" and not self._guard_stopped()
+                and not self._exec_stop.is_set())
+
+    def emergency_stop(self) -> None:
+        """The runtime has already latched the guard. Never send a game-side cancel here."""
+        self._auto_next_cancel.set()
+        self._auto_next_wake_event.set()
+        with self._lock:
+            self.config.execution_mode = self.config.default_execution_mode = "simulation"
+            self.config.auto_switch_real_on_game = False
+            self.config.auto_next_enabled = False
+            self._action_epoch += 1
+            self._awaiting_hero_epoch = -1
+            self._pending_hero_prompt_since = None
+            self._followup_stage = None
+            for task in self._exec_queue:
+                task.get("summary", {}).update(status="cancelled", ok=False, verified=False)
+            self._exec_queue.clear()
+            self._exec_cond.notify_all()
+            self._verify_cond.notify_all()
+            self._cancel_redo_timer()
+            self._auto_next_state.update(phase="aborted", active=False, cancel_pending=False,
+                                         abort_reason="emergency_stop", last_action="已急停")
+            self._last_mode_switch_reason = "emergency_stop"
+            self._last_mode_change_ts_ms = int(time.time() * 1000)
 
     def set_execution_mode(self, mode: str, *, reason: str = "manual") -> Dict[str, Any]:
         with self._lock:
@@ -1123,7 +1272,7 @@ class MonitorController:
                 self._manual_override_hwnds.add(int(self._last_seen_game_hwnd))
             updated = self.update_config({"execution_mode": mode, "_reason": reason})
         if str(updated.get("execution_mode")) == "simulation":
-            self.abort_auto_next(reason=f"execution_mode_{reason}", click_cancel=True)
+            self.abort_auto_next(reason=f"execution_mode_{reason}", click_cancel=False, disable_config=True)
         return {
             "ok": True,
             "previous_mode": prev,
@@ -1138,14 +1287,14 @@ class MonitorController:
         *,
         source: str = "window_detect",
     ) -> Dict[str, Any]:
-        """Auto-switch execution_mode to 'real' when game window appears or launches."""
+        """Track the game window for status only. Detection never grants permission to click."""
         info = enrich_window_info(win if win is not None else detect_game_window())
         executor = getattr(self.runtime, "real_executor", None)
         if executor is not None and hasattr(executor, "_record_window_size_if_changed"):
             try:
                 executor._record_window_size_if_changed(info)
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("monitor.window_metrics", exc)
 
         detected = bool(info.get("detected"))
         hwnd = int(info.get("hwnd") or 0) if detected and info.get("hwnd") else 0
@@ -1162,66 +1311,25 @@ class MonitorController:
                 }
 
             self._last_seen_game_hwnd = hwnd
-            if not self.config.auto_switch_real_on_game:
-                return {
-                    "switched": False,
-                    "game_detected": True,
-                    "hwnd": hwnd,
-                    "execution_mode": self.config.execution_mode,
-                    "reason": "auto_switch_disabled",
-                }
-            if hwnd in self._auto_switched_hwnds or hwnd in self._manual_override_hwnds:
-                return {
-                    "switched": False,
-                    "game_detected": True,
-                    "hwnd": hwnd,
-                    "execution_mode": self.config.execution_mode,
-                }
-            self._auto_switched_hwnds.add(hwnd)
-            if self.config.execution_mode == "real":
-                return {
-                    "switched": False,
-                    "game_detected": True,
-                    "hwnd": hwnd,
-                    "execution_mode": "real",
-                }
-
-            prev = self.config.execution_mode
-            self._stats["auto_real_switches"] += 1
-            reason = f"auto:{source}:hwnd={hwnd}"
-            self.update_config({"execution_mode": "real", "_reason": reason})
-            _logger.info(
-                "[Monitor] 检测到游戏窗口 (hwnd=%s, %sx%s, title=%s)，自动切换 execution_mode: %s -> real",
-                hwnd,
-                info.get("width"),
-                info.get("height"),
-                info.get("title"),
-                prev,
-            )
             return {
-                "switched": True,
-                "previous_mode": prev,
-                "execution_mode": "real",
-                "game_detected": True,
-                "hwnd": hwnd,
-                "source": source,
+                "switched": False, "game_detected": True, "hwnd": hwnd,
+                "execution_mode": self.config.execution_mode, "reason": "auto_switch_disabled",
             }
 
     def start_game_watcher(self, interval_sec: float = 1.5) -> None:
-        self._ensure_exec_worker_started()
         if self._watcher_thread is not None and self._watcher_thread.is_alive():
             return
         self._watcher_stop.clear()
+        self._ensure_exec_worker_started()
         poll_s = max(0.5, float(interval_sec))
 
         def _loop() -> None:
             while not self._watcher_stop.is_set():
                 try:
-                    res = self.maybe_auto_switch_real_mode(source="watcher")
-                    if res.get("switched") and getattr(self.runtime, "event_bus", None) is not None:
-                        _logger.info("Monitor auto-switched to real via watcher: %s", res)
-                except Exception:
-                    pass
+                    self.maybe_auto_switch_real_mode(source="watcher")
+                    faults.recovered("monitor.window")
+                except Exception as exc:
+                    faults.record("monitor.window", exc)
                 try:
                     self._check_transport()
                     if not self._relay_lost and not self._game_closed:
@@ -1233,11 +1341,24 @@ class MonitorController:
                         and not self._auto_next_state.get("active")
                         and not (self._auto_next_thread is not None and self._auto_next_thread.is_alive())
                         and self._auto_next_state.get("phase") not in ("aborted", "max_games_reached", "matched_starting", "in_game")
-                        and (time.time() * 1000.0 - float(self._auto_next_state.get("updated_at_ms") or 0)) >= 12000.0
+                        and (
+                            time.time() * 1000.0 - float(self._auto_next_state.get("updated_at_ms") or 0)
+                        ) >= (
+                            min(60000.0, 12000.0 * (2 ** min(3, int(getattr(self, "_auto_next_crash_streak", 0)))))
+                            if self._auto_next_state.get("phase") == "error"
+                            else 12000.0
+                        )
                     ):
                         self.start_auto_next_sequence(trigger="watcher_resume", async_run=True, require_enabled=True)
-                except Exception:
-                    _logger.exception("Monitor watchdog failed")
+                    faults.recovered("monitor.watchdog")
+                except Exception as exc:
+                    faults.record("monitor.watchdog", exc)
+                try:
+                    self._poll_model_config()
+                    if not self._service_warning:
+                        faults.recovered("monitor.config")
+                except Exception as exc:
+                    faults.record("monitor.config", exc)
                 self._watcher_stop.wait(poll_s)
 
         self._watcher_thread = threading.Thread(
@@ -1246,6 +1367,36 @@ class MonitorController:
             daemon=True,
         )
         self._watcher_thread.start()
+        MonitorController._prewarm_local(self)
+
+    def _prewarm_local(self):
+        if getattr(self.runtime, "profile", None) != "default":
+            return
+        warm = getattr(self.mortal_client, "prewarm_async", None)
+        if callable(warm):
+            try:
+                warm()
+            except Exception as exc:
+                faults.record("monitor.prewarm", exc)
+
+    def _round_incomplete(self):
+        state = self.state_engine
+        if not state.kyoku_active:
+            last = getattr(state, "last_event", None)
+            return not (isinstance(last, dict) and last.get("type") in
+                        ("hora", "end_kyoku", "ryukyoku", "end_game"))
+        hands = getattr(state, "hands", None)
+        seat = getattr(state, "hero_seat", None)
+        if not isinstance(hands, (list, tuple, dict)) or type(seat) is not int:
+            return False
+        hand = hands.get(seat) if isinstance(hands, dict) else hands[seat] if 0 <= seat < len(hands) else None
+        if not hand or "?" in hand:
+            return True
+        melds = getattr(state, "melds", None)
+        if isinstance(melds, (tuple, list, dict)):
+            groups = melds.get(seat) if isinstance(melds, dict) else melds[seat] if 0 <= seat < len(melds) else None
+            return groups is None or len(hand) + 3 * len(groups) not in (13, 14)
+        return False
 
     def _heartbeat(self, active, pid=None):
         if isinstance(pid,int) and pid>0 and pid!=self._managed_pid:
@@ -1253,48 +1404,69 @@ class MonitorController:
             self._managed_pid=pid if any(proc.pid==pid and "--no-exec-bridge" in
                 (proc.info.get("cmdline") or []) for proc in _service_py_procs(False)) else None
         with self._lock:
-            self._relay_seen = time.monotonic()
-            force_req = bool(getattr(self, "_force_resync_requested", False))
+            now = time.monotonic()
+            self._relay_seen = now
+            if self._resync_lock.locked():
+                return {"ok": True, "need_resync": False}
             if not active:
-                # Never leave a pre-match force_resync armed into the next match's opening turn!
-                if force_req:
-                    self._force_resync_requested = False
-                force_req = False
-            need = bool(active and (force_req or self._relay_lost or self._game_closed or not self.state_engine.game_started))
-            if force_req and need:
                 self._force_resync_requested = False
-            if self._relay_lost and not active and not self._game_closed:
-                # 中继已经正常发来大厅心跳（当前不在对局中），立即解除 _relay_lost 锁死，避免下一局所有点击被 0ms 取消
-                self._relay_lost = False
-                self._relay_next = 0.0
-                self._relay_retries = 0
-                self._relay_phase = "idle"
-                return {"ok":True,"need_resync":False}
+                if self._relay_lost and self.state_engine.kyoku_active and not self._game_closed:
+                    # A lobby heartbeat cannot establish continuity of an interrupted round.
+                    self._relay_phase = "syncing"
+                else:
+                    self._mark_relay_ready("idle")
+                return {"ok": True, "need_resync": False}
+            forced = self._force_resync_requested
+            need = (forced or self._relay_lost or self._game_closed or self._resync_attempts > 0
+                    or not self.state_engine.game_started or MonitorController._round_incomplete(self))
             if not need:
-                self._relay_next=0.
-                self._relay_lost = False
-                self._relay_retries = 0
-                self._relay_phase = "online" if active else "idle"
-            return {"ok":True,"need_resync":need}
+                self._mark_relay_ready("online")
+                return {"ok": True, "need_resync": False}
+            self._relay_phase = "syncing"
+            if not forced and now < self._resync_due:
+                return {"ok": True, "need_resync": False}
+            self._force_resync_requested = False
+            self._resync_due = now + continuation.reconnect_delay(self._resync_attempts)
+            self._resync_attempts += 1
+            return {"ok": True, "need_resync": True}
+
+    def _mark_relay_ready(self, phase):
+        # Called with the controller lock held.
+        self._relay_phase = phase
+        self._relay_lost = False
+        self._relay_next = self._resync_due = 0.0
+        self._relay_retries = self._resync_attempts = 0
+        self._active_anomalies.pop("transport_interrupted", None)
 
     def _check_transport(self):
         now=time.monotonic()
         with self._lock:
+            if self._watcher_stop.is_set() or self._resync_lock.locked():
+                return
             if self._game_closed or not self.state_engine.kyoku_active or self._relay_seen is None:
                 return
-            if now-self._relay_seen < 8 or now<self._relay_next:
+            last_seen = self._relay_seen
+            if now - last_seen < 8 or now < self._relay_next:
                 return
             first=not self._relay_lost
             self._relay_lost=True
             self._relay_phase="reconnecting"
-            self._relay_next=now+min(30,3*2**min(4,self._relay_retries))
+            self._relay_next = now + continuation.reconnect_delay(self._relay_retries)
             self._relay_retries+=1
             if first:
+                self._resync_due = 0.0
+                self._resync_attempts = 0
+                self._awaiting_hero_epoch = -1
+                self._followup_stage = None
+                self._latest_decision_analysis = {}
+                self._latest_risk_analysis = {}
                 self._action_epoch+=1
                 self._latest_operation_list=[]
                 self._pending_hero_prompt_since=None
                 self._last_decision=self._last_decision_summary=None
                 self._verify_cond.notify_all()
+                self._cancel_redo_timer()
+                self._record_anomaly("transport_interrupted", "warning", "心跳中断，等待重新同步牌局", active=True)
         if first:
             _logger.warning("Telemetry heartbeat expired, invalidated pending actions")
             frame=getattr(self.runtime.real_executor,"_last_client_frame",None)
@@ -1302,45 +1474,50 @@ class MonitorController:
                 try:
                     path=Path(__file__).resolve().parent.parent/"logs"/"disconnect_snapshot.png"
                     path.parent.mkdir(exist_ok=True)
-                    Image.fromarray(frame).save(path)
+                    save_rgb_image(path, frame)
                 except Exception:
                     _logger.exception("Could not save last frame")
         # A local relay may have no TCP listener. Only a fresh heartbeat proves recovery.
-        if self._managed_pid and self._relay_retries<=3 and self.config.execution_mode=="real":
+        def still_disconnected():
+            with self._lock:
+                return (not self._watcher_stop.is_set() and not self._resync_lock.locked()
+                        and not self._game_closed and self._relay_lost and self._relay_seen == last_seen)
+
+        if self._managed_pid and self._relay_retries <= 3 and self.config.execution_mode == "real":
             from backend.control_panel import recover_relay_if_missing
-            if not self._watcher_stop.is_set() and not self._game_closed and recover_relay_if_missing():
+            if still_disconnected() and recover_relay_if_missing():
                 _logger.warning("Restarted missing local relay, awaiting game sync")
-        self.runtime.connect_majsoul()
+        if still_disconnected():
+            self.runtime.connect_majsoul()
 
     def stop_game_watcher(self) -> None:
         self._watcher_stop.set()
-        t = self._watcher_thread
-        if t is not None and t.is_alive():
-            t.join(timeout=1.5)
-        self._watcher_thread = None
         self._exec_stop.set()
+        self._auto_next_cancel.set()
+        self._auto_next_wake_event.set()
+        self._cancel_redo_timer()
         with self._exec_cond:
             self._exec_queue.clear()
             self._exec_cond.notify_all()
         with self._verify_cond:
             self._verify_cond.notify_all()
-        et = self._exec_thread
-        if et is not None and et.is_alive():
-            et.join(timeout=1.5)
-        self._exec_thread = None
-        self._auto_next_cancel.set()
-        self._auto_next_wake_event.set()
-        at = self._auto_next_thread
-        if at is not None and at.is_alive():
-            at.join(timeout=1.5)
-        self._auto_next_thread = None
+        for attr in ("_watcher_thread", "_exec_thread", "_auto_next_thread"):
+            worker = getattr(self, attr)
+            if worker is None or worker is threading.current_thread():
+                continue
+            if worker.is_alive():
+                worker.join(timeout=1.5)
+            with self._lock:
+                if not worker.is_alive() and getattr(self, attr) is worker:
+                    setattr(self, attr, None)
+        if self._auto_next_thread is None:
+            self._invalidate_navigation_frame()
 
     def _ensure_exec_worker_started(self) -> None:
-        if self._exec_stop.is_set():
-            self._exec_stop.clear()
         with self._lock:
             if self._exec_thread is not None and self._exec_thread.is_alive():
                 return
+            self._exec_stop.clear()
             self._exec_thread = threading.Thread(
                 target=self._exec_worker_loop,
                 name="monitor-real-executor",
@@ -1363,7 +1540,7 @@ class MonitorController:
             try:
                 expected_epoch = int(task["expected_epoch"])
                 with self._lock:
-                    if expected_epoch != self._action_epoch or self.config.execution_mode != "real":
+                    if not self._is_epoch_active(expected_epoch):
                         if task.get("hand")==MonitorController._hand_key(self) and not task.get("force_queue"):
                             MonitorController._input_failure(self, "expired_in_queue")
                         task.get("summary",{}).update(status="superseded",ok=False,verified=False)
@@ -1395,6 +1572,7 @@ class MonitorController:
                 _logger.warning("Monitor async click worker error: %s", exc)
 
     def _check_afk_stall_watchdog(self) -> None:
+        if _QUEUE_CHECK_ONLY: return
         if not self.config.afk_auto_recover or self.config.execution_mode != "real":
             return
         now = time.time()
@@ -1457,6 +1635,8 @@ class MonitorController:
         """Recover from AFK / idle-timeout / connection hiccup by clicking '是/确定' and resuming play."""
         now = time.time()
         with self._lock:
+            if not self.input_allowed():
+                return dict(ok=False, reason="input_disabled", dialog_clicks=[], redecided=False, redecide=None)
             if click_dialog and now-self._last_afk_recover_ts<2.0:
                 return dict(ok=False,reason="recovery_cooldown",dialog_clicks=[],redecided=False,redecide=None)
             self._last_afk_recover_ts = now
@@ -1475,7 +1655,7 @@ class MonitorController:
 
         win = enrich_window_info(detect_game_window())
         dialog_clicks: List[Dict[str, Any]] = []
-        if click_dialog and (self.config.execution_mode == "real" or force_queue) and (win.get("detected") or force_queue):
+        if click_dialog and self.input_allowed() and (win.get("detected") or force_queue):
             bg_mode = "send_input" if self.config.auto_refocus_window else self._effective_bg_mode()
             if not force_queue and self.config.auto_refocus_window and win.get("detected"):
                 ensure_game_window_focused(win, auto_refocus=True)
@@ -1525,6 +1705,23 @@ class MonitorController:
             "redecide": redecide_out,
         }
 
+    def _reset_game_navigation(self):
+        """Called under the controller lock. Preserve quotas, manual stop and review history."""
+        self._pending_hero_prompt_since = None
+        self._awaiting_hero_epoch = -1
+        self._followup_stage = None
+        self._latest_operation_list = []
+        self._last_decision = self._last_decision_summary = None
+        self._latest_decision_analysis = {}
+        self._latest_risk_analysis = {}
+        self._match_queue_confirmed = self._match_queue_protocol_confirmed = False
+        self._match_queue_confirmed_at = 0.0
+        self._auto_next_match_error = None
+        self._runtime_blocked_tiers.clear()
+        self._auto_next_state.pop("queue_confirmed_by", None)
+        self._auto_next_state.update(cancel_pending=False, last_error=None)
+        self._invalidate_navigation_frame()
+
     def reset_session(self, hero_seat: Optional[int] = None, is_3p: Optional[bool] = None) -> None:
         with self._lock:
             self.training_recorder.flush_pending(
@@ -1547,6 +1744,15 @@ class MonitorController:
             self._latest_decision_analysis = {}
             self._latest_risk_analysis = {}
             self._last_decision = None
+
+            MonitorController._reset_receipts(self)
+        MonitorController._prewarm_local(self)
+
+    def _reset_receipts(self, *, advancing=False):
+        self._feedback_history.clear()
+        self._active_anomalies.pop("action_mismatch", None)
+        self._active_anomalies.pop("click_unconfirmed", None)
+        self._receipt_floor = self._action_epoch + int(advancing)
 
     def _collect_visible_tiles(self) -> List[str]:
         visible: List[str] = []
@@ -1635,8 +1841,8 @@ class MonitorController:
             notify_fn = getattr(self.runtime, "notify_hud_push", None)
             if callable(notify_fn):
                 notify_fn(f"hud_{event_type}")
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.error("HUD publish failed (%s)", type(exc).__name__)
 
     @staticmethod
     def _is_timeout_exception(exc: Exception, elapsed_sec: float, timeout_sec: float) -> bool:
@@ -1650,7 +1856,10 @@ class MonitorController:
     def _resolve_reach(self,seat,events,ops,decision,t0,timeout):
         """Only the caller owns the decision. Late worker results never dispatch."""
         import math
-        from mhm.convert import MS_TILE_2_MJAI_TILE
+        try:
+            from mhm_bridge.convert import MS_TILE_2_MJAI_TILE
+        except ImportError:
+            from mhm.convert import MS_TILE_2_MJAI_TILE
         from backend.training_recorder import _compute_shanten
         state=self.state_engine
         hand=list(state.hands[seat])
@@ -1737,6 +1946,8 @@ class MonitorController:
         mjai_msg: Dict[str, Any],
         operation_list: Sequence[Dict[str, Any]],
     ) -> Tuple[Optional[DecisionResult], Optional[str], float]:
+        model_name = self.mortal_client.active_model_id
+        self.sync_model_revision()
         players_now = 3 if self.state_engine.is_3p else 4
         if not self.mortal_client.supports_players(players_now):
             self._stats["decisions_skipped"] += 1
@@ -1754,6 +1965,8 @@ class MonitorController:
                 timeout=timeout_sec,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        except ModelChanged:
+            return None, None, (time.perf_counter() - t0) * 1000.0
         except Exception as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             elapsed_sec = elapsed_ms / 1000.0
@@ -1764,7 +1977,7 @@ class MonitorController:
                 self._record_anomaly(
                     "mortal_timeout",
                     "warning",
-                    f"Mortal 超时 ({elapsed_ms:.0f}ms / {timeout_sec:.1f}s)，已跳过决策",
+                    f"{model_name} 超时 ({elapsed_ms:.0f}ms / {timeout_sec:.1f}s)，已跳过决策",
                     active=True,
                     details={"elapsed_ms": round(elapsed_ms, 2), "timeout_sec": timeout_sec, "error": str(exc)},
                 )
@@ -1775,7 +1988,7 @@ class MonitorController:
                 self._record_anomaly(
                     "mortal_error",
                     "error",
-                    f"Mortal 推理失败: {exc}",
+                    f"{model_name} 推理失败: {exc}",
                     active=True,
                     details={"elapsed_ms": round(elapsed_ms, 2), "error": str(exc)},
                 )
@@ -1788,7 +2001,7 @@ class MonitorController:
             self._record_anomaly(
                 "mortal_timeout",
                 "warning",
-                f"Mortal 响应耗时 {elapsed_ms:.0f}ms 超过阈值 {timeout_sec:.1f}s，已跳过执行",
+                f"{model_name} 响应耗时 {elapsed_ms:.0f}ms 超过阈值 {timeout_sec:.1f}s，已跳过执行",
                 active=True,
                 details={"elapsed_ms": round(elapsed_ms, 2), "timeout_sec": timeout_sec},
             )
@@ -1840,6 +2053,8 @@ class MonitorController:
                             seat=hero_seat,
                             explicit_consumed=[chosen_tile],
                         )
+                except ModelChanged:
+                    return None, None, (time.perf_counter() - t0) * 1000.0
                 except Exception as exc:
                     _logger.warning("Monitor at_kan_select evaluate failed: %s", exc)
                     chosen_tile=None
@@ -1925,8 +2140,8 @@ class MonitorController:
         if t is not None:
             try:
                 t.cancel()
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("monitor.timer_cancel", exc)
 
     def _schedule_redo_confirmation(
         self,
@@ -1947,14 +2162,14 @@ class MonitorController:
             if self._redo_timer is not None:
                 try:
                     self._redo_timer.cancel()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("monitor.timer_replace", exc)
             self._redo_seq += 1
             seq = self._redo_seq
 
             def _fire_redo() -> None:
                 with self._lock:
-                    if seq != self._redo_seq or self.config.execution_mode != "real":
+                    if seq != self._redo_seq or not self.input_allowed():
                         return
                     if not self.state_engine.kyoku_active:
                         return
@@ -1976,6 +2191,9 @@ class MonitorController:
             timer.start()
 
     def _is_epoch_active(self, expected_epoch: Optional[int]) -> bool:
+        if _QUEUE_CHECK_ONLY: return False
+        if not self.input_allowed():
+            return False
         if expected_epoch is None:
             return True
         with self._lock:
@@ -1993,14 +2211,14 @@ class MonitorController:
             return self._is_epoch_active(expected_epoch)
         if expected_epoch is None:
             time.sleep(wait_s)
-            return True
+            return self._is_epoch_active(expected_epoch)
         deadline = time.monotonic() + wait_s
         with self._verify_cond:
             while True:
                 if (
                     int(expected_epoch) != int(self._action_epoch)
                     or self.config.execution_mode != "real"
-                    or self._exec_stop.is_set() or self._relay_lost or self._sync_pending or self._game_closed
+                    or self._guard_stopped() or self._exec_stop.is_set() or self._relay_lost or self._sync_pending or self._game_closed
                 ):
                     return False
                 timing = getattr(_input_guard, "timing", None)
@@ -2108,11 +2326,31 @@ class MonitorController:
                 return "unconfirmed","table_advanced_without_matching_event"
         return "unconfirmed","cancel_pending" if cancel else "no_matching_event"
 
+    def _receipt_events(self, epoch, since):
+        # Events carry the epoch immediately BEFORE application. A request does
+        # not advance it. Only contiguous metadata may bridge a multi-step turn.
+        expected = epoch
+        events = []
+        for tick, seq, event in self._feedback_events:
+            if tick < since or seq < epoch:
+                continue
+            kind = event.get("type")
+            if seq != expected or kind in ("session_reset", "start_game", "start_kyoku"):
+                events.append({"type": "session_reset"})
+                break
+            events.append(event)
+            if kind in ("client_operation", "cancel_request"):
+                continue
+            if kind not in ("reach", "reach_accepted", "dora", "hora"):
+                break
+            expected += 1
+        return events
+
     def _outcome(self,action,epoch,since,timeout):
         deadline=time.monotonic()+timeout
         with self._verify_cond:
             while True:
-                events=[ev for tick,seq,ev in self._feedback_events if tick>=since and seq>=epoch]
+                events=MonitorController._receipt_events(self, epoch, since)
                 status,reason=self._judge_action(action,events,int(self.state_engine.hero_seat))
                 left=deadline-time.monotonic()
                 if status=="unconfirmed" and any(e.get("type") in ("session_reset","start_game","start_kyoku") for e in events):
@@ -2126,12 +2364,18 @@ class MonitorController:
         entry=dict(action=action,status=status,reason=reason,result=result,timestamp_ms=int(time.time()*1000),
                    attempt_id=getattr(_input_guard,"attempt_id",None),
                    mouse=list(getattr(_input_guard,"receipts",())))
+        timing = getattr(_input_guard, "timing", None) or {}
+        entry["epoch"] = timing.get("epoch", self._action_epoch)
+        if entry["epoch"] < vars(self).get("_receipt_floor", -1):
+            return
         if status=="planning": entry.update(attempt_id=None,mouse=[])
         if status in ("retrying","rejected","unconfirmed","mismatch","skipped") and self.config.execution_mode=="real":
             MonitorController._input_failure(self, reason, getattr(_input_guard,"timing",None))
         with self._lock:
             if not hasattr(self,"_feedback_history"):
                 self._feedback_history=deque(maxlen=20)
+            if entry["epoch"] < vars(self).get("_receipt_floor", -1):
+                return
             self._feedback_history.append(entry)
         notify=getattr(getattr(self,"runtime",None),"notify_hud_push",None)
         if callable(notify) and status in ("observed","sent","confirmed","retrying","unconfirmed","mismatch","rejected","skipped"):
@@ -2180,6 +2424,8 @@ class MonitorController:
                 try:
                     if "_prompt_deadline" in action and time.monotonic()>=hard_stop:
                         raise RuntimeError("Prompt deadline exceeded")
+                    if not self._is_epoch_active(epoch):
+                        raise RuntimeError("Pending action cancelled")
                     return bool(executor.send_action(action))
                 except RuntimeError as exc:
                     if (force_queue or epoch is None or _input_guard.press_time is not None
@@ -2292,7 +2538,7 @@ class MonitorController:
         name=action.get("action","")
         while time.monotonic()<deadline:
             with self._lock:
-                events=[e for t,k,e in self._feedback_events if t>=since and k>=epoch]
+                events=MonitorController._receipt_events(self, epoch, since)
                 status,detail=MonitorController._judge_action(action,events,int(self.state_engine.hero_seat))
                 if status!="unconfirmed" or detail!="no_matching_event": return status,detail
                 if not self._is_epoch_active(epoch): return "unconfirmed","prompt_closed"
@@ -2330,13 +2576,11 @@ class MonitorController:
                     f"checking:{reason}:probe={probes}:remaining_ms={max(0,round(1000*(deadline-time.monotonic())))}")
                 if probes==1 and not requested and name.startswith(("discard:","dahai")):
                     try:
-                        from PIL import Image
                         folder=Path(__file__).resolve().parent.parent/"logs"
                         for tag in ("last_hand_frame","probe_frame"):
                             frame=getattr(_input_guard,tag,None)
                             if frame is not None:
-                                Image.fromarray(frame[int(.72*len(frame)):]).save(
-                                    folder/f"discard_retry_{tag}.png",compress_level=1)
+                                save_rgb_image(folder/f"discard_retry_{tag}.png", frame[int(.72*len(frame)):])
                     except Exception:
                         _logger.debug("Discard recovery crop unavailable",exc_info=True)
             with self._verify_cond:
@@ -2347,9 +2591,11 @@ class MonitorController:
                     deadline=min(deadline,time.monotonic()+1.6)
                 self._verify_cond.wait(min(.08 if requested else .045,left))
         with self._lock:
-            events=[e for t,k,e in self._feedback_events if t>=since and k>=epoch]
+            events=MonitorController._receipt_events(self, epoch, since)
         status,detail=MonitorController._judge_action(action,events,int(self.state_engine.hero_seat))
         if status!="unconfirmed": return status,detail
+        if not probes and reason == "deadline":
+            return "unconfirmed", "receipt_timeout_before_probe"
         return "unconfirmed",f"deadline:{reason}:probes={probes}"
 
     def _hand_key(self):
@@ -2388,6 +2634,8 @@ class MonitorController:
             _logger.warning("Unable to write input timing")
 
     def _execute_real_actions(self, actions, *, force_queue, expected_epoch=None, verify_click=False):
+        if _QUEUE_CHECK_ONLY:
+            return {"executed": False, "skipped": True, "reason": "queue_check_only"}
         if force_queue or not actions:
             return MonitorController._dispatch_timed(self, actions, force_queue=force_queue,
                 expected_epoch=expected_epoch, verify_click=verify_click, timing={})
@@ -2456,8 +2704,10 @@ class MonitorController:
         if hasattr(executor, "interaction") and hasattr(executor.interaction, "set_background_mode"):
             try:
                 executor.interaction.set_background_mode(bg_mode)
-            except Exception:
-                pass
+                faults.recovered("monitor.delivery")
+            except Exception as exc:
+                faults.record("monitor.delivery", exc)
+                raise RuntimeError("输入模式同步失败，未发送操作") from exc
 
         first_act_key = (
             str(actions[0].get("action") or "").split(":", 1)[0].strip().lower()
@@ -2556,6 +2806,11 @@ class MonitorController:
                 "MONITOR_DELAY",
                 f"思考+动画等待 {delay_sec:.2f}s ({delay_info['kind']}, floor={settle_floor:.2f}s, 局={self.state_engine.bakaze}{self.state_engine.kyoku})",
             )
+            if delay_sec > 0 and hasattr(self.runtime, "notify_hud_push"):
+                try:
+                    self.runtime.notify_hud_push("monitor_delay")
+                except Exception as exc:
+                    faults.record("monitor.delay_push", exc)
             wait_start = time.monotonic()
             timing["delaying"] = True
             try:
@@ -2792,8 +3047,7 @@ class MonitorController:
                         # A manual action may have beaten the press. Never credit it to the mouse.
                         with self._verify_cond:
                             def observed_events():
-                                return [event for tick,seq,event in self._feedback_events
-                                        if tick>=dispatch_start and seq>=expected_epoch]
+                                return MonitorController._receipt_events(self, expected_epoch, dispatch_start)
                             events=observed_events()
                             if events and all(ev.get("type") in ("client_operation","cancel_request") for ev in events):
                                 # Wait at most once for an in-flight request. Never restart its clock.
@@ -3063,13 +3317,17 @@ class MonitorController:
                             else:
                                 self._stats["verified_clicks_succeeded"]+=1
                         self._clear_anomaly("click_unconfirmed")
+                        self._clear_anomaly("action_mismatch")
                     elif status=="mismatch":
                         all_ok=False
                         self._record_anomaly("action_mismatch","error",
-                            f"动作不一致 {act_payload.get('action')} / {verify_reason}",active=True)
+                            f"动作不一致 {act_payload.get('action')} / {verify_reason}",
+                            active=expected_epoch >= vars(self).get("_receipt_floor", -1),
+                            details={"epoch": expected_epoch, "attempt_id": getattr(_input_guard, "attempt_id", None)})
                     else:
                         all_ok=False
-                        self._record_anomaly("click_unconfirmed","warning",f"{act_payload.get('action')} / {verify_reason}",active=True)
+                        self._record_anomaly("click_unconfirmed","warning",f"{act_payload.get('action')} / {verify_reason}",
+                            active=verify_reason != "context_closed" and expected_epoch >= vars(self).get("_receipt_floor", -1))
                         self._record_trace("UNCONFIRMED",f"{act_payload.get('action')} / {verify_reason}")
                 break
         finally:
@@ -3236,7 +3494,7 @@ class MonitorController:
                 }
                 self._ensure_exec_worker_started()
                 with self._exec_cond:
-                    if self._action_epoch!=dispatch_epoch: return None
+                    if not self._is_epoch_active(dispatch_epoch): return None
                     for pending in self._exec_queue:
                         if pending.get("hand")==dispatch_hand and not pending.get("force_queue"):
                             MonitorController._input_failure(self, "superseded_in_queue")
@@ -3505,17 +3763,15 @@ class MonitorController:
             if ev_type == "start_kyoku":
                 self._game_closed=False
                 self._sync_pending=False
-                self._relay_lost=False
-                self._relay_next=0.0
-                self._relay_retries=0
-                self._relay_phase="online"
+                if not self._resync_lock.locked():
+                    self._mark_relay_ready("online")
                 self._round_identity = identity
+                MonitorController._reset_receipts(self, advancing=True)
             elif ev_type == "start_game":
+                self._reset_game_navigation()
                 self._game_closed=False
-                self._relay_lost=False
-                self._relay_next=0.0
-                self._relay_retries=0
-                self._relay_phase="online"
+                if not self._relay_lost and not self._resync_attempts and not self._resync_lock.locked():
+                    self._mark_relay_ready("online")
                 self._round_identity = None
                 if self._match_started_at <= 0.0 or (time.monotonic() - self._match_started_at) > 20.0:
                     self._match_started_at = time.monotonic()
@@ -3614,7 +3870,7 @@ class MonitorController:
             return raw_type
         try:
             return MsgType(int(raw_type))
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             return raw_type
 
     def _capture_majsoul_round_outcome(self, parse_msg: Dict[str, Any]) -> None:
@@ -3682,11 +3938,8 @@ class MonitorController:
         with self._lock:
             self._stats["majsoul_messages"] += 1
             self._relay_seen=time.monotonic()
-            if self._relay_lost and self.state_engine.kyoku_active:
-                self._relay_lost = False
-                self._relay_next = 0.0
-                self._relay_retries = 0
-                self._relay_phase = "online"
+            if self._relay_lost:
+                self._relay_phase = "syncing"
 
         msg = dict(parse_msg)
         if "type" in msg:
@@ -3764,8 +4017,8 @@ class MonitorController:
             if member and not bridge.accountId:
                 try:
                     bridge.accountId = int(member)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("monitor.account_id", exc)
             msg_data = msg.get("data")
             if (
                 msg.get("type") == MsgType.Res
@@ -3791,8 +4044,8 @@ class MonitorController:
                         smgr.update_from_view_slots(vlist[use_i].get("values") or [])
                 elif method == ".lq.Lobby.useCommonView":
                     smgr.refresh_from_relay_account(bridge.accountId or None)
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("monitor.skin_update", exc)
 
         # Capture ranked eligibility levels & lobby queue feedback for Auto-Next
         msg_data = msg.get("data")
@@ -3816,11 +4069,12 @@ class MonitorController:
             should_resume_after_relogin = False
             with self._lock:
                 had_stale_queue = bool(self._match_queue_confirmed or self._match_queue_protocol_confirmed)
+                self._auto_next_state.pop("queue_confirmed_by", None)
                 self._match_queue_confirmed = False
                 self._match_queue_protocol_confirmed = False
                 self._auto_next_match_error = None
                 self._auto_next_state["cancel_pending"] = False
-                if had_stale_queue or self._auto_next_state.get("phase") in ("matching", "reconnecting"):
+                if had_stale_queue or self._auto_next_state.get("phase") in ("matching", "confirming_queue", "reconnecting"):
                     self._auto_next_state["phase"] = "navigating"
                     self._auto_next_state["last_action"] = "检测到断线重登，已清空失效队列并自动恢复匹配"
                     self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
@@ -3849,11 +4103,10 @@ class MonitorController:
         if method in (".lq.Lobby.matchGame", ".lq.Lobby.startUnifiedMatch"):
             if msg.get("type") == MsgType.Req:
                 with self._lock:
-                    self._match_req_seq += 1
-                    self._match_queue_confirmed = True
-                    self._match_queue_protocol_confirmed = True
-                    self._match_queue_confirmed_at = time.monotonic()
-                self._auto_next_wake_event.set()
+                    # Sending a request only starts the wait. A refusal can still follow.
+                    self._match_queue_confirmed = False
+                    self._match_queue_protocol_confirmed = False
+                    self._auto_next_state.pop("queue_confirmed_by", None)
             elif msg.get("type") == MsgType.Res and isinstance(msg_data, dict):
                 err_obj = msg_data.get("error")
                 if isinstance(err_obj, dict) and err_obj:
@@ -3861,27 +4114,32 @@ class MonitorController:
                 elif err_obj:
                     self._handle_match_game_error({"error": str(err_obj)})
                 else:
-                    with self._lock:
-                        if self._match_req_seq == 0:
-                            self._match_req_seq += 1
-                        self._match_queue_confirmed = True
-                        self._match_queue_protocol_confirmed = True
-                        self._match_queue_confirmed_at = time.monotonic()
-                    self._auto_next_wake_event.set()
+                    self._confirm_match_queue()
 
         if method == ".lq.Lobby.fetchCurrentMatchInfo" and msg.get("type") == MsgType.Res and isinstance(msg_data, dict):
+            # In Majsoul, fetchCurrentMatchInfo can return non-empty lobby metadata without an active queue.
+            # Only treat it as queued when explicitly in_match or an entry carries an active match/game UUID.
+            mi = msg_data.get("match_info")
+            matches_list = msg_data.get("matches") if isinstance(msg_data.get("matches"), list) else []
             has_active_match = bool(
-                msg_data.get("match_info")
-                or msg_data.get("in_match")
-                or (isinstance(msg_data.get("matches"), list) and len(msg_data.get("matches") or []) > 0)
+                msg_data.get("in_match") is True
+                or (isinstance(mi, dict) and (mi.get("uuid") or mi.get("game_uuid") or mi.get("match_sid")))
+                or any(isinstance(m, dict) and (m.get("uuid") or m.get("game_uuid") or m.get("match_sid")) for m in matches_list)
             )
-            if has_active_match:
+            # A lobby poll can describe an older queue. Only an acknowledgement
+            # of matchGame/startUnifiedMatch or live visual evidence confirms a new attempt.
+            if has_active_match and not msg_data.get("error"):
                 with self._lock:
-                    self._match_req_seq += 1
-                    self._match_queue_confirmed = True
-                    self._match_queue_protocol_confirmed = True
-                    self._match_queue_confirmed_at = time.monotonic()
-                self._auto_next_wake_event.set()
+                    if (self._auto_next_state.get("phase") == "matching"
+                            and self._auto_next_state.get("queue_confirmed_by")
+                            and not self._auto_next_cancel.is_set()):
+                        self._confirm_match_queue()
+            elif msg_data.get("in_match") is False and not msg_data.get("error"):
+                with self._lock:
+                    if self._auto_next_state.get("cancel_pending") and not self._auto_next_state.get("active"):
+                        self._match_queue_confirmed = self._match_queue_protocol_confirmed = False
+                        self._auto_next_state.pop("queue_confirmed_by", None)
+                        self._auto_next_state.update(cancel_pending=False, last_action="已确认不在队列中")
 
         if method in (".lq.Lobby.cancelMatch", ".lq.Lobby.cancelUnifiedMatch") and msg.get("type") == MsgType.Res:
             with self._lock:
@@ -3890,25 +4148,32 @@ class MonitorController:
                 self._match_queue_confirmed = False
                 self._match_queue_protocol_confirmed = False
                 self._auto_next_state["cancel_pending"]=False
-                if self._auto_next_state.get("phase") == "matching":
+                self._auto_next_state.pop("queue_confirmed_by", None)
+                if self._auto_next_state.get("phase") in ("matching", "confirming_queue"):
                     self._auto_next_state["phase"] = "cancelled"
                     self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
             self._auto_next_wake_event.set()
 
         if method == ".lq.NotifyMatchGameStart":
             with self._lock:
+                if self._match_start_seen:
+                    return dict(ok=True, method=method, matched=True, duplicate=True, mjai_events=[], decisions=[])
+                self._match_start_seen = True
                 if self._auto_next_state.get("active") or self._auto_next_state.get("phase") == "matching":
                     self._stats["auto_next_matches_started"] += 1
                     self._auto_next_state["games_started"] = int(self._auto_next_state.get("games_started", 0)) + 1
                     self._auto_next_state["phase"] = "matched_starting"
                     self._auto_next_state["last_action"] = "匹配成功，正在进入对局"
                     self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
+                self._resolve_navigation_errors("auto_next_match_error", "auto_next_max_steps_exceeded", "auto_next_no_progress",
+                                                "auto_next_infinite_retry", "auto_next_queue_unconfirmed",
+                                                "auto_next_settlement_again_unconfirmed", "auto_next_click_failed")
+                self._auto_next_state.pop("queue_confirmed_by", None)
                 self._auto_next_match_started = True
                 self._match_started_at = time.monotonic()
                 self._match_queue_confirmed = False
                 self._match_queue_protocol_confirmed = False
                 self._auto_next_state["cancel_pending"]=False
-            self._clear_anomaly("auto_next_match_error")
             self._auto_next_wake_event.set()
             return {"ok": True, "method": method, "matched": True, "mjai_events": [], "decisions": []}
 
@@ -3917,15 +4182,16 @@ class MonitorController:
                 if self._game_closed:
                     return {"ok":True,"game_ended":True,"duplicate":True}
                 self._game_closed=True
+                if self._auto_next_state.get("phase") in ("in_game", "matched_starting"):
+                    self._auto_next_state.update(phase="idle", last_action="对局结束")
+                self._match_start_seen = False
                 self._delay_game+=1
-                self._followup_stage=None
+                self._reset_game_navigation()
                 self._round_identity=None
-                self._relay_lost=False
-                self._relay_phase="ended"
+                self._mark_relay_ready("ended")
+                self.delay_controller.clear_all()
                 self._feedback_events.append((time.monotonic(),self._action_epoch,dict(type="end_game")))
                 self._action_epoch+=1
-                self._pending_hero_prompt_since=None
-                self._latest_operation_list=[]
                 self._verify_cond.notify_all()
                 self._auto_next_state["games_finished"] = int(self._auto_next_state.get("games_finished", 0)) + 1
                 self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
@@ -4077,9 +4343,39 @@ class MonitorController:
         force_queue: bool = True,
         state_only: bool = False,
     ) -> Dict[str, Any]:
-        """Restore current round. Automatic recovery never dispatches a buffered action."""
-        if not messages:
-            return {"ok": False, "replayed": 0, "kyoku_active": self.state_engine.kyoku_active}
+        """Allow one recovery at a time. Invalid input must not clear an intact round."""
+        messages = [msg for msg in messages or () if isinstance(msg, dict)
+                    and isinstance(msg.get("method"), str) and msg["method"].strip()]
+        if state_only and any(msg["method"] == ".lq.ActionPrototype" for msg in messages):
+            if not any(msg["method"] == ".lq.ActionPrototype" and isinstance(msg.get("data"), dict)
+                       and msg["data"].get("name") == "ActionNewRound" for msg in messages):
+                return {"ok": False, "replayed": 0, "kyoku_active": self.state_engine.kyoku_active,
+                        "reason": "missing_round_start"}
+        if not messages or not self._resync_lock.acquire(blocking=False):
+            return {"ok": False, "replayed": 0, "kyoku_active": self.state_engine.kyoku_active,
+                    "reason": "resync_in_progress" if messages else "empty_replay"}
+        try:
+            with self._lock:
+                self._relay_phase = "syncing"
+            result = self._restore_round(messages, force_queue=force_queue, state_only=state_only)
+            with self._lock:
+                if result.get("ok") and result.get("kyoku_active") and not self._game_closed and not MonitorController._round_incomplete(self):
+                    self._relay_seen = time.monotonic()
+                    self._mark_relay_ready("online")
+                elif self._relay_lost or self._resync_attempts:
+                    self._relay_phase = "syncing"
+                else:
+                    self._mark_relay_ready("ended" if self._game_closed else "idle")
+            return result
+        except Exception:
+            with self._lock:
+                self._relay_lost = True
+                self._relay_phase = "reconnecting"
+            raise
+        finally:
+            self._resync_lock.release()
+
+    def _restore_round(self, messages, *, force_queue, state_only):
         bridge = self.runtime.majsoul_bridge
         hero_seat = int(bridge.seat if bridge.seat is not None else self.state_engine.hero_seat)
         self.reset_session(hero_seat=hero_seat, is_3p=bool(bridge.is_3p))
@@ -4088,38 +4384,32 @@ class MonitorController:
         replayed = 0
         last_out: Optional[Dict[str, Any]] = None
         for idx, raw_msg in enumerate(messages):
-            if not isinstance(raw_msg, dict) or "method" not in raw_msg:
-                continue
             is_final = (idx == total - 1)
             if state_only or not is_final:
                 # Apply cleanly without sending clicks for past historical actions
-                prev_mode = self.config.execution_mode
-                try:
-                    msg = dict(raw_msg)
-                    if "type" in msg:
-                        msg["type"] = self._normalize_msg_type(msg["type"])
-                    if str(msg.get("method") or "") == ".lq.FastTest.authGame":
-                        member = msg.get("member")
-                        if member and not bridge.accountId:
-                            try:
-                                bridge.accountId = int(member)
-                            except Exception:
-                                pass
-                    evs = bridge.feed_events(msg) or []
-                    for ev in evs:
-                        if ev.get("type") == "start_game" and self.state_engine.game_started:
-                            self.reset_session(hero_seat=bridge.seat, is_3p=bridge.is_3p)
-                        self.process_mjai_event(
-                            ev,
-                            seat=bridge.seat,
-                            is_3p=bridge.is_3p,
-                            operation_list=[],
-                            allow_query=False,
-                            force_queue=True,
-                        )
-                    replayed += 1
-                finally:
-                    self.config.execution_mode = prev_mode
+                msg = dict(raw_msg)
+                if "type" in msg:
+                    msg["type"] = self._normalize_msg_type(msg["type"])
+                if str(msg.get("method") or "") == ".lq.FastTest.authGame":
+                    member = msg.get("member")
+                    if member and not bridge.accountId:
+                        try:
+                            bridge.accountId = int(member)
+                        except Exception as exc:
+                            faults.record("monitor.restore_account", exc)
+                evs = bridge.feed_events(msg) or []
+                for ev in evs:
+                    if ev.get("type") == "start_game" and self.state_engine.game_started:
+                        self.reset_session(hero_seat=bridge.seat, is_3p=bridge.is_3p)
+                    self.process_mjai_event(
+                        ev,
+                        seat=bridge.seat,
+                        is_3p=bridge.is_3p,
+                        operation_list=[],
+                        allow_query=False,
+                        force_queue=True,
+                    )
+                replayed += 1
             else:
                 last_out = self.process_majsoul_message(raw_msg, force_queue=force_queue)
                 replayed += 1
@@ -4177,6 +4467,7 @@ class MonitorController:
             if "?" in hand_now or not hand_now:
                 return {
                     "ok": False,
+                    "need_resync": True,
                     "error": f"当前手牌未同步完整 ({len(hand_now)}张)，请等待发牌/重同步或下一局开始",
                     "execution_mode": self.config.execution_mode,
                     "total_decisions": 0,
@@ -4205,7 +4496,9 @@ class MonitorController:
             # Live Majsoul stream exists, NEVER fall back to fake offline seed=42 dummy hand!
             return {
                 "ok": False,
-                "error": "对局中尚未同步本局完整手牌 (ActionNewRound)，等待同步或下一局开始后再试",
+                "need_resync": MonitorController._round_incomplete(self),
+                "error": ("尚未收到本局完整手牌，等待中继同步或下一局发牌"
+                          if MonitorController._round_incomplete(self) else "本局已结束，等待下一局发牌"),
                 "execution_mode": self.config.execution_mode,
                 "total_decisions": 0,
                 "decisions": [],
@@ -4271,6 +4564,8 @@ class MonitorController:
                         tsumohai=tsumo,
                         melds_count=len(obs.own_hand.melds),
                     )
+                except ModelChanged:
+                    return {"ok": False, "reason": "model_changed"}
                 except Exception as exc:
                     mortal_ms = (time.perf_counter() - t_m0) * 1000.0
                     _logger.debug("decide_now Mortal fallback to runtime last_decision: %s", exc)
@@ -4350,7 +4645,7 @@ class MonitorController:
                 "anomalies": self.get_anomalies(),
             }
 
-        should_exec = bool(execute) if execute is not None else (self.config.execution_mode == "real")
+        should_exec = self.input_allowed() and (execute is None or bool(execute))
         exec_res: Dict[str, Any] = {"executed": False}
         hero_seat = int(self.state_engine.hero_seat if self.state_engine.game_started else focus_seat)
         if should_exec:
@@ -4536,6 +4831,10 @@ class MonitorController:
             "details": dict(details or {}),
             "traceback": tb_str,
         }
+        # Keep only the per-frame palette summary. Never persist OCR or pixels in this field.
+        theme = self._auto_next_state.get("table_theme")
+        if theme:
+            entry["details"]["table_theme"] = dict(theme)
         if severity in ("error", "critical"):
             _logger.error("[AutoNext:%s] %s | %s", code, message, entry["details"])
         else:
@@ -4577,12 +4876,12 @@ class MonitorController:
             dbg_dir.mkdir(parents=True, exist_ok=True)
             safe_code = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in str(code))[:40]
             out_path = dbg_dir / f"{now_ms}_{safe_code}.png"
-            Image.fromarray(frame, mode="RGB").save(out_path)
+            save_rgb_image(out_path, frame)
             existing = sorted(dbg_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
             for old in existing[:-24]:
                 old.unlink(missing_ok=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            faults.record("monitor.debug_snapshot", exc)
 
     def _refresh_tier_eligibility_snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -4658,67 +4957,91 @@ class MonitorController:
                 f"从左上角段位徽章识别账号为等级 {badge_pri} ({badge_src})，直接锁定匹配候选",
             )
 
+    @staticmethod
+    def _rank_number(raw, key):
+        try:
+            if type(raw) not in (str, int):
+                raise ValueError("Invalid numeric field")
+            value = int(raw)
+            if value < 0 or (key.startswith("hero_level") and value == 0):
+                raise ValueError("Out of range")
+            faults.recovered("monitor." + key)
+            return value
+        except ValueError as exc:
+            faults.record("monitor." + key, exc)
+            return None
+
+    def _save_rank_cache(self):
+        try:
+            payload = dict(hero_level_id=self._hero_level_id, hero_level3_id=self._hero_level3_id,
+                           hero_gold=self._hero_gold, updated_at_ms=int(time.time() * 1000))
+            atomic_text(self._account_rank_cache_path, json.dumps(payload))
+        except OSError as exc:
+            self._rank_cache_dirty = True
+            faults.record("monitor.rank_save", exc)
+        else:
+            self._rank_cache_dirty = False
+            faults.recovered("monitor.rank_save")
+
     def _ingest_account_rank_payload(self, data: Dict[str, Any]) -> None:
-        acc = data.get("account") if isinstance(data.get("account"), dict) else data
-        if not isinstance(acc, dict):
+        if not isinstance(data, dict):
             return
-        # NotifyAccountUpdate wraps updates under "update" -> "numerical" / "level"
-        upd = acc.get("update") if isinstance(acc.get("update"), dict) else None
-        if upd is not None:
-            acc = upd
-        updated = False
-        lv = acc.get("level")
-        if isinstance(lv, dict) and lv.get("id"):
-            try:
-                self._hero_level_id = int(lv["id"])
-                self._visual_badge_level_id = None
-                self._visual_badge_source = None
-                updated = True
-            except Exception:
-                pass
-        lv3 = acc.get("level3")
-        if isinstance(lv3, dict) and lv3.get("id"):
-            try:
-                self._hero_level3_id = int(lv3["id"])
-                updated = True
-            except Exception:
-                pass
-        if "gold" in acc and acc.get("gold") is not None:
-            try:
-                self._hero_gold = int(acc["gold"])
-            except Exception:
-                pass
-        numerical = acc.get("numerical")
-        if isinstance(numerical, list):
-            for item in numerical:
-                if isinstance(item, dict) and int(item.get("id") or 0) == 100002 and item.get("final") is not None:
-                    try:
-                        self._hero_gold = int(item["final"])
-                    except Exception:
-                        pass
-        if updated:
+        acc = data.get("account") if isinstance(data.get("account"), dict) else data
+        if isinstance(acc.get("update"), dict):
+            acc = acc["update"]
+        fields = []
+        for name, key in (("level", "hero_level_id"), ("level3", "hero_level3_id")):
+            item = acc.get(name)
+            if isinstance(item, dict) and item.get("id") is not None:
+                fields.append((key, item["id"]))
+        if acc.get("gold") is not None:
+            fields.append(("hero_gold", acc["gold"]))
+        if isinstance(acc.get("numerical"), list):
+            for item in acc["numerical"]:
+                if isinstance(item, dict) and item.get("id") in (100002, "100002") and item.get("final") is not None:
+                    fields.append(("hero_gold", item["final"]))
+        if not fields:
+            return
+        changed = False
+        sync_rank = False
+        for key, raw in fields:
+            value = self._rank_number(raw, key)
+            if value is None:
+                continue
+            if key == "hero_level_id":
+                self._visual_badge_level_id = self._visual_badge_source = None
+            if key != "hero_gold":
+                sync_rank = True
+            if value != getattr(self, "_" + key):
+                setattr(self, "_" + key, value)
+                changed = True
+        if sync_rank:
             self._runtime_blocked_tiers.clear()
+        if changed or sync_rank:
             snap = self._refresh_tier_eligibility_snapshot()
-            try:
-                self._account_rank_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                self._account_rank_cache_path.write_text(
-                    json.dumps(
-                        {
-                            "hero_level_id": self._hero_level_id,
-                            "hero_level3_id": self._hero_level3_id,
-                            "hero_gold": self._hero_gold,
-                            "updated_at_ms": int(time.time() * 1000),
-                        },
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
-            except Exception:
-                pass
-            self._record_trace(
-                "RANK_SYNC",
-                f"已同步账号段位 (4p={self._hero_level_id}, 3p={self._hero_level3_id}, gold={self._hero_gold}), 当前最优段位场={snap.get('selected_tier')}",
-            )
+            self._record_trace("RANK_SYNC", f"已同步账号信息，当前段位场={snap.get('selected_tier')}")
+        if changed or getattr(self, "_rank_cache_dirty", False):
+            self._save_rank_cache()
+
+
+    def _confirm_match_queue(self):
+        with self._lock:
+            if self._match_start_seen or (self._match_queue_protocol_confirmed and self._match_queue_confirmed):
+                return
+            self._match_req_seq += 1
+            self._match_queue_confirmed = self._match_queue_protocol_confirmed = True
+            self._match_queue_confirmed_at = time.monotonic()
+            self._resolve_navigation_errors("auto_next_no_progress", "auto_next_queue_unconfirmed", "auto_next_queue_lost",
+                                            "auto_next_queue_timeout", "auto_next_queue_obscured",
+                                            "auto_next_settlement_again_unconfirmed")
+        self._auto_next_wake_event.set()
+
+    def _resolve_navigation_errors(self, *codes):
+        # Caller owns the lock. Preserve history and unrelated current errors.
+        for code in codes:
+            self._active_anomalies.pop(code, None)
+        if (self._auto_next_state.get("last_error") or {}).get("code") in codes:
+            self._auto_next_state["last_error"] = None
 
     def _handle_match_game_error(self, err_obj: Dict[str, Any]) -> None:
         code = None
@@ -4730,14 +5053,17 @@ class MonitorController:
         is_client_outdated = bool(code == 151 or "standalonewindows" in err_blob or "版本过旧" in err_blob)
         is_maintenance = bool(
             code in (103, 1004, 1008)
-            or any(k in err_blob for k in ("ip not allowed", "maintenance", "maint", "维护", "維護", "伺服器"))
+            or any(k in err_blob for k in ("ip not allowed", "maintenance", "maint", "维护", "維護"))
         )
         with self._lock:
             cur_tier = self._auto_next_state.get("active_tier")
             self._auto_next_match_error = dict(err_obj, _maintenance=is_maintenance, _client_outdated=is_client_outdated)
             self._match_queue_confirmed = False
             self._match_queue_protocol_confirmed = False
-            if not is_maintenance and not is_client_outdated and cur_tier in RANKED_TIER_ORDER:
+            self._auto_next_state.pop("queue_confirmed_by", None)
+            rejected = (not is_maintenance and not is_client_outdated and cur_tier in RANKED_TIER_ORDER
+                        and continuation.rejection_message(err_blob))
+            if rejected and cur_tier not in self._runtime_blocked_tiers:
                 self._runtime_blocked_tiers.add(str(cur_tier))
                 self._stats["auto_next_downgrades"] += 1
         self._refresh_tier_eligibility_snapshot()
@@ -4758,7 +5084,7 @@ class MonitorController:
         else:
             self._log_auto_next_error(
                 "auto_next_match_error",
-                f"雀魂匹配返回错误 (tier={cur_tier}): {err_obj}，已自动标记为 No 并尝试降级可打最高段位",
+                f"匹配失败 (tier={cur_tier}, code={code})，" + ("段位受限，重新选场" if rejected else "保留段位资格"),
                 severity="warning",
                 details={"tier": cur_tier, "error": err_obj},
             )
@@ -4768,7 +5094,26 @@ class MonitorController:
         executor = getattr(self.runtime, "real_executor", None)
         return getattr(executor, "interaction", None)
 
-    def _vision_capture_and_analyze(
+    def _invalidate_navigation_frame(self):
+        with self._lock:
+            self._last_cv_window = None
+            self._last_cv_calibration = None
+            self._last_probe_frame_rgb = None
+            self._auto_next_state.update(last_screen=None, last_confidence=None, table_theme=None)
+            self._auto_next_state.pop("cv_calibration", None)
+
+    def _vision_capture_and_analyze(self, *, expected_phase=None, save_debug=False):
+        try:
+            analysis, win = self._capture_navigation_frame(expected_phase=expected_phase, save_debug=save_debug)
+        except OSError as exc:
+            self._last_window_probe_issue = dict(ok=False, reason="capture_transient",
+                capture_error=str(exc), message="窗口暂时无法读取，等待重新定位")
+            analysis, win = None, None
+        if analysis is None:
+            self._invalidate_navigation_frame()
+        return analysis, win
+
+    def _capture_navigation_frame(
         self,
         *,
         expected_phase: Optional[str] = None,
@@ -4776,43 +5121,93 @@ class MonitorController:
     ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
         win = enrich_window_info(detect_game_window())
         if not win.get("detected") or not win.get("hwnd"):
+            self._last_window_probe_issue = {
+                "ok": False,
+                "reason": "window_not_detected",
+                "capture_error": None,
+                "message": "未检测到雀魂游戏窗口（请确认游戏已启动且未被系统拦截）",
+            }
             return None, win
         if bool(win.get("minimized")) and self.config.auto_refocus_window:
             ensure_game_window_focused(win, auto_refocus=True)
             time.sleep(0.25)
             win = enrich_window_info(detect_game_window())
+        if bool(win.get("minimized")):
+            self._last_window_probe_issue = {
+                "ok": False,
+                "reason": "window_minimized",
+                "capture_error": "minimized",
+                "message": f"检测到雀魂窗口 (PID={win.get('pid')}, HWND={win.get('hwnd')})，但窗口处于最小化状态",
+            }
+            return None, win
         pair_det = capture_window_client_rgb_detail(win)
         if pair_det is None:
+            cap_err = get_last_capture_error() or "blank_frame_or_gdi_failed"
+            self._last_window_probe_issue = {
+                "ok": False,
+                "reason": "capture_failed",
+                "capture_error": cap_err,
+                "message": f"已检测到雀魂窗口 (PID={win.get('pid')}, HWND={win.get('hwnd')})，但画面截图失败: {cap_err}",
+            }
             return None, win
+        self._last_window_probe_issue = {
+            "ok": True,
+            "reason": None,
+            "capture_error": None,
+            "message": None,
+        }
         frame_720, raw_16x9, tx_meta = pair_det
         cur_csize = tuple(tx_meta.get("client_size") or ()) if isinstance(tx_meta, dict) else ()
-        if cur_csize and getattr(self, "_last_cv_client_size", None) != cur_csize:
-            self._last_cv_client_size = cur_csize
-            self._last_cv_calibration = None
+        win = dict(win, client_size=cur_csize)
+        rect = win.get("client_rect")
+        if not rect or tuple(rect[2:]) != cur_csize:
+            self._last_window_probe_issue = dict(ok=False, reason="window_resized",
+                message="截图期间窗口尺寸变化，等待新画面")
+            return None, win
+        key = continuation.window_key(win)
+        if getattr(self, "_last_cv_window", None) != key:
+            self._invalidate_navigation_frame()
+            self._last_cv_window = key
             try:
                 loc = self.runtime.real_executor._get_cv_locator()
                 if loc is not None:
                     loc._last_hand_cache = None
                     loc._last_btn_cache = None
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("monitor.viewport_cache", exc)
         self._last_probe_frame_rgb = frame_720
         if save_debug:
             try:
                 self._last_probe_image_path.parent.mkdir(parents=True, exist_ok=True)
-                Image.fromarray(frame_720, mode="RGB").save(self._last_probe_image_path)
-            except Exception:
-                pass
+                save_rgb_image(self._last_probe_image_path, frame_720)
+            except Exception as exc:
+                faults.record("monitor.probe_image", exc)
         analysis = self.vision_recognizer.analyze_screen_state(
             frame_720,
             expected_phase=expected_phase,
             ocr_rgb=raw_16x9,
             viewport_transform=tx_meta,
         )
+        if not continuation.same_window(win, enrich_window_info(detect_game_window())):
+            self._last_window_probe_issue = dict(ok=False, reason="window_changed",
+                message="识别期间窗口变化，丢弃旧画面")
+            return None, win
         cal_dict = (getattr(analysis, "details", None) or {}).get("cv_calibration")
         if isinstance(cal_dict, dict) and cal_dict.get("valid"):
             self._last_cv_calibration = dict(cal_dict)
         with self._lock:
+            self._resolve_navigation_errors("auto_next_window_unavailable")
+            if analysis.screen != "unknown":
+                self._auto_next_crash_streak = 0
+                self._resolve_navigation_errors(
+                    "auto_next_unknown_screen_recovery",
+                    "auto_next_fatal_halt",
+                    "auto_next_unhandled_exception",
+                )
+            theme = (getattr(analysis, "details", None) or {}).get("table_theme")
+            self._auto_next_state["table_theme"] = (
+                {k: theme[k] for k in ("color", "confidence", "brightness", "samples", "adapted") if k in theme}
+                if isinstance(theme, dict) else None)
             self._auto_next_state["last_screen"] = analysis.screen
             self._auto_next_state["last_confidence"] = round(float(analysis.confidence), 3)
             if isinstance(cal_dict, dict):
@@ -4830,6 +5225,8 @@ class MonitorController:
         window_info: Optional[Dict[str, Any]] = None,
         client_xy_override: Optional[Tuple[float, float]] = None,
     ) -> bool:
+        if _QUEUE_CHECK_ONLY and label not in ("round_east_4p","round_south_4p","cancel_match"): return False
+        if not self.input_allowed(): return False
         if label!="cancel_match" and (self._auto_next_cancel.is_set() or self._auto_next_match_started): return False
         bridge = self._get_interaction_bridge()
         if bridge is None or not hasattr(bridge, "click_viewport_xy"):
@@ -4846,13 +5243,14 @@ class MonitorController:
             click_kw["client_xy_override"] = client_xy_override
         previous=getattr(_input_guard,"check",None)
         def guard():
+            if not self.input_allowed():
+                raise RuntimeError("Input disabled")
             if label=="cancel_match" and not self._auto_next_state.get("cancel_pending"):
                 raise RuntimeError("Queue already closed")
             if self._auto_next_match_started or (label!="cancel_match" and self._auto_next_cancel.is_set()):
                 raise RuntimeError("Navigation cancelled before press")
-            if window_info and window_info.get("hwnd") and window_info.get("client_rect"):
-                if tuple(window_info["client_rect"])!=tuple(self.runtime.real_executor._client_snapshot(window_info["hwnd"])[:4]):
-                    raise RuntimeError("Window moved while navigating")
+            if not continuation.same_window(window_info, enrich_window_info(detect_game_window())):
+                raise RuntimeError("Window changed while navigating")
         _input_guard.check=guard
         try:
             res=bridge.click_viewport_xy(vx,vy,**click_kw)
@@ -4862,13 +5260,25 @@ class MonitorController:
         finally:
             _input_guard.check=previous
         ok = bool(res.get("ok"))
+        error = str(res.get("error") or "")
+        reason = next((hint for token, hint in (
+            ("Cursor moved:", "光标位置发生变化"),
+            ("Pointer busy:", "鼠标按键被占用"),
+            ("lost foreground", "客户端失去焦点"),
+        ) if token in error), None)
         with self._lock:
-            self._auto_next_state["last_action"] = f"click:{label} ({int(round(vx))},{int(round(vy))}) [{res.get('delivery_method', bg_mode)}]"
+            if ok:
+                self._resolve_navigation_errors("auto_next_click_failed")
+                self._auto_next_state["last_action"] = f"click:{label} ({int(round(vx))},{int(round(vy))}) [{res.get('delivery_method', bg_mode)}]"
+            else:
+                self._auto_next_state["last_action"] = (f"{reason}，本次点击已取消，等待重新识别"
+                                                        if reason else f"点击 {label} 失败")
             self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
         if not ok:
             self._log_auto_next_error(
                 "auto_next_click_failed",
-                f"点击 {label} 失败: {res.get('error')}",
+                (f"{reason}，本次点击已取消。请保持窗口可见、松开按键并等待重新识别。"
+                 if reason else f"点击 {label} 失败: {error}"),
                 severity="warning",
                 details={"label": label, "xy": [vx, vy], "result": res},
             )
@@ -4883,12 +5293,15 @@ class MonitorController:
         force_foreground_fallback: bool = True,
         window_info: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        if (self._auto_next_cancel.is_set() or self._auto_next_match_started): return False
+        if _QUEUE_CHECK_ONLY: return False
+        if not self.input_allowed() or self._auto_next_cancel.is_set() or self._auto_next_match_started: return False
         bridge = self._get_interaction_bridge()
         if bridge is None or not hasattr(bridge, "scroll_viewport_xy"):
             return False
         cfg_bg = self._effective_bg_mode()
         bg_mode = "post_message" if cfg_bg == "post_message" and not force_foreground_fallback else "send_input"
+        if not continuation.same_window(window_info, enrich_window_info(detect_game_window())):
+            return False
         res = bridge.scroll_viewport_xy(
             vx,
             vy,
@@ -4908,9 +5321,12 @@ class MonitorController:
         *,
         window_info: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        if (self._auto_next_cancel.is_set() or self._auto_next_match_started): return False
+        if _QUEUE_CHECK_ONLY: return False
+        if not self.input_allowed() or self._auto_next_cancel.is_set() or self._auto_next_match_started: return False
         bridge = self._get_interaction_bridge()
         if bridge is None or not hasattr(bridge, "drag_viewport_xy"):
+            return False
+        if not continuation.same_window(window_info, enrich_window_info(detect_game_window())):
             return False
         res = bridge.drag_viewport_xy(vx0, vy0, vx1, vy1, zone="direct", window_info=window_info)
         return bool(res.get("ok"))
@@ -4931,10 +5347,7 @@ class MonitorController:
             tgt = analysis.targets.get(target_key)
             if tgt is not None:
                 return (float(tgt.x_1280), float(tgt.y_720))
-        ck = canonical_key or target_key
-        if ck in CANONICAL_UI_POINTS_720P:
-            return self._apply_last_cv_calibration(*CANONICAL_UI_POINTS_720P[ck])
-        return (640.0, 360.0)
+        raise ValueError(f"Missing verified navigation control: {target_key}")
 
     def _pick_target_click_args(
         self,
@@ -4950,17 +5363,12 @@ class MonitorController:
                 extra["client_xy_override"] = (float(tgt.raw_x), float(tgt.raw_y))
         return vx, vy, extra
 
-    def _pick_drawer_scroll_anchor(self, analysis: Optional[Any]) -> Tuple[float, float]:
-        """Compute scroll point inside ranked/mode drawer from detected cards rather than rigid coords."""
-        if analysis is not None and isinstance(getattr(analysis, "targets", None), dict):
-            pts = [
-                (float(t.x_1280), float(t.y_720))
-                for k, t in analysis.targets.items()
-                if (k.startswith("tier_") or k.startswith("round_")) and getattr(t, "score", 0.0) >= 0.72
-            ]
-            if pts:
-                return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
-        return self._apply_last_cv_calibration(*CANONICAL_UI_POINTS_720P["tier_scroll_anchor"])
+    def _pick_drawer_scroll_anchor(self, analysis):
+        points = [(t.x_1280, t.y_720) for key, t in analysis.targets.items()
+                  if key.startswith("round_") and continuation.located(t)]
+        if not points:
+            return None
+        return tuple(sum(axis) / len(points) for axis in zip(*points))
 
     def _step_cancel_sleep(self, sec: float, *, wake_on_event: bool = False) -> bool:
         """Wait up to sec seconds; returns True if cancelled/aborted."""
@@ -4974,6 +5382,63 @@ class MonitorController:
             return self._auto_next_cancel.is_set()
         return self._auto_next_cancel.wait(timeout=float(sec))
 
+    def _recheck_stopped_queue(self):
+        """Read-only retry after an explicit stop. Do not rearm from a single frame."""
+        with self._lock:
+            state=self._auto_next_state
+            if not state.get("cancel_pending"):
+                return True
+            if state.get("active") or self._auto_next_match_started or self._match_start_seen:
+                return False
+            stamp=(self._match_req_seq,state.get("updated_at_ms"))
+            if self._match_queue_protocol_confirmed and time.monotonic()-self._match_queue_confirmed_at<15:
+                return False
+        previous=None
+        for _ in range(2):
+            a,win=self._vision_capture_and_analyze(expected_phase="matching")
+            if not a or not win or not win.get("hwnd") or not win.get("pid"):
+                return False
+            details=a.details or {}
+            if (a.screen!="mode_select" or any(details.get(k) for k in
+                    ("bottom_left_queue","queue_label_visible","reservation_panel"))
+                    or details.get("bottom_left_timer_sec") is not None or "cancel_match" in a.targets
+                    or not all(continuation.usable(a,k) for k in ("round_east_4p","round_south_4p"))):
+                return False
+            identity=continuation.window_key(win)
+            if previous is None:
+                previous=identity
+                time.sleep(.25)
+            elif previous!=identity:
+                return False
+        with self._lock:
+            if (stamp!=(self._match_req_seq,state.get("updated_at_ms")) or state.get("active")
+                    or self._auto_next_match_started or self._match_start_seen or self._guard_stopped()):
+                return False
+            self._match_queue_confirmed = self._match_queue_protocol_confirmed = False
+            state.pop("queue_confirmed_by",None)
+            state.update(cancel_pending=False,last_action="已复核局制列表，未见排队提示")
+            return True
+
+    def configure_continuation(self, patch):
+        """Only a deliberate HUD enable may rearm a previously stopped sequence."""
+        with self._auto_next_control:
+            if patch.get("auto_next_enabled") is not True:
+                return self.update_config(patch)
+            if self._auto_next_state.get("cancel_pending"):
+                MonitorController._recheck_stopped_queue(self)
+            with self._lock:
+                state = self._auto_next_state
+                if state.get("cancel_pending"):
+                    raise ValueError("正在确认取消排队，请先检查匹配状态")
+                if self._auto_next_cancel.is_set() and self._auto_next_thread is not None and self._auto_next_thread.is_alive():
+                    raise ValueError("旧续局任务正在退出，请稍后再启用")
+                cfg = self.update_config(patch)
+                if state.get("phase") == "aborted" and not self._guard_stopped():
+                    self._auto_next_cancel.clear()
+                    state.update(phase="idle", abort_reason=None, last_action="已开启终局续局",
+                                 updated_at_ms=int(time.time() * 1000))
+                return cfg
+
     def start_auto_next_sequence(
         self,
         *,
@@ -4983,20 +5448,22 @@ class MonitorController:
     ) -> Dict[str, Any]:
         """Start automatic post-match settlement + ranked matchmaking loop."""
         with self._lock:
+            if not self.input_allowed():
+                return {"ok": False, "reason": "input_disabled", "auto_next": self.get_auto_next_status()}
+            if (require_enabled and self._auto_next_cancel.is_set()
+                    and self._auto_next_state.get("abort_reason") in ("manual_abort", "hud_manual_abort", "human_takeover")):
+                return {"ok": False, "reason": "manual_abort", "auto_next": self.get_auto_next_status()}
             if require_enabled and not self.config.auto_next_enabled:
                 return {"ok":False,"reason":"disabled","auto_next":self.get_auto_next_status()}
             if self._auto_next_state.get("cancel_pending"):
-                if trigger in ("manual", "manual_lobby", "reconnect_recovery", "hud_reconnect") or not self._match_queue_protocol_confirmed:
-                    self._auto_next_state["cancel_pending"] = False
-                else:
-                    return {"ok":False,"reason":"cancel_pending","auto_next":self.get_auto_next_status()}
+                return {"ok":False,"reason":"cancel_pending","auto_next":self.get_auto_next_status()}
             if self._auto_next_state.get("active") or (self._auto_next_thread is not None and self._auto_next_thread.is_alive()):
                 if self._auto_next_cancel.is_set():
                     return {"ok":False,"reason":"stopping","auto_next":self.get_auto_next_status()}
                 return {"ok": True, "already_running": True, "auto_next": self.get_auto_next_status()}
             max_g = int(self.config.auto_next_max_games or 0)
             started_g = int(self._auto_next_state.get("games_started", 0))
-            if max_g > 0 and started_g >= max_g:
+            if continuation.reached(max_g, started_g):
                 self._auto_next_state["phase"] = "max_games_reached"
                 self._auto_next_state["active"] = False
                 self._auto_next_state["abort_reason"] = f"已达到最大连续对局数 {max_g}"
@@ -5005,12 +5472,14 @@ class MonitorController:
             self._auto_next_cancel.clear()
             self._auto_next_wake_event.clear()
             self._auto_next_match_started = False
+            self._match_start_seen = False
             self._match_queue_confirmed = False
             self._match_queue_protocol_confirmed = False
             self._match_queue_confirmed_at = 0.0
             self._auto_next_match_error = None
             self._stats["auto_next_runs"] += 1
             self._auto_next_state["active"] = True
+            self._auto_next_state.pop("queue_confirmed_by", None)
             self._auto_next_state.update(last_error=None,last_screen=None,last_confidence=None)
             self._auto_next_state["abort_reason"] = None
             self._auto_next_state["phase"] = "settling" if trigger != "manual_lobby" else "navigating"
@@ -5068,24 +5537,38 @@ class MonitorController:
             th = self._auto_next_thread
 
         cancel_status="not_requested"
-        if click_cancel and was_matching:
+        if click_cancel and was_matching and self.input_allowed():
             cancel_status="unconfirmed"
             try:
                 analysis, win = self._vision_capture_and_analyze(expected_phase="matching")
-                if analysis and analysis.screen in ("lobby","tier_list","mode_select") and not self._match_queue_confirmed:
-                    cancel_status="confirmed"
+                if analysis and analysis.screen in ("lobby","tier_list","mode_select"):
+                    if not self._match_queue_confirmed:
+                        cancel_status="confirmed"
+                    elif analysis.screen=="mode_select" and MonitorController._recheck_stopped_queue(self):
+                        cancel_status="confirmed"
                 if (analysis and analysis.screen=="matching" and "cancel_match" in analysis.targets
-                        and analysis.targets["cancel_match"].grounded
+                        and continuation.usable(analysis, "cancel_match")
                         and self._auto_next_state.get("cancel_pending") and not self._auto_next_match_started):
                     cx,cy,c_extra=self._pick_target_click_args(analysis,"cancel_match","cancel_match")
                     if self._auto_next_click(cx,cy,"cancel_match",window_info=win,**c_extra):
                         cancel_status="sent"
-                        for _ in range(3):
-                            time.sleep(.12)
-                            after,_win=self._vision_capture_and_analyze(expected_phase=None)
-                            if after and after.screen in ("lobby","tier_list","mode_select"):
+                        previous_exit=None
+                        for _ in range(4):
+                            if self._auto_next_match_started or not self._auto_next_state.get("cancel_pending"):
+                                break
+                            time.sleep(.15)
+                            after,current=self._vision_capture_and_analyze(expected_phase="matching")
+                            if (not after or not current or not win or not win.get("hwnd")
+                                    or continuation.window_key(win)!=continuation.window_key(current)
+                                    or after.screen not in ("lobby","tier_list","mode_select")
+                                    or (after.details or {}).get("bottom_left_queue")
+                                    or "cancel_match" in after.targets):
+                                previous_exit=None
+                                continue
+                            if previous_exit==after.screen:
                                 cancel_status="confirmed"
                                 break
+                            previous_exit=after.screen
             except Exception as exc:
                 self._log_auto_next_error("auto_next_abort_cancel_err", f"中止并点击取消匹配失败: {exc}", severity="warning", exc=exc)
 
@@ -5099,6 +5582,7 @@ class MonitorController:
                 cancel_status="confirmed"
                 self._match_queue_confirmed=False
                 self._match_queue_protocol_confirmed=False
+            self._auto_next_state.pop("queue_confirmed_by", None)
             self._auto_next_state["cancel_pending"]=cancel_status in ("sent","unconfirmed")
             self._auto_next_state["phase"]="aborted"
         self._record_trace("AUTO_NEXT_ABORT", f"手动/安全中止自动续局 (reason={reason}, was_active={was_active}, was_matching={was_matching})")
@@ -5106,127 +5590,63 @@ class MonitorController:
 
     def _wait_for_queue_confirmation(self, req_seq_before: int) -> bool:
         """Verify click entered queue via authoritative matchGame/startUnifiedMatch telemetry or ticking bottom-left MM:SS."""
-        first_timer_sec: Optional[int] = None
-        first_timer_sig: Optional[str] = None
-        dialog_clicks = 0
-        chk_idx = 0
-        max_checks = 8
-
-        while chk_idx < max_checks:
-            _chk_idx = chk_idx
-            chk_idx += 1
-            if self._auto_next_cancel.is_set() or self._auto_next_match_started:
-                return bool(self._auto_next_match_started)
-            if self._auto_next_match_error is not None:
+        evidence = continuation.QueueEvidence()
+        with self._lock:
+            self._auto_next_state.pop("queue_confirmed_by", None)
+            initial_phase = self._auto_next_state.get("phase")
+        for _ in range(8):
+            if self._auto_next_cancel.is_set() or self._auto_next_match_error is not None:
                 return False
-            # Fast-path: if protocol telemetry arrived synchronously during click, skip the 0.8s wait!
-            if not (_chk_idx == 0 and self._match_req_seq > req_seq_before and self._match_queue_protocol_confirmed):
-                if self._step_cancel_sleep(0.8, wake_on_event=True):
+            if self._auto_next_match_started:
+                return True
+            if not (self._match_req_seq > req_seq_before and self._match_queue_protocol_confirmed):
+                if self._step_cancel_sleep(.45, wake_on_event=True):
                     return bool(self._auto_next_match_started)
             if self._auto_next_cancel.is_set() or self._auto_next_match_error is not None:
                 return False
             if self._auto_next_match_started:
                 return True
-
-            telemetry_ok = bool(self._match_req_seq > req_seq_before and self._match_queue_confirmed)
-            if telemetry_ok and self._match_queue_protocol_confirmed:
-                # Majsoul keeps tier_list/mode_select/lobby visible behind the tiny bottom-left queue widget;
-                # protocol startUnifiedMatch/matchGame confirmation without error is authoritative!
-                with self._lock:
-                    self._auto_next_state["queue_confirmed_by"] = "protocol_telemetry"
-                    self._auto_next_state["last_action"] = "已确认入队 (协议 startUnifiedMatch/matchGame 回执)"
-                    self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                return True
-
-            q_an, q_win = self._vision_capture_and_analyze(expected_phase="matching")
-            q_det = (getattr(q_an, "details", None) or {}) if q_an is not None else {}
-            ocr_cnt = int(q_det.get("ocr_lines_count") or 0)
-            bl_queue = bool(q_det.get("bottom_left_queue"))
-            bl_timer_sec = q_det.get("bottom_left_timer_sec")
-            bl_timer_text = q_det.get("bottom_left_timer_text")
-            bl_timer_sig = q_det.get("bottom_left_timer_sig")
-            telemetry_ok = bool(self._match_req_seq > req_seq_before and self._match_queue_confirmed)
-
-            if first_timer_sec is None and isinstance(bl_timer_sec, int):
-                first_timer_sec = bl_timer_sec
-            if first_timer_sig is None and isinstance(bl_timer_sig, str):
-                first_timer_sig = bl_timer_sig
-
-            timer_incremented = bool(
-                first_timer_sec is not None
-                and isinstance(bl_timer_sec, int)
-                and 0 < (bl_timer_sec - first_timer_sec) <= 25
-            )
-            pixels_ticked = bool(
-                (bl_queue or (q_an is not None and q_an.screen == "matching"))
-                and first_timer_sig is not None
-                and isinstance(bl_timer_sig, str)
-                and queue_timer_signatures_differ(first_timer_sig, bl_timer_sig)
-            )
-            digits_ticked = timer_incremented or pixels_ticked
-
-            if q_an is not None:
-                if digits_ticked:
-                    q_lbl = str(q_det.get("queue_status_text") or bl_timer_text or "队列中")
-                    with self._lock:
-                        self._auto_next_state["queue_confirmed_by"] = "bottom_left_timer_tick"
-                        self._auto_next_state["last_action"] = f"已确认入队 (左下角数字跳动 {q_lbl})"
-                        self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
+            if self._auto_next_state.get("phase") != initial_phase:
+                return False
+            screen = None
+            source = None
+            if not (self._match_req_seq > req_seq_before and self._match_queue_protocol_confirmed):
+                screen, window = self._vision_capture_and_analyze(expected_phase="matching")
+                source = evidence.observe(screen, window)
+            with self._lock:
+                if (self._auto_next_cancel.is_set() or self._auto_next_match_error is not None
+                        or self._auto_next_state.get("phase") == "cancelled"
+                        or self._auto_next_state.get("phase") != initial_phase):
+                    return False
+                if self._auto_next_match_started:
                     return True
-                if q_an.screen == "dialog":
-                    if dialog_clicks < 2:
-                        dx, dy, d_extra = self._pick_target_click_args(q_an, "dialog_confirm", "dialog_confirm")
-                        clicked_ok = self._auto_next_click(
-                            dx,
-                            dy,
-                            "dialog_confirm",
-                            force_foreground_fallback=True,
-                            window_info=q_win,
-                            **d_extra,
-                        )
-                        if clicked_ok:
-                            dialog_clicks += 1
-                            max_checks = min(12, max_checks + 3)
-                        else:
-                            # User cursor moved or mouse held: grant short grace retry without burning dialog_clicks
-                            max_checks = min(12, max_checks + 1)
-                        first_timer_sec = None
-                        first_timer_sig = None
-                        with self._lock:
-                            self._auto_next_state["last_action"] = (
-                                "检测到二次确认弹窗，已点击高亮确认继续匹配" if clicked_ok else "检测到二次确认弹窗，等待鼠标空闲后重试确认"
-                            )
-                            self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                        continue
-                    return False
-                if q_an.screen == "wrong_submenu":
-                    return False
-                if bl_queue or q_an.screen == "matching":
-                    # Wait across 2+ checks so we observe ticking MM:SS change unless telemetry+no-timer already confirmed
-                    if _chk_idx >= 2 and (telemetry_ok or ocr_cnt == 0 or (first_timer_sec is None and q_an.screen == "matching")):
-                        q_lbl = str(q_det.get("queue_status_text") or bl_timer_text or "队列中")
-                        with self._lock:
-                            self._auto_next_state["queue_confirmed_by"] = "bottom_left_queue" if bl_queue else "matching_overlay"
-                            self._auto_next_state["last_action"] = f"已确认入队 ({q_lbl})"
-                            self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                        return True
-
-            if telemetry_ok and (q_an is None or q_an.screen not in ("wrong_submenu", "dialog")):
-                with self._lock:
-                    self._auto_next_state["queue_confirmed_by"] = "protocol_telemetry"
-                    self._auto_next_state["last_action"] = "已确认入队 (协议回执)"
-                    self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                return True
+                if (self._match_req_seq > req_seq_before and self._match_queue_protocol_confirmed
+                        and self._match_queue_confirmed):
+                    source = "protocol_telemetry"
+                if source:
+                    self._auto_next_state.update(queue_confirmed_by=source, last_action="已确认入队",
+                                                 updated_at_ms=int(time.time() * 1000))
+                    return True
+            # Navigation re-reads the dialog and applies the same policy in every phase.
+            if screen and screen.screen in ("dialog", "wrong_submenu"):
+                if screen.screen == "dialog" and continuation.dialog_kind(screen.details or {}) == "rematch":
+                    with self._lock:
+                        self._auto_next_state.update(phase="settling", last_action="等待确认再来一局")
+                return False
         return False
 
     def _wait_for_match_start_or_exit(self, action_text: str) -> None:
         """Block in matching state (up to 10 min for slow 4p South) until NotifyMatchGameStart or exit."""
         with self._lock:
+            if (self._auto_next_cancel.is_set() or self._auto_next_match_started
+                    or self._auto_next_match_error is not None or self._auto_next_state.get("phase") == "cancelled"):
+                return
             self._auto_next_state["phase"] = "matching"
             self._auto_next_state["last_action"] = action_text
             self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
 
         non_queue_streak = 0
+        previous_screen = None
         wait_deadline = time.monotonic() + 600.0
         while time.monotonic() < wait_deadline:
             if self._auto_next_cancel.is_set() or self._auto_next_match_started:
@@ -5239,124 +5659,116 @@ class MonitorController:
                     return
                 if self._auto_next_match_error is not None:
                     return
-                # If cancelMatch/cancelUnifiedMatch explicitly cleared protocol confirmation, exit wait cleanly
-                if self._auto_next_state.get("phase") == "cancelled":
+                # Cancellation and reconnect both invalidate this wait.
+                if self._auto_next_state.get("phase") != "matching":
                     return
             q_an, q_win = self._vision_capture_and_analyze(expected_phase="matching")
-            if q_an is not None:
-                if q_an.screen == "matching":
-                    non_queue_streak = 0
-                    det = q_an.details or {}
-                    q_lbl = str(det.get("queue_status_text") or det.get("bottom_left_timer_text") or "队列中")
+            if (self._auto_next_cancel.is_set() or self._auto_next_match_started
+                    or self._auto_next_match_error is not None or self._auto_next_state.get("phase") != "matching"):
+                return
+            observed = (getattr(q_an, "screen", None), continuation.window_key(q_win))
+            if observed != previous_screen:
+                non_queue_streak = 0
+                previous_screen = observed
+            if not q_an or q_an.screen == "unknown":
+                non_queue_streak += 1
+                if non_queue_streak >= 3:
                     with self._lock:
-                        self._auto_next_state["last_action"] = f"左下角:{q_lbl} · {action_text}"
-                        self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                elif q_an.screen == "dialog":
-                    q_det = q_an.details or {}
-                    q_dlg_text = str(q_det.get("dialog_text") or " ".join(q_det.get("ocr_sample") or []))
-                    q_dlg_norm = q_dlg_text.replace(" ", "").lower()
-                    is_q_disconnect = any(
-                        kw in q_dlg_norm
-                        for kw in (
-                            "连接已断", "連接已斷", "断开连接", "斷開連接", "连接错误", "連接錯誤", "连接异常", "連接異常",
-                            "连接超时", "連接超時", "请求超时", "請求超時", "网络异常", "網絡異常", "网络错误", "網絡錯誤",
-                            "通信异常", "通信異常", "通信错误", "通信錯誤", "发生错误", "發生錯誤", "重连", "重連",
-                            "重新连接", "重新連接", "立即重", "请重新登", "請重新登", "掉线", "掉線",
-                            "disconnected", "reconnect", "restart", "timeout", "networkerror",
-                        )
-                    )
-                    is_q_maint = any(kw in q_dlg_norm for kw in ("维护", "維護", "错误码", "錯誤碼", "103", "maintenance"))
-                    self._log_auto_next_error(
-                        "auto_next_queue_dialog",
-                        f"匹配队列中检测到弹窗 ({q_dlg_text[:80] or '未知'})，已清空旧队列状态并自动点击确认恢复匹配",
-                        severity="warning",
-                        details={"dialog_text": q_dlg_text[:160], "disconnect": is_q_disconnect, "maintenance": is_q_maint},
-                    )
-                    dx, dy, d_extra = self._pick_target_click_args(q_an, "dialog_confirm", "dialog_confirm")
-                    self._auto_next_click(dx, dy, "dialog_confirm", force_foreground_fallback=True, window_info=q_win, **d_extra)
-                    with self._lock:
-                        self._match_queue_confirmed = False
-                        self._match_queue_protocol_confirmed = False
-                        self._auto_next_state["cancel_pending"] = False
-                        self._auto_next_state["phase"] = "maintenance_wait" if is_q_maint else ("reconnecting" if is_q_disconnect else "navigating")
-                        self._auto_next_state["last_action"] = (
-                            "匹配中断线/重连弹窗，已确认并等待重新进入匹配"
-                            if is_q_disconnect
-                            else ("匹配中维护弹窗，已确认并等待 45s 重试" if is_q_maint else "匹配中弹窗已确认，正在恢复匹配")
-                        )
-                        self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                    self._step_cancel_sleep(45.0 if is_q_maint else (6.0 if is_q_disconnect else 1.0))
+                        if not self._match_queue_protocol_confirmed:
+                            self._auto_next_state.pop("queue_confirmed_by", None)
+                        self._auto_next_state.update(phase="navigating", last_action="队列画面丢失，重新识别")
+                    self._log_auto_next_error("auto_next_queue_obscured", "连续三次无法读取队列画面", severity="warning")
                     return
-                elif q_an.screen == "wrong_submenu":
-                    non_queue_streak += 1
-                    if non_queue_streak >= 2:
-                        with self._lock:
-                            self._match_queue_confirmed = False
-                            self._match_queue_protocol_confirmed = False
-                            self._auto_next_state["phase"] = "navigating"
-                        self._log_auto_next_error(
-                            "auto_next_queue_lost",
-                            f"匹配期间检测到离开大厅进入子菜单 ({(q_an.details or {}).get('wrong_submenu')})，将恢复匹配",
-                            severity="warning",
-                        )
-                        return
-                elif q_an.screen in ("lobby", "tier_list", "mode_select", "settlement"):
-                    # When protocol startUnifiedMatch/matchGame confirmed queue entry, Majsoul normally keeps
-                    # tier_list/mode_select/lobby/settlement visible behind the small bottom-left widget — never drop queue!
-                    if self._match_queue_protocol_confirmed and q_an.screen in ("lobby", "tier_list", "mode_select", "settlement"):
-                        non_queue_streak = 0
-                        with self._lock:
-                            elapsed_q = max(0, int(time.monotonic() - self._match_queue_confirmed_at))
-                            self._auto_next_state["last_action"] = f"协议队列中 ({elapsed_q}s) · {action_text}"
-                            self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                        continue
-                    non_queue_streak += 1
-                    if non_queue_streak >= 2:
-                        with self._lock:
-                            self._match_queue_confirmed = False
-                            self._match_queue_protocol_confirmed = False
-                            self._auto_next_state["phase"] = "navigating"
-                        self._log_auto_next_error(
-                            "auto_next_queue_lost",
-                            f"连续 {non_queue_streak} 次未在左下角看到「队列中/计时数字」状态 (当前={q_an.screen})，将重新点击进入匹配",
-                            severity="warning",
-                        )
-                        return
+                continue
+            if q_an.screen == "matching":
+                non_queue_streak = 0
+                det = q_an.details or {}
+                label = det.get("queue_status_text") or det.get("bottom_left_timer_text") or "队列中"
+                with self._lock:
+                    self._auto_next_state.update(last_action=f"{label} · {action_text}",
+                                                 updated_at_ms=int(time.time() * 1000))
+                continue
+            if q_an.screen == "dialog":
+                with self._lock:
+                    self._auto_next_state.pop("queue_confirmed_by", None)
+                    self._auto_next_state.update(phase="navigating", last_action="匹配被弹窗遮挡，重新识别")
+                return
+            if q_an.screen in ("lobby", "tier_list", "mode_select", "settlement") and self._match_queue_protocol_confirmed:
+                # The client may briefly keep its previous page visible behind the queue widget,
+                # so allow a short grace window. If no queue widget appears after 15s and 3 checks,
+                # treat the protocol flag as stale so auto-next resumes clicking instead of hanging 10m.
+                non_queue_streak += 1
+                with self._lock:
+                    elapsed = max(0, int(time.monotonic() - self._match_queue_confirmed_at))
+                    self._auto_next_state.update(last_action=f"协议队列中 ({elapsed}s) · {action_text}",
+                                                 updated_at_ms=int(time.time() * 1000))
+                if elapsed >= 15 and non_queue_streak >= 3:
+                    with self._lock:
+                        self._match_queue_confirmed = self._match_queue_protocol_confirmed = False
+                        self._auto_next_state.pop("queue_confirmed_by", None)
+                        self._auto_next_state.update(phase="navigating", last_action="未检测到真实队列画面，恢复自动点击")
+                    self._log_auto_next_error("auto_next_queue_lost", "协议显示队列中但画面持续停留在菜单页，已清除过期队列状态并恢复点击",
+                                              severity="warning", details={"screen": q_an.screen, "elapsed_sec": elapsed})
+                    return
+                continue
+            non_queue_streak += 1
+            if non_queue_streak >= 2:
+                with self._lock:
+                    self._match_queue_confirmed = self._match_queue_protocol_confirmed = False
+                    self._auto_next_state.pop("queue_confirmed_by", None)
+                    self._auto_next_state.update(phase="navigating", last_action="队列已消失，重新识别")
+                self._log_auto_next_error("auto_next_queue_lost", "连续两次未看到匹配队列",
+                                          severity="warning", details={"screen": q_an.screen})
+                return
+
+        with self._lock:
+            self._match_queue_confirmed = self._match_queue_protocol_confirmed = False
+            self._auto_next_state.pop("queue_confirmed_by", None)
+            self._auto_next_state.update(phase="navigating", last_action="队列等待超时，重新识别")
+        self._log_auto_next_error("auto_next_queue_timeout", "等待对局开始超时，重新核对画面", severity="warning")
 
     def _run_auto_next_loop(self, trigger: str) -> None:
         """Main resilient visual + Win32 loop with infinite self-healing retry when auto_next_max_games == 0."""
-        infinite_mode = bool(
-            self.config.auto_next_enabled
-            and int(self.config.auto_next_max_games or 0) == 0
-            and trigger != "vision_probe"
-        )
         cycle = 0
+        previous_failure = None
+        failures = 0
         try:
             while not self._auto_next_cancel.is_set() and not self._auto_next_match_started:
                 cycle += 1
-                outcome = self._run_auto_next_cycle(trigger if cycle == 1 else "infinite_retry")
-                if outcome in ("matched", "cancelled", "window_gone"):
+                try:
+                    outcome = self._run_auto_next_cycle(trigger if cycle == 1 else "infinite_retry")
+                except OSError as exc:
+                    if not continuation.retry_enabled(self.config, trigger) or not self.input_allowed():
+                        raise
+                    self._log_auto_next_error("auto_next_transient_io", f"续局暂时无法取帧或访问窗口: {exc}",
+                                              severity="warning", exc=exc)
+                    outcome = "transient_io"
+                if outcome in ("matched", "cancelled") or self._auto_next_match_started:
                     break
-                if not infinite_mode or not self.config.auto_next_enabled:
+                if self._auto_next_cancel.is_set() or not continuation.retry_enabled(self.config, trigger):
                     break
+                failures = failures + 1 if outcome == previous_failure else 1
+                previous_failure = outcome
+                delay = continuation.retry_delay(failures)
                 with self._lock:
-                    self._runtime_blocked_tiers.clear()
                     self._auto_next_state["phase"] = "navigating"
-                    self._auto_next_state["last_action"] = f"无限续局自动恢复重连 (第 {cycle + 1} 轮)"
+                    self._auto_next_state["last_action"] = f"第 {cycle + 1} 轮续局将在 {delay} 秒后重试"
                     self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
                 self._refresh_tier_eligibility_snapshot()
                 self._log_auto_next_error(
                     "auto_next_infinite_retry",
-                    f"自动续局第 {cycle} 轮未完成 ({outcome})，无限续局模式将在 6s 后自动重试",
+                    f"自动续局第 {cycle} 轮未完成 ({outcome})，将在 {delay} 秒后自动重试",
                     severity="warning",
-                    details={"cycle": cycle, "outcome": outcome},
+                    details={"cycle": cycle, "outcome": outcome, "delay_sec": delay},
                 )
-                if self._step_cancel_sleep(6.0):
+                if self._step_cancel_sleep(delay) or not continuation.retry_enabled(self.config, trigger):
                     break
         except Exception as exc:
+            self._auto_next_crash_streak = int(getattr(self, "_auto_next_crash_streak", 0)) + 1
+            err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             self._log_auto_next_error(
                 "auto_next_unhandled_exception",
-                f"自动续局线程发生未捕获严重异常: {exc}",
+                f"自动续局线程发生未捕获严重异常: {err_detail}",
                 severity="critical",
                 exc=exc,
             )
@@ -5383,32 +5795,51 @@ class MonitorController:
             if self._step_cancel_sleep(wait_sec):
                 return "cancelled"
 
-        tier_scrolled_pos: Optional[str] = None
-        mode_scrolled_pos: Optional[str] = None
-        scroll_up_attempts = 0
-        scroll_down_attempts = 0
-        tier_attempt_counts: Dict[str, int] = {}
-        tier_dialog_counts: Dict[str, int] = {}
+        mode_scrolled_pos = None
+        scroll_attempts = {}
+        tier_attempt_counts = {}
         unknown_streak = 0
+        loading_streak = 0
         window_miss_streak = 0
         fatal_streak = 0
-        lobby_click_attempts = 0
         settlement_again_attempts = 0
-        settle_confirm_rechecks = 0
-        settle_neutral_advances = 0
+        settlement_confirm_advances = 0
+        previous_confirm = None
+        last_window = None
+        previous_dialog = None
+        queue_evidence = continuation.QueueEvidence()
         attempt_tier: Optional[str] = None
         tier_clicked_pending = False
 
-        for step_idx in range(42):
+        if trigger != "infinite_retry":
+            self._nav_sent_page = None
+            self._nav_reward_retries = 0
+            self._nav_rematch_retry = False
+        seen_page = None
+        unchanged = 0
+
+        def click_once(x, y, label, **kwargs):
+            ok = self._auto_next_click(x, y, label, **kwargs)
+            if ok:
+                if page[2] != "reward":
+                    self._nav_reward_retries = 0
+                if page[2] != "rematch":
+                    self._nav_rematch_retry = False
+                self._nav_sent_page = page
+                self._nav_sent_at = time.monotonic()
+            return ok
+
+        step_limit = 42
+        for step_idx in range(step_limit):
             if self._auto_next_cancel.is_set() or self._auto_next_match_started:
                 break
 
             # If matchGame returned an error asynchronously, handle maintenance backoff or tier reset cleanly
             if self._auto_next_match_error is not None:
+                self._nav_sent_page = None
                 m_err = self._auto_next_match_error
                 self._auto_next_match_error = None
                 tier_clicked_pending = False
-                tier_scrolled_pos = None
                 if isinstance(m_err, dict) and m_err.get("_maintenance"):
                     with self._lock:
                         self._auto_next_state["phase"] = "maintenance_wait"
@@ -5432,34 +5863,155 @@ class MonitorController:
                 save_debug=(step_idx == 0 or unknown_streak >= 1),
             )
             if analysis is None:
+                last_window = None
+                queue_evidence.observe(None, win)
+                previous_dialog = None
+                previous_confirm = None
                 window_miss_streak += 1
-                if window_miss_streak >= 3:
+                issue = getattr(self, "_last_window_probe_issue", None) or {}
+                issue_msg = str(issue.get("message") or "未检测到雀魂游戏窗口或截图失败，已记录并进入恢复等待")
+                if window_miss_streak in (3, 7):
                     self._log_auto_next_error(
                         "auto_next_window_unavailable",
-                        "未检测到雀魂游戏窗口或截图失败，已记录并进入恢复等待",
+                        issue_msg,
                         severity="error" if window_miss_streak >= 6 else "warning",
-                        details={"miss_streak": window_miss_streak, "win": win},
+                        details={
+                            "miss_streak": window_miss_streak,
+                            "reason": issue.get("reason"),
+                            "capture_error": issue.get("capture_error"),
+                            "win": win,
+                        },
                     )
-                miss_limit = 45 if (self.config.auto_next_enabled and int(self.config.auto_next_max_games or 0) == 0) else 7
-                if window_miss_streak >= miss_limit:
+                if window_miss_streak >= 7:
                     with self._lock:
-                        self._auto_next_state["phase"] = "error"
+                        self._auto_next_state["phase"] = "navigating" if continuation.retry_enabled(self.config, trigger) else "error"
                     return "window_gone"
                 if self._step_cancel_sleep(1.5):
-                    return "window_gone"
+                    return "cancelled"
                 continue
 
             if self._auto_next_cancel.is_set() or self._auto_next_match_started: return "matched" if self._auto_next_match_started else "cancelled"
+            if window_miss_streak:
+                with self._lock:
+                    if (self._auto_next_state.get("last_error") or {}).get("code") == "auto_next_window_unavailable":
+                        self._auto_next_state["last_error"] = None
+                    self._auto_next_state["last_action"] = "窗口已恢复，重新识别画面"
             window_miss_streak = 0
             scr = str(analysis.screen)
-            if scr!="unknown":
-                unknown_streak=0
+            if scr == "in_game":
+                # Visual evidence may block navigation, never authorize play.
+                # After NotifyGameEndResult (_game_closed=True with no new match started by protocol),
+                # a visible table is the finishing hand / win animation; wait for settlement instead of
+                # locking phase="in_game" and exiting auto_next permanently.
+                if self._game_closed and not self._auto_next_match_started and not self._match_start_seen:
+                    with self._lock:
+                        self._auto_next_state.update(phase="settling", last_action="终局演出尚未完成，等待结算画面")
+                    if self._step_cancel_sleep(1.0):
+                        return "cancelled"
+                    continue
+                with self._lock:
+                    self._auto_next_state.update(phase="in_game", last_action="已识别牌桌，停止大厅导航")
+                return "matched"
+            identity = continuation.window_key(win)
+            queue_source = queue_evidence.observe(analysis, win)
+            if scr != "dialog" or last_window != identity:
+                previous_dialog = None
+            if scr != "settlement" or last_window != identity:
+                settlement_confirm_advances = 0
+            if last_window != identity:
+                previous_confirm = None
+                tier_clicked_pending = False
+                scroll_attempts.clear()
+                tier_attempt_counts.clear()
+                mode_scrolled_pos = None
+                settlement_again_attempts = 0
+                unknown_streak = fatal_streak = loading_streak = 0
+                last_window = identity
+            if scr != "unknown":
+                unknown_streak = 0
+                fatal_streak = 0
+            if scr != "loading":
+                loading_streak = 0
             self._ingest_visual_badge_rank(analysis)
 
-            # Update visual tier lock state only for tiers visible in current scroll half
+            # Track semantic controls, not pixels. Animated backgrounds and a missing
+            # capture are not evidence that the previous command failed.
+            control = None
+            if scr == "dialog":
+                control = continuation.dialog_kind(analysis.details or {})
+            elif scr == "settlement":
+                control = next((k for k in ("settlement_again", "confirm", "gift_box")
+                                if continuation.usable(analysis, k)), None)
+            elif scr == "tier_list":
+                control = tuple(sorted(k for k in analysis.targets if k.startswith("tier_")
+                                       and continuation.usable(analysis, k)))
+            page = (identity, scr, control)
+            unchanged = unchanged + 1 if seen_page == page else 1
+            seen_page = page
+            if scr in ("lobby", "wrong_submenu", "settlement", "dialog", "mode_select", "tier_list"):
+                sent = getattr(self, "_nav_sent_page", None)
+                # A second prize page may look identical to the first. Recheck
+                # on consecutive frames and allow only one extra dismissal.
+                if (sent == page and scr == "dialog" and control == "reward"
+                        and unchanged >= 4 and getattr(self, "_nav_reward_retries", 0) == 0
+                        and not self._match_queue_protocol_confirmed and not self._match_queue_confirmed
+                        and continuation.dialog_ready(analysis)):
+                    self._nav_reward_retries = 1
+                    sent = self._nav_sent_page = None
+                    previous_dialog = None
+                # The first click may have landed during the fade-in. Retry only
+                # the verified question, never a queue or a generic OK control.
+                if (sent == page and scr == "dialog" and control == "rematch" and unchanged >= 6
+                        and getattr(self, "_nav_rematch_retry", None) is False
+                        and not self._match_queue_protocol_confirmed and not self._match_queue_confirmed
+                        and getattr(self, "_nav_rematch_seq", None) == self._match_req_seq
+                        and continuation.dialog_ready(analysis)
+                        and analysis.targets["dialog_confirm"].cv_method in ("rematch_pair", "ocr_pill_fusion", "modal_gold_fallback")):
+                    self._nav_rematch_retry = True
+                    sent = self._nav_sent_page = None
+                    previous_dialog = None
+                # Never replay an input just because animation frames repeat.
+                # Rewards and rematch prompts have their own bounded paths above.
+                # Sequential settlement confirm screens (rank -> pt -> reward) share the same
+                # control="confirm" key, so allow bounded advances (~2.0s apart, max 4) while
+                # settlement_again still takes priority whenever it appears beside confirm.
+                if (sent == page and scr == "settlement" and control == "confirm"
+                        and unchanged >= 3
+                        and settlement_confirm_advances < 4
+                        and time.monotonic() - self._nav_sent_at >= 2.0
+                        and not self._match_queue_protocol_confirmed and not self._match_queue_confirmed):
+                    settlement_confirm_advances += 1
+                    sent = self._nav_sent_page = None
+                    previous_confirm = None
+                    unchanged = 0
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "推进下一段结算确认画面"
+                elif (sent == page and scr in ("mode_select", "settlement", "lobby")
+                        and unchanged >= 4 and control != "gift_box"
+                        and time.monotonic() - self._nav_sent_at >= 10
+                        and not self._match_queue_protocol_confirmed and not self._match_queue_confirmed):
+                    sent = self._nav_sent_page = None
+                    previous_confirm = None
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "页面持续未变化，重新核验目标"
+                _max_unchanged = 24 if (scr == "settlement" and control is None) else 10
+                if unchanged >= _max_unchanged and not self._match_queue_protocol_confirmed:
+                    self._log_auto_next_error("auto_next_no_progress",
+                        "同一页面连续未变化，暂停输入并退避复查",
+                        severity="warning" if continuation.retry_enabled(self.config, trigger) else "error",
+                        details={"last_screen": scr, "steps": unchanged, "sent": sent == page})
+                    return "no_progress" if sent == page else "max_steps"
+                if sent == page and scr != "tier_list" and not self._match_queue_protocol_confirmed:
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "已点击，等待页面切换"
+                    if self._step_cancel_sleep(.45):
+                        return "cancelled"
+                    continue
+            if scr != "settlement":
+                previous_confirm = None
             if scr == "tier_list" and analysis.locked_tiers:
-                visible_subset = ("jade", "king") if tier_scrolled_pos == "down" else ("copper", "silver", "gold")
-                newly_locked = [t for t in analysis.locked_tiers if t in visible_subset]
+                newly_locked = [name for name in analysis.locked_tiers
+                                if continuation.located(analysis.targets.get("tier_" + name))]
                 if newly_locked:
                     with self._lock:
                         for lt in newly_locked:
@@ -5483,69 +6035,81 @@ class MonitorController:
             # 1. Accidentally inside non-ranked submenu (商店 / 宿舍 / 仓库 / 友人场 / 比赛场...) -> back to lobby!
             if scr == "wrong_submenu":
                 tier_clicked_pending = False
-                tier_scrolled_pos = None
-                sub_name = (analysis.details or {}).get("wrong_submenu") or "子菜单"
-                self._record_trace("AUTO_NEXT_RECOVERY", f"检测到误入非目标界面 ({sub_name})，点击左上角返回箭头回到大厅")
-                bx, by, b_extra = self._pick_target_click_args(analysis, "back_btn", "back_btn")
-                self._auto_next_click(bx, by, "recovery_submenu_back_btn", force_foreground_fallback=True, window_info=win, **b_extra)
-                with self._lock:
-                    self._auto_next_state["phase"] = "navigating"
+                if self._match_queue_protocol_confirmed:
+                    self._wait_for_match_start_or_exit("正在排队，跳过返回操作")
+                    continue
+                if continuation.usable(analysis, "back_btn"):
+                    bx, by, b_extra = self._pick_target_click_args(analysis, "back_btn")
+                    if click_once(bx, by, "recovery_submenu_back_btn",
+                                             force_foreground_fallback=True, window_info=win, **b_extra):
+                        with self._lock:
+                            self._auto_next_state["phase"] = "navigating"
+                else:
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "子菜单返回按钮未定位，等待重识别"
                 if self._step_cancel_sleep(0.95):
                     return "cancelled"
                 continue
 
-            # 2. Modal popup / rank lock notice / reward dialog
+            # 2. Modal popup / rank lock notice / reward dialog / exit confirmation
             if scr == "dialog":
                 det = analysis.details or {}
-                dlg_text = str(det.get("dialog_text") or " ".join(det.get("ocr_sample") or []))
-                dlg_norm = dlg_text.replace(" ", "")
-                is_explicit_tier_reject = any(
-                    kw in dlg_norm
-                    for kw in ("段位不符", "段位不足", "銅幣不足", "铜币不足", "不足", "未解鎖", "未解锁", "無法進入", "无法进入", "尚未", "條件", "条件", "鎖定", "锁定", "不符合", "達到", "达到")
-                )
-                is_maintenance_dialog = any(
-                    kw in dlg_norm.lower()
-                    for kw in ("维护", "維護", "伺服器", "服务器", "错误码", "錯誤碼", "103", "maintenance")
-                )
-                is_disconnect_dialog = any(
-                    kw in dlg_norm.lower()
-                    for kw in (
-                        "连接已断", "連接已斷", "断开连接", "斷開連接", "连接错误", "連接錯誤", "连接异常", "連接異常",
-                        "连接超时", "連接超時", "请求超时", "請求超時", "网络异常", "網絡異常", "网络错误", "網絡錯誤",
-                        "通信异常", "通信異常", "通信错误", "通信錯誤", "发生错误", "發生錯誤",
-                        "重连", "重連", "重新连接", "重新連接", "立即重", "请重新登", "請重新登", "掉线", "掉線",
-                        "disconnected", "reconnect", "restart", "timeout", "networkerror",
-                    )
-                )
-                is_promotion_dialog = any(
-                    kw in dlg_norm.lower()
-                    for kw in ("晋升", "晉升", "升段", "昇段", "段位提升", "段位晋", "段位晉", "恭喜", "rankup", "promotion")
-                )
-                is_benign_dialog = is_maintenance_dialog or is_disconnect_dialog or is_promotion_dialog or any(
-                    kw in dlg_norm.lower()
-                    for kw in (
-                        "再來一", "再来一", "要再進行", "要再进行", "匹配對局", "匹配对局",
-                        "もう一局", "もう一回", "もう一度", "再戦", "続けて", "次の対局",
-                        "playagain", "rematch", "anothergame", "anotherround", "anothermatch",
-                        "nextmatch", "continuematching", "matchagain", "queueagain",
-                        "重連", "重连", "掉線", "掉线", "網絡", "网络", "連接", "连接",
-                        "獎勵", "奖励", "簽到", "签到", "確認退出", "确认退出",
-                    )
-                )
+                dlg_text = str(det.get("dialog_text") or "")
+                kind = continuation.dialog_kind(det)
+                btn_key = "dialog_dismiss" if kind == "exit_prompt" else "dialog_confirm"
+                button = analysis.targets.get(btn_key)
+                if not continuation.dialog_ready(analysis):
+                    previous_dialog = None
+                    with self._lock:
+                        self._auto_next_state["last_action"] = ("未知弹窗，等待重新识别" if kind == "unknown"
+                                                                else "弹窗按钮尚未定位，等待重新识别")
+                    if self._step_cancel_sleep(1.0):
+                        return "cancelled"
+                    continue
+                if not (previous_dialog and previous_dialog[0] == kind
+                        and continuation.stable_button(previous_dialog[1], button)):
+                    previous_dialog = (kind, button)
+                    if self._step_cancel_sleep(.4):
+                        return "cancelled"
+                    continue
+                previous_dialog = None
+                if kind == "exit_prompt":
+                    dx, dy, d_extra = self._pick_target_click_args(analysis, "dialog_dismiss", "dialog_dismiss")
+                    if click_once(dx, dy, "dialog_dismiss", force_foreground_fallback=True, window_info=win, **d_extra):
+                        with self._lock:
+                            self._auto_next_state["last_action"] = "已关闭意外弹出的退出确认框，继续续局"
+                    if self._step_cancel_sleep(0.60):
+                        return "cancelled"
+                    continue
+                with self._lock:
+                    before_dialog = self._match_req_seq
+                    already_queued = self._match_queue_protocol_confirmed or self._match_queue_confirmed
+                    if kind == "rematch":
+                        self._nav_rematch_seq = before_dialog
+                if kind == "rematch" and already_queued:
+                    self._wait_for_match_start_or_exit("已确认入队，跳过重复确认")
+                    continue
+                dx, dy, d_extra = self._pick_target_click_args(analysis, "dialog_confirm", "dialog_confirm")
+                if not click_once(dx, dy, "dialog_confirm", force_foreground_fallback=True, window_info=win, **d_extra):
+                    if self._step_cancel_sleep(0.45):
+                        return "cancelled"
+                    continue
+                with self._lock:
+                    if kind != "rematch":
+                        self._match_queue_confirmed = self._match_queue_protocol_confirmed = False
+                    self._auto_next_state.pop("queue_confirmed_by", None)
+                if self._auto_next_cancel.is_set() or self._auto_next_match_started:
+                    return "matched" if self._auto_next_match_started else "cancelled"
+                if kind == "rematch":
+                    with self._lock:
+                        self._auto_next_state["phase"] = "confirming_queue"
+                    if self._wait_for_queue_confirmation(before_dialog):
+                        self._nav_sent_page = None
+                        if not self._auto_next_match_started and not self._auto_next_cancel.is_set():
+                            self._wait_for_match_start_or_exit("弹窗确认后已进入队列")
+                    continue
                 if tier_clicked_pending and attempt_tier:
-                    tier_dialog_counts[attempt_tier] = tier_dialog_counts.get(attempt_tier, 0) + 1
-                    should_block_tier = False
-                    if is_explicit_tier_reject:
-                        should_block_tier = True
-                    elif is_benign_dialog:
-                        should_block_tier = False
-                    elif self._hero_level_id is None:
-                        # Unknown account rank -> treat dialog immediately as tier rejection
-                        should_block_tier = True
-                    elif tier_dialog_counts[attempt_tier] >= 2:
-                        # Rank-eligible tier triggered a dialog twice in a row -> genuinely blocked (e.g. copper/lock)
-                        should_block_tier = True
-
+                    should_block_tier = kind == "rejection"
                     if should_block_tier:
                         with self._lock:
                             self._runtime_blocked_tiers.add(attempt_tier)
@@ -5569,9 +6133,7 @@ class MonitorController:
                             f"点击 {attempt_tier} 后出现非段位阻断弹窗 ({dlg_text[:60] or '无文本'})，点击确认后保留该段位重试",
                         )
                     tier_clicked_pending = False
-                dx, dy, d_extra = self._pick_target_click_args(analysis, "dialog_confirm", "dialog_confirm")
-                self._auto_next_click(dx, dy, "dialog_confirm", force_foreground_fallback=True, window_info=win, **d_extra)
-                if is_maintenance_dialog:
+                if kind == "maintenance":
                     with self._lock:
                         self._auto_next_state["phase"] = "maintenance_wait"
                         self._auto_next_state["last_action"] = "检测到服务器维护弹窗，已确认并等待 45s 后重试"
@@ -5579,9 +6141,8 @@ class MonitorController:
                     if self._step_cancel_sleep(45.0):
                         return "cancelled"
                     continue
-                if is_disconnect_dialog:
+                if kind == "disconnect":
                     tier_clicked_pending = False
-                    tier_scrolled_pos = None
                     with self._lock:
                         self._match_queue_confirmed = False
                         self._match_queue_protocol_confirmed = False
@@ -5592,9 +6153,8 @@ class MonitorController:
                     if self._step_cancel_sleep(6.0, wake_on_event=True):
                         return "cancelled"
                     continue
-                if is_promotion_dialog:
+                if kind == "promotion":
                     tier_clicked_pending = False
-                    tier_scrolled_pos = None
                     with self._lock:
                         self._match_queue_confirmed = False
                         self._match_queue_protocol_confirmed = False
@@ -5608,31 +6168,50 @@ class MonitorController:
                     return "cancelled"
                 continue
 
-            # 3. Already inside matchmaking queue (confirmed visually)
+            if scr in ("lobby", "tier_list", "mode_select", "settlement") and self._match_queue_protocol_confirmed:
+                self._wait_for_match_start_or_exit("已收到队列回执，等待对局开始")
+                continue
             if scr == "matching":
                 with self._lock:
-                    self._auto_next_state["phase"] = "matching"
-                    self._auto_next_state["last_action"] = f"已在匹配队列等待中 ({selected_tier})"
-                    self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                if self._step_cancel_sleep(2.5):
+                    if self._match_queue_protocol_confirmed and self._match_queue_confirmed:
+                        queue_source = "protocol_telemetry"
+                    if queue_source:
+                        self._auto_next_state["queue_confirmed_by"] = queue_source
+                    else:
+                        self._auto_next_state.update(phase="confirming_queue", last_action="正在核对匹配队列")
+                if queue_source:
+                    self._nav_sent_page = None
+                    self._wait_for_match_start_or_exit("已确认正在排队")
+                    queue_evidence = continuation.QueueEvidence()
+                elif self._step_cancel_sleep(.8):
                     return "cancelled"
                 continue
 
-            # 4. Settlement / daily quest / bond chest / direct '再来一局' requeue
             if scr == "settlement":
                 tier_clicked_pending = False
-                if "settlement_again" in analysis.targets and settlement_again_attempts < 3:
-                    settle_confirm_rechecks = 0
-                    settle_neutral_advances = 0
+                if continuation.usable(analysis, "settlement_again") and settlement_again_attempts < 3:
+                    again = analysis.targets["settlement_again"]
+                    if (str(again.cv_method).startswith("dual_settlement_")
+                            and not continuation.stable_button(previous_confirm, again)):
+                        previous_confirm = again
+                        with self._lock:
+                            self._auto_next_state["phase"] = "settling"
+                            self._auto_next_state["last_action"] = "等待复核再来一局按钮"
+                        if self._step_cancel_sleep(.45):
+                            return "cancelled"
+                        continue
+                    previous_confirm = None
                     with self._lock:
                         req_seq_before = int(self._match_req_seq)
                         self._match_queue_confirmed = False
                         self._match_queue_protocol_confirmed = False
                         self._auto_next_state["phase"] = "confirming_queue"
                     ax, ay, a_extra = self._pick_target_click_args(analysis, "settlement_again", "settlement_again")
-                    clicked_again = self._auto_next_click(ax, ay, "settlement_again", force_foreground_fallback=True, window_info=win, **a_extra)
+                    clicked_again = click_once(ax, ay, "settlement_again", force_foreground_fallback=True, window_info=win, **a_extra)
                     if not clicked_again:
-                        if self._step_cancel_sleep(0.65):
+                        with self._lock:
+                            self._auto_next_state["phase"] = "settling"
+                        if self._step_cancel_sleep(0.45):
                             return "cancelled"
                         continue
                     settlement_again_attempts += 1
@@ -5640,160 +6219,118 @@ class MonitorController:
                     if self._auto_next_cancel.is_set() or self._auto_next_match_started:
                         return "matched" if self._auto_next_match_started else "cancelled"
                     if queue_confirmed:
+                        self._nav_sent_page = None
                         self._wait_for_match_start_or_exit(
                             f"已在结算界面直接再来 ({RANKED_TIER_LABELS.get(selected_tier, selected_tier)})"
                         )
                         settlement_again_attempts = 0
                         continue
-                    if self._auto_next_match_error is None:
+                    if self._auto_next_match_error is None and self._auto_next_state.get("phase") != "settling":
                         self._log_auto_next_error(
                             "auto_next_settlement_again_unconfirmed",
                             "结算界面点击再来一局后未确认进入匹配队列，将自动回退或重试",
                             severity="warning",
                         )
-                    if self._step_cancel_sleep(0.6):
+                    if self._step_cancel_sleep(0.40):
                         return "cancelled"
                     continue
 
-                gift_tgt = analysis.targets.get("gift_box")
-                if gift_tgt is not None and getattr(gift_tgt, "grounded", False) and "settlement_again" not in analysis.targets and step_idx % 2 == 0:
-                    gx, gy, g_extra = self._pick_target_click_args(analysis, "gift_box", "gift_box")
-                    self._auto_next_click(gx, gy, "gift_box", window_info=win, **g_extra)
-                    if self._step_cancel_sleep(0.6):
-                        return "cancelled"
-
-                conf_tgt = analysis.targets.get("confirm")
-                conf_grounded = bool(conf_tgt is not None and getattr(conf_tgt, "grounded", False))
-                if not conf_grounded and settle_neutral_advances < 4:
-                    # Animation still playing (終局/晉升/点数滚动, no grounded 確認 button yet):
-                    # tap a safe neutral upper-center point so we NEVER accidentally click 確認 (1148,650) and skip 再來一場!
-                    settle_neutral_advances += 1
-                    self._auto_next_click(640.0, 260.0, "settlement_advance_anim", force_foreground_fallback=True, window_info=win)
-                    with self._lock:
-                        self._auto_next_state["phase"] = "settling"
-                    if self._step_cancel_sleep(0.95):
-                        return "cancelled"
-                    continue
-
-                if conf_grounded and settle_confirm_rechecks == 0 and settlement_again_attempts == 0:
-                    # Wait briefly & re-scan once before clicking 確認 so delayed '再來一場' slide-in is never skipped!
-                    settle_confirm_rechecks = 1
-                    with self._lock:
-                        self._auto_next_state["phase"] = "settling"
-                        self._auto_next_state["last_action"] = "结算界面确认中，等待「再來一場」按钮就绪"
-                        self._auto_next_state["updated_at_ms"] = int(time.time() * 1000)
-                    if self._step_cancel_sleep(0.75):
-                        return "cancelled"
-                    continue
-
-                settle_confirm_rechecks = 0
-                settle_neutral_advances = 0
-                cx, cy, c_extra = self._pick_target_click_args(analysis, "confirm", "confirm")
-                self._auto_next_click(cx, cy, "settlement_confirm", force_foreground_fallback=True, window_info=win, **c_extra)
                 with self._lock:
                     self._auto_next_state["phase"] = "settling"
-                if self._step_cancel_sleep(1.1):
+                if continuation.usable(analysis, "gift_box") and not continuation.usable(analysis, "confirm"):
+                    previous_confirm = None
+                    gx, gy, extra = self._pick_target_click_args(analysis, "gift_box")
+                    click_once(gx, gy, "gift_box", window_info=win, **extra)
+                elif continuation.usable(analysis, "confirm"):
+                    # Give a late rematch control priority. Never reuse a previous frame's point.
+                    current = analysis.targets["confirm"]
+                    if continuation.stable_button(previous_confirm, current):
+                        previous_confirm = None
+                        cx, cy, extra = self._pick_target_click_args(analysis, "confirm")
+                        click_once(cx, cy, "settlement_confirm",
+                                              force_foreground_fallback=True, window_info=win, **extra)
+                    else:
+                        previous_confirm = current
+                        with self._lock:
+                            self._auto_next_state["last_action"] = "正在核对结算按钮，等待再来一场"
+                else:
+                    previous_confirm = None
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "等待结算按钮出现"
+                if self._step_cancel_sleep(0.75):
                     return "cancelled"
                 continue
 
             # 5. Lobby -> Enter Ranked Match Hall
             if scr == "lobby":
                 tier_clicked_pending = False
-                tier_scrolled_pos = None
                 mode_scrolled_pos = None
                 settlement_again_attempts = 0
-                scroll_up_attempts = 0
-                scroll_down_attempts = 0
-                lobby_click_attempts += 1
-                rx, ry, r_extra = self._pick_target_click_args(analysis, "ranked_entry", "ranked_entry")
-                self._auto_next_click(
-                    rx,
-                    ry,
-                    "ranked_entry",
-                    force_foreground_fallback=True,
-                    window_info=win,
-                    **r_extra,
-                )
-                with self._lock:
-                    self._auto_next_state["phase"] = "selecting_tier"
-                if self._step_cancel_sleep(1.15):
+                scroll_attempts.clear()
+                tier_attempt_counts.clear()
+                if continuation.usable(analysis, "ranked_entry"):
+                    rx, ry, r_extra = self._pick_target_click_args(analysis, "ranked_entry")
+                    if click_once(rx, ry, "ranked_entry", force_foreground_fallback=True,
+                                             window_info=win, **r_extra):
+                        with self._lock:
+                            self._auto_next_state["phase"] = "selecting_tier"
+                else:
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "等待定位段位场入口"
+                if self._step_cancel_sleep(0.55):
                     return "cancelled"
                 continue
 
-            # 6. Ranked Tier List -> Scroll with top/bottom verification & drag fallback + silent lock detection
+            # 6. Use the visible order, including locked cards, to decide scroll direction.
             if scr == "tier_list":
+                key = "tier_" + selected_tier
                 if tier_clicked_pending and attempt_tier == selected_tier:
-                    tier_attempt_counts[selected_tier] = tier_attempt_counts.get(selected_tier, 0) + 1
-                    if tier_attempt_counts[selected_tier] >= 2:
-                        with self._lock:
-                            self._runtime_blocked_tiers.add(selected_tier)
-                            self._stats["auto_next_downgrades"] += 1
-                        self._log_auto_next_error(
-                            "auto_next_tier_stay_rejected",
-                            f"连续点击段位场 {selected_tier} 后仍停留在段位列表，自动判定为 No 并降级",
-                            severity="warning",
-                            details={"rejected_tier": selected_tier},
-                        )
-                        tier_clicked_pending = False
-                        tier_eval = self._refresh_tier_eligibility_snapshot()
-                        selected_tier = tier_eval.get("selected_tier")
-                        if not selected_tier:
-                            with self._lock:
-                                self._auto_next_state["phase"] = "error"
-                            return "cancelled"
-
-                need_pos = "down" if selected_tier in ("jade", "king") else "up"
-                copper_tgt = analysis.targets.get("tier_copper")
-                silver_tgt = analysis.targets.get("tier_silver")
-                gold_tgt = analysis.targets.get("tier_gold")
-                sel_tgt = analysis.targets.get(f"tier_{selected_tier}")
-                has_top_templates = bool(
-                    self.vision_recognizer._templates.get("tier_copper") is not None
-                    and analysis.details.get("templates_loaded", 0) > 0
-                )
-                top_confirmed = any(
-                    t is not None and (t.used_template or t.score >= 0.90)
-                    for t in (copper_tgt, silver_tgt, gold_tgt)
-                )
-                sel_confirmed = bool(sel_tgt is not None and (sel_tgt.used_template or sel_tgt.score >= 0.90))
-
-                if need_pos == "up":
-                    still_scrolled_down = bool(has_top_templates and not top_confirmed and not sel_confirmed)
-                    if (tier_scrolled_pos != "up" or still_scrolled_down) and scroll_up_attempts < 4:
-                        sx, sy = self._pick_drawer_scroll_anchor(analysis)
-                        if scroll_up_attempts == 0:
-                            self._auto_next_scroll(sx, sy, 14, force_foreground_fallback=True, window_info=win)
-                        else:
-                            self._auto_next_scroll(sx, sy, 12, force_foreground_fallback=True, window_info=win)
-                            self._auto_next_drag(sx, 255.0, sx, 585.0, window_info=win)
-                        scroll_up_attempts += 1
-                        tier_scrolled_pos = "up"
-                        if self._step_cancel_sleep(0.65):
-                            return "cancelled"
-                        continue
-                else:
-                    still_at_top = bool(copper_tgt is not None and copper_tgt.used_template)
-                    if (tier_scrolled_pos != "down" or still_at_top) and scroll_down_attempts < 4:
-                        sx, sy = self._pick_drawer_scroll_anchor(analysis)
-                        if scroll_down_attempts == 0:
-                            self._auto_next_scroll(sx, sy, -12, force_foreground_fallback=True, window_info=win)
-                        else:
-                            self._auto_next_drag(sx, 565.0, sx, 235.0, window_info=win)
-                            self._auto_next_scroll(sx, sy, -8, force_foreground_fallback=True, window_info=win)
-                        scroll_down_attempts += 1
-                        tier_scrolled_pos = "down"
-                        if self._step_cancel_sleep(0.65):
-                            return "cancelled"
-                        continue
-
-                attempt_tier = selected_tier
-                tier_clicked_pending = True
+                    tier_clicked_pending = False
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "仍在段位列表，等待页面切换"
+                    if self._step_cancel_sleep(.45):
+                        return "cancelled"
+                    continue
+                if tier_attempt_counts.get(selected_tier, 0) >= 3:
+                    self._log_auto_next_error("auto_next_tier_no_transition",
+                        "段位页多次未切换，本轮结束，保留段位资格", severity="warning",
+                        details={"tier": selected_tier})
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "段位页未切换，保留段位资格"
+                        self._auto_next_state["phase"] = "navigating" if continuation.retry_enabled(self.config, trigger) else "error"
+                    return "tier_no_transition"
+                if not continuation.usable(analysis, key) or selected_tier in analysis.locked_tiers:
+                    plan = continuation.scroll_plan(analysis, selected_tier)
+                    if plan:
+                        direction, points = plan
+                        attempts = scroll_attempts.get((selected_tier, direction), 0)
+                        if attempts < 4:
+                            sx, sy = (sum(axis) / len(points) for axis in zip(*points))
+                            if len(points) >= 2 and attempts % 2:
+                                start, end = (points[0], points[-1]) if direction > 0 else (points[-1], points[0])
+                                moved = self._auto_next_drag(*start, *end, window_info=win)
+                            else:
+                                moved = self._auto_next_scroll(sx, sy, direction * 12, window_info=win)
+                            if moved:
+                                scroll_attempts[selected_tier, direction] = attempts + 1
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "等待核对可用段位卡片"
+                    if self._step_cancel_sleep(.65):
+                        return "cancelled"
+                    continue
+                tier_clicked_pending = False
                 mode_scrolled_pos = None
                 tx, ty, t_extra = self._pick_target_click_args(analysis, f"tier_{selected_tier}", f"tier_{selected_tier}")
-                self._auto_next_click(tx, ty, f"tier_{selected_tier}", force_foreground_fallback=True, window_info=win, **t_extra)
+                if not click_once(tx, ty, f"tier_{selected_tier}", force_foreground_fallback=True, window_info=win, **t_extra):
+                    if self._step_cancel_sleep(1.0):
+                        return "cancelled"
+                    continue
+                tier_attempt_counts[selected_tier] = tier_attempt_counts.get(selected_tier, 0) + 1
+                attempt_tier = selected_tier
+                tier_clicked_pending = True
                 with self._lock:
                     self._auto_next_state["phase"] = "selecting_mode"
-                if self._step_cancel_sleep(1.05):
+                if self._step_cancel_sleep(0.50):
                     return "cancelled"
                 continue
 
@@ -5803,32 +6340,34 @@ class MonitorController:
                 players = self.config.auto_next_players
                 rmode = self.config.auto_next_round_mode
                 mode_key = f"round_{rmode}_{players}"
-                if (
-                    players == "3p"
-                    and mode_scrolled_pos != "mode_3p"
-                    and not (mode_key in analysis.targets and analysis.targets[mode_key].score >= 0.90)
-                ):
-                    sx, sy = self._pick_drawer_scroll_anchor(analysis)
-                    self._auto_next_scroll(sx, sy, -12, force_foreground_fallback=True, window_info=win)
-                    mode_scrolled_pos = "mode_3p"
-                    if self._step_cancel_sleep(0.5):
-                        return "cancelled"
-                    continue
-                if players == "4p" and mode_scrolled_pos == "mode_3p":
-                    sx, sy = self._pick_drawer_scroll_anchor(analysis)
-                    self._auto_next_scroll(sx, sy, 12, force_foreground_fallback=True, window_info=win)
-                    mode_scrolled_pos = "up"
-                    if self._step_cancel_sleep(0.5):
-                        return "cancelled"
-                    continue
+                if not continuation.usable(analysis, mode_key) and mode_scrolled_pos != players:
+                    anchor = self._pick_drawer_scroll_anchor(analysis)
+                    if anchor and self._auto_next_scroll(*anchor, -12 if players == "3p" else 12, window_info=win):
+                        mode_scrolled_pos = players
+                        if self._step_cancel_sleep(.35):
+                            return "cancelled"
+                        continue
 
+                if not continuation.usable(analysis, mode_key):
+                    with self._lock:
+                        self._auto_next_state["phase"] = "selecting_mode"
+                        self._auto_next_state["last_action"] = f"{mode_key} 未定位或不可用，等待重新识别"
+                    if self._step_cancel_sleep(0.50):
+                        return "cancelled"
+                    continue
                 with self._lock:
                     req_seq_before = int(self._match_req_seq)
                     self._match_queue_confirmed = False
                     self._match_queue_protocol_confirmed = False
                     self._auto_next_state["phase"]="confirming_queue"
                 mx, my, m_extra = self._pick_target_click_args(analysis, mode_key, mode_key)
-                self._auto_next_click(mx, my, mode_key, force_foreground_fallback=True, window_info=win, **m_extra)
+                self._record_trace("AUTO_NEXT_MODE", f"选择局制 {mode_key}，识别方式 {analysis.targets[mode_key].cv_method}")
+                if not click_once(mx, my, mode_key, force_foreground_fallback=True, window_info=win, **m_extra):
+                    with self._lock:
+                        self._auto_next_state["phase"] = "selecting_mode"
+                    if self._step_cancel_sleep(1.0):
+                        return "cancelled"
+                    continue
 
                 queue_confirmed = self._wait_for_queue_confirmation(req_seq_before)
                 if self._auto_next_cancel.is_set() or self._auto_next_match_started:
@@ -5840,7 +6379,7 @@ class MonitorController:
                             self._auto_next_state["phase"] = "navigating"
                         self._log_auto_next_error(
                             "auto_next_queue_unconfirmed",
-                            f"点击 {mode_key} 后未在左下角检测到「队列中」状态，判定为未成功点击并重试",
+                            f"点击 {mode_key} 后尚未确认入队，等待队列状态复核",
                             severity="warning",
                         )
                     continue
@@ -5850,61 +6389,57 @@ class MonitorController:
                 )
                 continue
 
+            # 5.5 Loading transition screen (e.g. "ロビーにアクセス中... 100%")
+            if scr == "loading":
+                loading_streak += 1
+                if loading_streak <= 25:
+                    with self._lock:
+                        self._auto_next_state["last_action"] = "画面加载中，等待进入目标页面"
+                    if self._step_cancel_sleep(0.80):
+                        return "cancelled"
+                    continue
+
             # 6. Unknown / Unexpected overlay recovery
             unknown_streak += 1
             fatal_streak += 1
             if unknown_streak >= 3:
-                unk_sample = " ".join((analysis.details or {}).get("ocr_sample") or [])
-                unk_conf_tgt = analysis.targets.get("confirm") if isinstance(getattr(analysis, "targets", None), dict) else None
-                has_grounded_confirm = bool(unk_conf_tgt is not None and getattr(unk_conf_tgt, "grounded", False))
-                looks_like_settle_or_rankup = cur_phase == "settling" or has_grounded_confirm or any(
-                    tok in unk_sample
-                    for tok in ("點", "点", "寶牌", "宝牌", "段位", "晋", "晉", "昇", "升", "終局", "终局", "恭喜", "寶匣", "宝匣", "確認", "确认", "+")
-                )
-                if has_grounded_confirm:
-                    cx, cy, c_extra = self._pick_target_click_args(analysis, "confirm", "confirm")
-                    self._auto_next_click(cx, cy, "recovery_settlement_confirm", force_foreground_fallback=True, window_info=win, **c_extra)
-                elif looks_like_settle_or_rankup:
-                    if settle_neutral_advances < 2:
-                        # Advance rank-up / settlement animation safely without risking an accidental click on '確認' (1148,650)
-                        settle_neutral_advances += 1
-                        self._auto_next_click(640.0, 260.0, "recovery_settlement_advance", force_foreground_fallback=True, window_info=win)
-                    else:
-                        cx, cy, c_extra = self._pick_target_click_args(analysis, "confirm", "confirm")
-                        self._auto_next_click(cx, cy, "recovery_settlement_confirm", force_foreground_fallback=True, window_info=win, **c_extra)
-                else:
-                    bx, by, b_extra = self._pick_target_click_args(analysis, "back_btn", "back_btn")
-                    self._auto_next_click(bx, by, "recovery_back_btn", force_foreground_fallback=True, window_info=win, **b_extra)
                 unknown_streak = 0
+                with self._lock:
+                    self._auto_next_state["last_action"] = "画面未识别，等待新画面"
                 self._log_auto_next_error(
                     "auto_next_unknown_screen_recovery",
-                    f"连续 3 次未识别当前画面 (step={step_idx})，已尝试{'推进结算/晋升确认' if looks_like_settle_or_rankup else '返回上级大厅界面'}",
+                    "连续三次未识别画面，未点击，等待重新识别",
                     severity="warning",
-                    details={"step": step_idx, "details": analysis.details},
+                    details={"step": step_idx, "phase": cur_phase, "targets": sorted(analysis.targets)},
                 )
             if fatal_streak >= 14:
                 self._log_auto_next_error(
                     "auto_next_fatal_halt",
-                    "连续异常次数过多，本轮结束（无限续局模式将自动重连重试）",
+                    "连续未识别画面，本轮结束，未执行猜测点击",
                     severity="error",
                     details={"step": step_idx, "screen": scr},
                 )
                 with self._lock:
-                    self._auto_next_state["phase"] = "navigating" if (self.config.auto_next_enabled and int(self.config.auto_next_max_games or 0) == 0) else "error"
-                return "fatal_retry" if (self.config.auto_next_enabled and int(self.config.auto_next_max_games or 0) == 0) else "cancelled"
-            if self._step_cancel_sleep(1.0):
+                    retry = continuation.retry_enabled(self.config, trigger)
+                    self._auto_next_state["phase"] = "navigating" if retry else "error"
+                return "fatal_retry" if retry else "cancelled"
+            if self._step_cancel_sleep(0.50):
                 return "cancelled"
 
         if self._auto_next_match_started:
-            return "matched" if self._auto_next_match_started else "cancelled"
-        if not self._auto_next_cancel.is_set():
-            self._log_auto_next_error(
-                "auto_next_max_steps_exceeded",
-                "自动续局导航步数超出上限，已安全停止",
-                severity="error",
-            )
-            with self._lock:
-                self._auto_next_state["phase"] = "error"
+            return "matched"
+        if self._auto_next_cancel.is_set():
+            return "cancelled"
+        self._log_auto_next_error(
+            "auto_next_max_steps_exceeded",
+            f"本轮续局导航已用完 {step_limit} 步，尚未确认进入对局",
+            severity="warning" if continuation.retry_enabled(self.config, trigger) else "error",
+            details={"steps": step_limit, "last_screen": self._auto_next_state.get("last_screen"),
+                     "last_action": self._auto_next_state.get("last_action"),
+                     "confidence": self._auto_next_state.get("last_confidence")},
+        )
+        with self._lock:
+            self._auto_next_state["phase"] = "error"
         return "max_steps"
 
     def probe_vision_and_eligibility(self) -> Dict[str, Any]:
@@ -5916,9 +6451,13 @@ class MonitorController:
                 for lt in analysis.locked_tiers:
                     self._runtime_blocked_tiers.add(lt)
         tier_eval = self._refresh_tier_eligibility_snapshot()
+        issue = getattr(self, "_last_window_probe_issue", None) or {}
         return {
             "ok": analysis is not None,
             "reason": None if analysis is not None else "window_unavailable",
+            "window_issue": None if analysis is not None else issue.get("reason"),
+            "capture_error": None if analysis is not None else issue.get("capture_error"),
+            "detail": None if analysis is not None else issue.get("message"),
             "window": win,
             "probe_image_path": str(self._last_probe_image_path) if self._last_probe_image_path.exists() else None,
             "vision": analysis.to_dict() if analysis is not None else None,
@@ -5930,10 +6469,12 @@ class MonitorController:
         with self._lock:
             state = dict(self._auto_next_state)
             state["enabled"] = bool(self.config.auto_next_enabled)
+            state["queue_check_only"] = _QUEUE_CHECK_ONLY
             state["tier"] = self.config.auto_next_tier
             state["players"] = self.config.auto_next_players
             state["round_mode"] = self.config.auto_next_round_mode
             state["max_games"] = int(self.config.auto_next_max_games)
+            state["unlimited"] = state["max_games"] == 0
             state["settle_wait_sec"] = float(self.config.auto_next_settle_wait_sec)
             state["hero_gold"] = self._hero_gold
             state["queue_protocol_confirmed"] = bool(self._match_queue_protocol_confirmed)
@@ -5944,12 +6485,19 @@ class MonitorController:
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
+            live_model = self.mortal_client.live_snapshot()
+            if live_model["revision"] != self._model_revision:
+                self.sync_model_revision()
+            live_model["config_warning"] = self._service_warning
             dec_lats = list(self._decision_latencies_ms)
             mortal_lats = list(self._mortal_latencies_ms)
             claim_lats = list(self._claim_latencies_ms)
             stats = dict(self._stats)
             action_epoch=self._action_epoch
             feedback_snapshot=list(self._feedback_history)
+            pending_sync = bool(not self._game_closed and (self._sync_pending or
+                self._relay_phase == "syncing" or
+                (self.state_engine.game_started and MonitorController._round_incomplete(self))))
             attempts = int(stats["real_click_attempts"])
             succeeded = int(stats["real_clicks_succeeded"])
             click_rate = round(succeeded / attempts, 4) if attempts > 0 else None
@@ -5963,7 +6511,6 @@ class MonitorController:
             recent = list(self._recent_decisions)
             cfg = self.config.to_dict()
 
-        active_card = self.mortal_client.get_active_card()
         anomalies = self.get_anomalies()
         try:
             from backend.skin_profiles import get_skin_profile_manager
@@ -5975,19 +6522,16 @@ class MonitorController:
             "action_epoch": action_epoch,
             "retry_limit": self.config.max_click_retries,
             "input_feedback": feedback_snapshot,
+            "round_sync_pending": pending_sync,
             "transport": dict(phase=self._relay_phase,retries=self._relay_retries,
+                resync_attempts=self._resync_attempts,
                 age_sec=None if self._relay_seen is None else round(time.monotonic()-self._relay_seen,2)),
             "execution_mode": cfg["execution_mode"],
             "strategy": self.strategy_manager.active_name,
             "available_strategies": self.strategy_manager.list_strategies(),
             "strategy_weights": self.strategy_manager.active_weights.to_dict(),
-            "live_model": {
-                "id": self.mortal_client.active_model_id,
-                "name": active_card.get("name") or self.mortal_client.active_model_id,
-                "family": active_card.get("family") or "mortal",
-                "players": int(active_card.get("players") or 4),
-                "available_models": self.mortal_client.list_live_models(),
-            },
+            "live_model": live_model,
+            "settings_error": getattr(self, "_config_error", None),
             "config": cfg,
             "stats": stats,
             "metrics": {
@@ -6031,8 +6575,8 @@ class MonitorController:
             ts = time.strftime("%Y-%m-%d %H:%M:%S")
             with log_file.open("a", encoding="utf-8") as fh:
                 fh.write(f"[{ts}] [{tag}] {message}\n")
-        except Exception:
-            pass
+        except Exception as exc:
+            faults.record("monitor.recovery_log", exc)
         self._record_trace("SELF_HEAL", f"[{tag}] {message}")
 
     def get_epsilon_config(self) -> Dict[str, Any]:
@@ -6132,8 +6676,8 @@ class MonitorController:
             if chosen_meta.get("q_raw") is not None:
                 try:
                     decision.q_raw = float(chosen_meta["q_raw"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("monitor.decision_score", exc)
             setattr(decision, "_epsilon_explored", True)
         else:
             setattr(decision, "_epsilon_explored", False)
@@ -6164,8 +6708,8 @@ class MonitorController:
             }
             with eps_log.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        except Exception as exc:
+            faults.record("monitor.epsilon_log", exc)
         if explored:
             self._record_trace("EPSILON_EXPLORE", f"epsilon={eps:.3f} roll={roll:.4f} top1={top1_action} -> explore={chosen_action}")
         return decision
@@ -6219,88 +6763,57 @@ class MonitorController:
         async_run: bool = True,
         force: bool = False,
     ) -> Dict[str, Any]:
-        """Automatically export live MJAI replay and feed it into existing Replay Lab rating analyzer."""
+        """Review this game's partial-information feed, never publish it as an official replay."""
+        disabled = {"ok": True, "skipped": True, "reason": "collection_disabled"}
+        if not replay_collection_enabled():
+            return disabled
         with self._lock:
             if self._review_triggered_for_game and not force:
                 return {"ok": True, "skipped": True, "reason": "already_triggered_for_game", "last_review": self._last_review_result}
+            events_copy = list(self._match_mjai_events)
+            kinds = [ev.get("type") if isinstance(ev, dict) else None for ev in events_copy]
+            if (reason == ".lq.NotifyGameTerminate" or len(kinds) >= 4000 or not kinds
+                    or kinds[0] != "start_game" or kinds.count("start_game") != 1
+                    or "start_kyoku" not in kinds or kinds.count("start_kyoku") != kinds.count("end_kyoku")
+                    or kinds[-1] not in ("end_kyoku", "end_game") or "end_game" in kinds[:-1]):
+                return {"ok": True, "skipped": True, "reason": "incomplete_game"}
+            # The live bridge signals game end out of band after the last end_kyoku.
+            if kinds[-1] == "end_kyoku":
+                if reason not in ("NotifyGameEndResult", ".lq.NotifyGameEndResult"):
+                    return {"ok": True, "skipped": True, "reason": "incomplete_game"}
+                events_copy.append({"type": "end_game"})
             self._review_triggered_for_game = True
             self._stats["auto_reviews_triggered"] += 1
-            events_copy = list(self._match_mjai_events)
             hero_seat = int(self.state_engine.hero_seat)
-            fallback_events = list(self.state_engine.get_mortal_events())
 
         def _run_review() -> Dict[str, Any]:
-            ts_tag = time.strftime("%Y%m%d_%H%M%S")
-            day_tag = time.strftime("%Y%m%d")
-            self._logs_root.mkdir(parents=True, exist_ok=True)
-            review_log = self._logs_root / f"review-{day_tag}.log"
-            replays_dir = Path(os.environ.get("REPLAYS_DIR") or (Path(os.environ.get("MAHJONGTECH_HOME") or (Path(os.environ.get("LOCALAPPDATA", ".")) / "MahjongTech" / "Consumer")) / "replays"))
-            try:
-                from backend import server as _srv_mod  # noqa: WPS433
-                replays_dir = Path(getattr(_srv_mod, "REPLAYS_DIR", replays_dir))
-            except Exception:
-                pass
-            replays_dir.mkdir(parents=True, exist_ok=True)
-
-            lines: List[str] = []
-            if events_copy:
-                has_start = any(isinstance(e, dict) and e.get("type") == "start_game" for e in events_copy)
-                if not has_start:
-                    lines.append(json.dumps({"type": "start_game"}, separators=(",", ":")))
-                for ev in events_copy:
-                    lines.append(json.dumps(ev, ensure_ascii=False, separators=(",", ":")))
-                if not any(isinstance(e, dict) and e.get("type") == "end_game" for e in events_copy):
-                    lines.append(json.dumps({"type": "end_game"}, separators=(",", ":")))
-            elif fallback_events:
-                lines.extend(str(x) for x in fallback_events)
-                if not any('"end_game"' in s for s in lines):
-                    lines.append(json.dumps({"type": "end_game"}, separators=(",", ":")))
-
-            replay_filename = f"live_match_{ts_tag}.jsonl"
-            replay_path: Optional[Path] = None
             report: Optional[Dict[str, Any]] = None
             err_text: Optional[str] = None
-            via = "analyze_replay_rating"
+            try:
+                from evaluation.rating.analyzer import analyze_replay_rating
 
-            if len(lines) >= 4:
-                replay_path = replays_dir / replay_filename
-                replay_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            else:
-                existing = sorted(
-                    [p for p in replays_dir.iterdir() if p.suffix.lower() in (".jsonl", ".json") and p.stat().st_size > 100],
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                if existing:
-                    replay_path = existing[0]
-                    replay_filename = replay_path.name
-                elif lines:
-                    replay_path = replays_dir / replay_filename
-                    replay_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-            if replay_path is not None and replay_path.exists():
-                try:
-                    router = getattr(self.runtime, "router", None)
-                    if router is not None:
-                        from evaluation.rating.analyzer import analyze_replay_rating  # noqa: WPS433
-                        report = analyze_replay_rating(replay_path, hero_seat, router, 120, 8)
-                    else:
-                        err_text = "runtime.router unavailable"
-                except Exception as exc:
-                    err_text = f"analyze_replay_rating failed: {exc}"
-            else:
-                err_text = "no replay events or files available for post-match review"
+                # A queued review may outlive an opt-out. Never reuse an unrelated file.
+                if not replay_collection_enabled():
+                    return disabled
+                with tempfile.TemporaryDirectory(prefix="mahjongtech-review-") as work:
+                    replay_path = Path(work) / "current.jsonl"
+                    with replay_path.open("w", encoding="utf-8") as output:
+                        for event in events_copy:
+                            output.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    report = analyze_replay_rating(replay_path, hero_seat, self.runtime.router, 120, 8)
+            except Exception as exc:
+                err_text = f"analyze_replay_rating failed: {type(exc).__name__}"
 
             ts_now = time.strftime("%Y-%m-%d %H:%M:%S")
             ok = report is not None and err_text is None
             result = {
                 "ok": ok,
                 "reason": reason,
-                "via": via,
+                "via": "analyze_replay_rating",
                 "hero_seat": hero_seat,
-                "replay_file": str(replay_path) if replay_path else None,
-                "review_log": str(review_log),
-                "event_count": len(lines),
+                "replay_file": None,
+                "review_log": None,
+                "event_count": len(events_copy),
                 "error": err_text,
                 "timestamp": ts_now,
                 "summary": {
@@ -6309,20 +6822,13 @@ class MonitorController:
                     "decisions_analyzed": (report or {}).get("decisions_analyzed") or (report or {}).get("total_decisions"),
                 } if isinstance(report, dict) else None,
             }
-            try:
-                with review_log.open("a", encoding="utf-8") as fh:
-                    fh.write(f"[{ts_now}] AUTO REVIEW ({reason}) replay={replay_filename} seat={hero_seat} ok={ok}\n")
-                    fh.write(json.dumps(report if ok else result, ensure_ascii=False) + "\n\n")
-            except Exception as log_exc:
-                result["log_error"] = str(log_exc)
-
             with self._lock:
                 if ok:
                     self._stats["auto_reviews_succeeded"] += 1
                 else:
                     self._stats["auto_reviews_failed"] += 1
                 self._last_review_result = result
-            self._record_trace("AUTO_REVIEW", f"赛后自动复盘 ok={ok} file={replay_filename} log={review_log.name}")
+            self._record_trace("AUTO_REVIEW", f"赛后自动复盘 ok={ok}")
             return result
 
         if async_run:
@@ -6358,10 +6864,18 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
     @router.post("/api/monitor/config")
     async def update_monitor_config(req: MonitorConfigPatchReq) -> Dict[str, Any]:
         try:
-            cfg = rt.monitor.update_config(req.model_dump(exclude_none=True))
+            patch = req.model_dump(exclude_none=True)
+            if rt.router.execution_guard.is_stopped and (
+                str(patch.get("execution_mode")).lower().strip() == "real" or patch.get("auto_next_enabled")
+            ):
+                raise HTTPException(409, "急停状态生效中，需先解除急停")
+            cfg = rt.monitor.update_config(patch)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await push("monitor_config_updated")
+        if rt.monitor._config_error:
+            raise HTTPException(503, detail={"message": "设置仅在内存中生效，原文件未更新",
+                                             "settings_error": rt.monitor._config_error})
         return {
             "ok": True,
             "execution_mode": cfg["execution_mode"],
@@ -6398,8 +6912,9 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
             if hasattr(rt, "control") and rt.control.active():
                 try:
                     rt.control.revoke("execution_mode_real")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("monitor.revoke", exc)
+                    raise HTTPException(409, "控制权释放失败，未切换模式") from exc
         try:
             res = rt.monitor.set_execution_mode(target)
         except ValueError as exc:
@@ -6447,8 +6962,12 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
 
     @router.post("/api/monitor/ingest")
     async def monitor_ingest(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        async with rt.hud_gate:
+            rt.check_hud_binding(payload)
+            return await _ingest_bound(payload)
+
+    async def _ingest_bound(payload: Dict[str, Any]) -> Dict[str, Any]:
         method = str(payload.get("method") or "")
-        outer_name = str((payload.get("data") or {}).get("name") or "") if isinstance(payload.get("data"), dict) else ""
         use_async_click = bool(not payload.get("force_queue", False) and not payload.get("sync_click", False))
         if "method" in payload:
             out = await asyncio.to_thread(
@@ -6474,8 +6993,7 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
         await push("monitor_ingested")
         need_resync = bool(
             method == ".lq.ActionPrototype"
-            and outer_name != "ActionNewRound"
-            and not rt.monitor.state_engine.kyoku_active
+            and MonitorController._round_incomplete(rt.monitor)
         )
         out["need_resync"] = need_resync
         out["kyoku_active"] = rt.monitor.state_engine.kyoku_active
@@ -6486,11 +7004,10 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
     @router.post("/api/monitor/recover")
     async def monitor_recover(payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         req = payload if isinstance(payload, dict) else {}
-        if req.get("clear_guard") and hasattr(rt, "router"):
-            try:
-                rt.router.execution_guard.clear_emergency_stop()
-            except Exception:
-                pass
+        if req.get("clear_guard") or rt.router.execution_guard.is_stopped:
+            raise HTTPException(409, "防挂机恢复不能解除急停，请先手动确认解除")
+        if not rt.monitor.input_allowed():
+            raise HTTPException(409, "只读模式下不执行防挂机操作")
         res = await asyncio.to_thread(
             rt.monitor.recover_from_afk_or_error,
             reason=str(req.get("reason") or "manual_recover"),
@@ -6504,220 +7021,8 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
 
     @router.post("/api/monitor/reconnect")
     async def monitor_reconnect(payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
-        req = payload if isinstance(payload, dict) else {}
-        if hasattr(rt, "router"):
-            try:
-                rt.router.execution_guard.clear_emergency_stop()
-            except Exception:
-                pass
-
-        def _do_reconnect() -> Dict[str, Any]:
-            actions_taken: List[str] = []
-            # 1. Clear ALL blocking/transient anomalies (including auto_next maintenance/window errors)
-            for code in (
-                "click_fallback",
-                "click_failed",
-                "window_unfocused",
-                "window_missing",
-                "click_unconfirmed",
-                "hand_sync_mismatch",
-                "mortal_timeout",
-                "mortal_error",
-                "self_heal_failed",
-                "auto_next_click_failed",
-                "auto_next_match_error",
-                "auto_next_no_eligible_tier",
-                "auto_next_window_unavailable",
-                "auto_next_fatal_halt",
-                "auto_next_max_steps_exceeded",
-                "auto_next_server_maintenance",
-                "auto_next_tier_dialog_rejected",
-                "auto_next_tier_stay_rejected",
-                "auto_next_queue_lost",
-                "auto_next_queue_unconfirmed",
-                "auto_next_settlement_again_unconfirmed",
-                "auto_next_infinite_retry",
-            ):
-                rt.monitor._clear_anomaly(code)
-
-            # 1b. Purge dead HWND / capture caches & unblock transient tier locks after manual game restart
-            try:
-                from backend.majsoul_adapter import purge_stale_window_caches
-                purged = purge_stale_window_caches()
-                if purged:
-                    actions_taken.append(f"purged_{purged}_stale_hwnds")
-            except Exception:
-                pass
-            if getattr(rt, "real_executor", None) is not None:
-                try:
-                    rt.real_executor._last_client_frame = None
-                except Exception:
-                    pass
-            with rt.monitor._lock:
-                if rt.monitor._runtime_blocked_tiers:
-                    rt.monitor._runtime_blocked_tiers.clear()
-                    actions_taken.append("tiers_unblocked")
-            rt.monitor._refresh_tier_eligibility_snapshot()
-
-            # 2. Ensure execution_backend is majsoul (default profile) & reconnect MajsoulBridge
-            if str(getattr(rt, "profile", "default")).strip().lower() == "default" and hasattr(rt, "set_execution_backend"):
-                if getattr(rt, "execution_backend", None) != "majsoul":
-                    try:
-                        rt.set_execution_backend("majsoul")
-                        actions_taken.append("backend->majsoul")
-                    except Exception:
-                        pass
-            if hasattr(rt, "connect_majsoul"):
-                try:
-                    rt.connect_majsoul()
-                    actions_taken.append("bridge_reconnected")
-                except Exception:
-                    pass
-
-            rt.monitor.start_game_watcher(interval_sec=1.5)
-            bridge_info = (
-                rt.majsoul_bridge_status(refresh_probe=True, include_window=True)
-                if hasattr(rt, "majsoul_bridge_status")
-                else {"proxy_alive": check_proxy_alive()}
-            )
-
-            # 3. 消费端皮肤中继由桌面主程序统一管理，此处不硬编码调用开发机目录
-            relay_restarted = False
-
-            # 4. Flush stale/synthetic table state & trigger immediate resync from :7878 heartbeat
-            stale_cleared = False
-            with rt.monitor._lock:
-                relay_seen = rt.monitor._relay_seen
-                relay_age = (time.monotonic() - relay_seen) if relay_seen is not None else 9999.0
-                msgs_seen = int(rt.monitor._stats.get("majsoul_messages", 0))
-                is_stale = bool(
-                    req.get("force_resync")
-                    or (rt.monitor.state_engine.kyoku_active and msgs_seen == 0)
-                    or relay_age > 8.0
-                )
-            if is_stale:
-                rt.monitor.reset_session(
-                    hero_seat=int(rt.monitor.state_engine.hero_seat),
-                    is_3p=bool(rt.monitor.state_engine.is_3p),
-                )
-                if hasattr(rt, "ingest_live_hud"):
-                    try:
-                        rt.ingest_live_hud(None)
-                    except Exception:
-                        pass
-                with rt.monitor._lock:
-                    rt.monitor._force_resync_requested = True
-                    # 仅当 7878 代理确实未存活时才置 _relay_lost；代理在线时保持 False，避免新对局/重连点击被 0ms 取消
-                    rt.monitor._relay_lost = not bool(bridge_info.get("proxy_alive"))
-                    if bool(bridge_info.get("proxy_alive")):
-                        rt.monitor._relay_retries = 0
-                        rt.monitor._relay_next = 0.0
-                        rt.monitor._relay_phase = "online"
-                stale_cleared = True
-                actions_taken.append("stale_state_cleared_and_resync_requested")
-            else:
-                # Only request resync if a live kyoku is actually active; never arm a pre-match landmine in lobby!
-                with rt.monitor._lock:
-                    if rt.monitor.state_engine.kyoku_active:
-                        rt.monitor._force_resync_requested = True
-                    else:
-                        rt.monitor._force_resync_requested = False
-                    if bool(bridge_info.get("proxy_alive")):
-                        rt.monitor._relay_lost = False
-                        rt.monitor._relay_retries = 0
-                        rt.monitor._relay_next = 0.0
-                        rt.monitor._relay_phase = "online"
-                actions_taken.append("resync_requested" if rt.monitor.state_engine.kyoku_active else "lobby_state_verified")
-
-            mortal_health = rt.monitor.mortal_client.health()
-            mortal_health_dict = (
-                mortal_health.to_dict()
-                if hasattr(mortal_health, "to_dict")
-                else (dict(mortal_health) if isinstance(mortal_health, dict) else {"ok": bool(getattr(mortal_health, "ok", False))})
-            )
-            win_info = detect_game_window()
-            if not bool(win_info.get("detected")):
-                time.sleep(0.35)
-                win_info = detect_game_window()
-            if bool(win_info.get("detected")):
-                # Sync fresh HWND/PID into bridge & executor immediately after manual game restart
-                if hasattr(rt, "majsoul_bridge_status"):
-                    try:
-                        bridge_info = rt.majsoul_bridge_status(refresh_probe=True, include_window=True)
-                    except Exception:
-                        pass
-                actions_taken.append(f"window_bound:pid={win_info.get('pid')}:hwnd={win_info.get('hwnd')}")
-
-            # 5. Restore real mode if paused by transient error while game window is present
-            real_restored = False
-            if (
-                bool(win_info.get("detected"))
-                and bool(req.get("restore_real", True))
-                and rt.monitor.config.auto_switch_real_on_game
-                and rt.monitor.config.execution_mode != "real"
-            ):
-                rt.monitor.set_execution_mode("real", reason="hud_reconnect")
-                real_restored = True
-                actions_taken.append("execution_mode->real")
-
-            # 5b. If stale state was cleared while relay is alive, give :7878 heartbeat up to 1.2s to deliver SyncGame
-            if stale_cleared and bool(bridge_info.get("proxy_alive")) and not rt.monitor.state_engine.kyoku_active:
-                for _ in range(6):
-                    time.sleep(0.2)
-                    if rt.monitor.state_engine.kyoku_active:
-                        actions_taken.append("sync_game_hydrated")
-                        break
-
-            recover_out = None
-            if bool(req.get("recover_turn", True)) and rt.monitor.state_engine.kyoku_active:
-                recover_out = rt.monitor.recover_from_afk_or_error(
-                    reason="hud_reconnect",
-                    click_dialog=bool(req.get("click_dialog", False)),
-                    redecide=True,
-                    force_queue=bool(req.get("force_queue", False)),
-                )
-                actions_taken.append("turn_recovered")
-
-            # 6. Resume auto_next if enabled and stalled in error/idle/aborted/maintenance_wait while in lobby
-            auto_next_resumed = False
-            if (
-                bool(win_info.get("detected"))
-                and not rt.monitor.state_engine.kyoku_active
-                and bool(rt.monitor.config.auto_next_enabled)
-                and rt.monitor.config.execution_mode == "real"
-                and not bool(rt.monitor._auto_next_state.get("active"))
-                and str(rt.monitor._auto_next_state.get("phase") or "") in ("error", "idle", "aborted", "maintenance_wait")
-                and bool(req.get("resume_auto_next", True))
-            ):
-                an_res = rt.monitor.start_auto_next_sequence(
-                    trigger="hud_reconnect",
-                    async_run=True,
-                    require_enabled=True,
-                )
-                auto_next_resumed = bool(an_res.get("started"))
-                if auto_next_resumed:
-                    actions_taken.append("auto_next_resumed")
-
-            rt.monitor._record_trace("HUD_RECONNECT", f"一键重连完成: {','.join(actions_taken)}")
-            return {
-                "ok": True,
-                "mortal_ok": bool(mortal_health_dict.get("ok")),
-                "mortal_health": mortal_health_dict,
-                "proxy_alive": bool(bridge_info.get("proxy_alive")),
-                "relay_restarted": relay_restarted,
-                "stale_cleared": stale_cleared,
-                "real_restored": real_restored,
-                "auto_next_resumed": auto_next_resumed,
-                "actions_taken": actions_taken,
-                "window_detected": bool(win_info.get("detected")),
-                "game_window": win_info,
-                "recovery": recover_out,
-            }
-
-        res = await asyncio.to_thread(_do_reconnect)
-        await push("monitor_reconnected")
-        res["status"] = rt.monitor.get_status()
-        return res
+        # Rebinding must never clear a guard, alter execution mode or issue a game action.
+        return await rt.refresh_hud()
 
     @router.post("/api/monitor/strategy")
     async def monitor_set_strategy(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
@@ -6755,22 +7060,33 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
     async def monitor_autopilot_toggle(payload: Optional[Dict[str, Any]] = Body(default=None)) -> Dict[str, Any]:
         req = payload if isinstance(payload, dict) else {}
         cur_mode = rt.monitor.get_config()["execution_mode"]
-        enable = bool(req["enabled"]) if "enabled" in req and req["enabled"] is not None else (cur_mode != "real")
+        if "enabled" in req and type(req["enabled"]) is not bool:
+            raise HTTPException(422, "enabled 必须是布尔值")
+        enable = req.get("enabled", cur_mode != "real")
         target_mode = "real" if enable else "simulation"
         if enable:
             if hasattr(rt, "router") and rt.router.execution_guard.is_stopped:
-                rt.router.execution_guard.clear_emergency_stop()
+                raise HTTPException(409, "急停状态生效中，需先解除急停")
             if hasattr(rt, "control") and rt.control.active():
                 try:
                     rt.control.revoke("autopilot_override")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("monitor.revoke", exc)
+                    raise HTTPException(409, "控制权释放失败，未启用") from exc
         res = await asyncio.to_thread(rt.monitor.set_execution_mode, target_mode, reason="one_click_autopilot")
-        # In local practice/sandbox (no live Majsoul relay yet), also drive local AutoPilot loop smoothly
+        # An empty live lobby is never an invitation to play the local simulator.
+        local = getattr(rt, "execution_backend", None) == "simulator"
         live_active = bool(getattr(rt, "live_relay", None) is not None or rt.monitor.state_engine.total_events_processed > 0)
-        if enable and not live_active and hasattr(rt, "autopilot") and hasattr(rt, "autopilot_context"):
+        if enable and not local and rt.autopilot.config.enabled:
             try:
-                if not rt.autopilot.enabled:
+                rt.autopilot.stop("实时模式禁止本地托管")
+            except Exception as exc:
+                faults.record("monitor.stop_local", exc)
+                await asyncio.to_thread(rt.monitor.set_execution_mode, "simulation", reason="stop_local_failed")
+                raise HTTPException(503, "本地托管未停止，已禁止真实输入") from exc
+        if enable and local and not live_active and hasattr(rt, "autopilot") and hasattr(rt, "autopilot_context"):
+            try:
+                if not rt.autopilot.config.enabled:
                     rt.apply_script(rt.autopilot.config.script_id)
                     rt.autopilot.start(
                         get_turn_context=rt.autopilot_context,
@@ -6778,22 +7094,33 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
                         reset_next_game=lambda seed: _autopilot_reset_proxy(rt, push, seed),
                         broadcast_state=lambda evt: push(evt),
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("monitor.start", exc)
+                try:
+                    await asyncio.to_thread(rt.monitor.set_execution_mode, cur_mode, reason="start_failed")
+                except Exception as rollback:
+                    faults.record("monitor.start_rollback", rollback)
+                    raise HTTPException(503, "启动失败，恢复原模式失败") from rollback
+                raise HTTPException(503, "启动失败，已恢复原模式") from exc
         elif not enable and hasattr(rt, "autopilot"):
             try:
-                if rt.autopilot.enabled:
+                if rt.autopilot.config.enabled:
                     rt.autopilot.stop("全自动开关关闭")
-            except Exception:
-                pass
-            await asyncio.to_thread(rt.monitor.abort_auto_next, reason="autopilot_disabled", click_cancel=True)
+            except Exception as exc:
+                faults.record("monitor.stop", exc)
+                raise HTTPException(503, "自动操作停止失败") from exc
+            finally:
+                await asyncio.to_thread(rt.monitor.abort_auto_next, reason="autopilot_disabled", click_cancel=True)
         # If turning ON during an already-waiting live Majsoul turn, immediately execute current decision
         immediate_dec = None
-        if enable and rt.monitor.state_engine.kyoku_active and "?" not in rt.monitor.state_engine.hands[rt.monitor.state_engine.hero_seat]:
+        if (enable and not local and live_active and rt.monitor.state_engine.kyoku_active
+                and not MonitorController._round_incomplete(rt.monitor)
+                and not rt.monitor._relay_lost and not rt.monitor._game_closed):
             try:
                 immediate_dec = await asyncio.to_thread(rt.monitor.decide_now, execute=True)
-            except Exception:
-                immediate_dec = None
+            except Exception as exc:
+                faults.record("monitor.first_decision", exc)
+                res["decision_error"] = type(exc).__name__
         await push("monitor_autopilot_toggled")
         res["enabled"] = enable
         res["live_active"] = live_active
@@ -6806,19 +7133,14 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
         msgs = payload.get("messages") or []
         if not isinstance(msgs, list):
             raise HTTPException(status_code=400, detail="messages must be a list")
-        res = await asyncio.to_thread(
-            rt.monitor.resync_majsoul_messages,
-            msgs,
-            force_queue=bool(payload.get("force_queue", True)),
-            state_only=bool(payload.get("state_only",False)),
-        )
-        if res.get("ok") and res.get("kyoku_active"):
-            with rt.monitor._lock:
-                rt.monitor._relay_lost=False
-                rt.monitor._relay_next=0.
-                rt.monitor._relay_retries=0
-                rt.monitor._relay_seen=time.monotonic()
-                rt.monitor._relay_phase="online"
+        async with rt.hud_gate:
+            rt.check_hud_binding(payload)
+            res = await asyncio.to_thread(
+                rt.monitor.resync_majsoul_messages,
+                msgs,
+                force_queue=bool(payload.get("force_queue", True)),
+                state_only=bool(payload.get("state_only",False)),
+            )
         await push("monitor_resynced")
         return res
 
@@ -6877,7 +7199,9 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
             if src_k in req and req[src_k] is not None:
                 patch[dst_k] = req[src_k]
         try:
-            cfg = await asyncio.to_thread(rt.monitor.update_config, patch)
+            if patch.get("auto_next_enabled") and rt.router.execution_guard.is_stopped:
+                raise HTTPException(409, "急停状态生效中，不能启用续局")
+            cfg = await asyncio.to_thread(rt.monitor.configure_continuation, patch)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         await push("monitor_auto_next_config")
@@ -6894,11 +7218,13 @@ def build_monitor_router(rt: Any, push: Callable[[str], Any]) -> APIRouter:
         trigger = str(req.get("trigger") or "manual_lobby")
         def launch():
             with rt.monitor._auto_next_control:
+                if not rt.monitor.input_allowed():
+                    raise HTTPException(409, "急停或只读模式下不能启动续局")
                 if rt.monitor.state_engine.kyoku_active and not rt.monitor._game_closed:
                     return dict(ok=False,reason="game_active",auto_next=rt.monitor.get_auto_next_status())
                 state=rt.monitor.get_auto_next_status()
-                if state.get("cancel_pending"):
-                    return dict(ok=False,reason="cancel_pending",auto_next=state)
+                if state.get("cancel_pending") and not rt.monitor._recheck_stopped_queue():
+                    return dict(ok=False,reason="cancel_pending",auto_next=rt.monitor.get_auto_next_status())
                 if bool(req.get("enable",True)):
                     rt.monitor.update_config({"auto_next_enabled":True})
                 return rt.monitor.start_auto_next_sequence(trigger=trigger,async_run=True)

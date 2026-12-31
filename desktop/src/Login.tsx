@@ -4,6 +4,9 @@ import { App } from "./App";
 import { api, type RouteInfo, type Session } from "./api";
 import { Backdrop } from "./components/Backdrop";
 import { RecoverDialog } from "./components/Recovery";
+import { SteamClients } from "./components/SteamClients";
+import { OfficialLinks } from "./components/GameServers";
+import { FirstSetup } from "./components/FirstSetup";
 import { UpdateDialog } from "./components/Update";
 import { Spinner } from "./components/Spinner";
 import icon from "./icon.png";
@@ -45,6 +48,7 @@ export function JoinGroup({ className = "" }: { className?: string }) {
 }
 
 export function Login() {
+  const [setup, setSetup] = useState(false);
   const [fix, setFix] = useState(false);
   const [renew, setRenew] = useState(false);
   const [view, setView] = useState<Session>(closed);
@@ -155,7 +159,7 @@ export function Login() {
 
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!busy) void send("enter", qq);
+    if (!busy && !setup) void send("enter", qq);
   };
   return (
     <main className="grid min-h-screen place-items-center p-6" data-testid="login">
@@ -167,8 +171,11 @@ export function Login() {
         <div className="flex flex-col items-center text-center">
           <Mark className="size-24 shadow-[0_18px_44px_-14px_var(--color-accent)] ring-1 ring-ink/10" />
           <div className="mt-4">
-            <h1 className="text-xl leading-7 font-semibold text-ink">Q群{GROUP}</h1>
-            <p className="mt-0.5 text-xs text-ink-3">麻将科技，免费使用，用 QQ 号登录</p>
+            <h1 className="text-xl leading-7 font-semibold text-ink">麻将科技</h1>
+            <button type="button" data-testid="first-setup" disabled={busy} onClick={() => setSetup(true)}
+              className="mt-2 rounded-lg bg-accent/15 px-3 py-1.5 text-sm font-medium text-ink hover:bg-accent/25">
+              首次使用 · 检查并安装环境
+            </button>
           </div>
         </div>
         <form onSubmit={submit} autoComplete="off" noValidate className="mt-6">
@@ -206,7 +213,7 @@ export function Login() {
         <JoinGroup className="mt-5" />
         <div className="mt-4 rounded-xl bg-inset/70 px-3 py-2 ring-1 ring-line-soft" data-testid="login-route">
           <div className="flex items-center justify-between text-[11.5px] text-ink-3">
-            <span>连接线路</span>
+            <span>软件登录线路</span>
             <span className="text-ink-4">{route?.active_label || (route?.region === "cn" ? "已识别：国内优先" : "自动择优")}</span>
           </div>
           <div className="mt-1.5 grid grid-cols-4 gap-1">
@@ -234,10 +241,11 @@ export function Login() {
             ))}
           </div>
         </div>
+        <div className="mt-3 px-1" data-testid="login-servers"><SteamClients compact /><details className="mt-2"><summary className="text-xs text-ink-2 cursor-pointer">网页版入口</summary><OfficialLinks /></details></div>
         {contact && contact !== GROUP && <p className="selectable mt-3 text-center text-xs leading-5 text-ink-3">联系：{contact}</p>}
         <div className="mt-3 flex justify-center gap-2 text-xs text-ink-3">
           <button type="button" className="rounded-md px-2 py-1 underline-offset-4 hover:text-ink hover:underline" onClick={() => setFix(true)}>
-            打不开或登不上？一键恢复
+            一键恢复
           </button>
           <button type="button" className="rounded-md px-2 py-1 underline-offset-4 hover:text-ink hover:underline" onClick={() => setRenew(true)}>
             检查更新
@@ -246,6 +254,7 @@ export function Login() {
       </section>
       {renew && <UpdateDialog onClose={() => setRenew(false)} />}
       {fix && <RecoverDialog onClose={() => setFix(false)} />}
+      {setup && <FirstSetup onClose={() => setSetup(false)} />}
     </main>
   );
 }

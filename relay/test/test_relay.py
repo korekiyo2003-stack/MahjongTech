@@ -231,9 +231,7 @@ class Records(unittest.TestCase):
         return pb.Wrapper(name=".lq.GameDetailRecords", data=body.SerializeToString()).SerializeToString()
 
     def test_round_trip(self):
-        folder = os.environ.get("REPLAY_SAMPLES")
-        if not folder:
-            self.skipTest("没有指定样本")
+        folder = os.environ.get("REPLAY_SAMPLES") or Path(__file__).parent / "fixtures"
         kinds, files = set(), sorted(Path(folder).glob("*.jsonl"))[:40]
         keep = lambda e: {k: v for k, v in e.items() if not (k == "pai" and e["type"] == "ankan") and k in ("type", "actor", "target", "pai", "bakaze", "kyoku", "honba", "kyotaku", "oya", "scores", "tehais", "dora_marker", "tsumogiri", "deltas")
                           } | ({"consumed": sorted(e["consumed"])} if "consumed" in e else {})
@@ -251,10 +249,16 @@ class Records(unittest.TestCase):
             events = [{"type": "ryukyoku", "deltas": e.get("deltas") or [0] * 4} if e["type"] == "ryukyoku" else e for e in events]
             self.assertEqual([keep(e) for e in got[1:-1]], [keep(e) for e in events], f.name)
             kinds |= {e["type"] for e in events}
+        self.assertIn("end_kyoku", kinds, "目录中没有可往返验证的完整四人牌谱")
         print(len(files), "份牌谱，", sorted(kinds))
 
 
 class Boundary(unittest.TestCase):
+    def test_observer_is_not_a_player_stream(self):
+        for path in ("/ob", "/ob/?x=1", "/ob?x=1"):
+            flow = types.SimpleNamespace(request=types.SimpleNamespace(path=path))
+            relay.Link.websocket_message(None, flow)
+
     def test_skins_only(self):
         names = {m.split(".")[0] for m in sys.modules} | set(sys.modules)
         for bad in ("exec_bridge", "mortal_integration", "mhm.majsoul2mjai", "mhm.libriichi_helper"):
@@ -262,20 +266,60 @@ class Boundary(unittest.TestCase):
             self.assertFalse(list(ROOT.rglob(bad.split(".")[-1] + ".py")))
         self.assertFalse((ROOT / "account").exists() and any((ROOT / "account").iterdir()))
 
+    def test_lobby_status_keeps_only_fields_used_by_the_monitor(self):
+        from mhm.hook.telemetry import _telemetry_data, _FORWARD_METHODS, _EPHEMERAL_METHODS
+
+        status = ".lq.Lobby.fetchCurrentMatchInfo"
+        for source in ({"in_match": True}, {"matches": [{"game_uuid": "private"}]},
+                       {"match_info": {"match_sid": "private"}}):
+            self.assertEqual(_telemetry_data(status, source), {"in_match": True})
+        for source in ({"matches": [{"uid": "private"}]}, {"match_info": {"token": "private"}},
+                       {"matches": [{"mode": 2, "count": 1300}]}, {"in_match": "false"},
+                       {"in_match": False, "match_info": {"uuid": "old"}}):
+            self.assertEqual(_telemetry_data(status, source), {"in_match": False})
+        self.assertEqual(_telemetry_data(status, {"matches": []}), {"in_match": False})
+        self.assertEqual(_telemetry_data(".lq.Lobby.matchGame", {"error": {"code": "105", "message": "private"}}),
+                         {"error": {"code": 105}})
+        self.assertTrue(_telemetry_data(".lq.Lobby.cancelMatch", {"error": "private"}).get("error"))
+        fast = ".lq.Lobby.fastLogin"
+        self.assertIn(fast, _FORWARD_METHODS)
+        self.assertIn(fast, _EPHEMERAL_METHODS)
+        account = {"level": {"id": 10101}, "numerical": [{"id": "100002", "final": "8200"}],
+                   "nickname": "private", "token": "private"}
+        self.assertEqual(_telemetry_data(fast, {"account": account}),
+                         {"level": {"id": 10101}, "gold": 8200})
+
     def test_telemetry_hook_forwards_match_and_heartbeat(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import threading
         import time
+        import hmac
+        import queue
 
         received = []
+        ports = queue.Queue()
+        proof_key = [b"unrelated"]
+        challenged = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                nonce = self.path.split("=")[1]
+                body = hmac.digest(proof_key[0], nonce.encode(), "sha256").hex().encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                challenged.set()
+
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
                 received.append((self.path, body))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(b'{"ok":true,"need_resync":false}')
 
@@ -286,13 +330,20 @@ class Boundary(unittest.TestCase):
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
-        hook = relay.ConsumerTelemetryHook(ingest_url=f"http://127.0.0.1:{port}/api/monitor/ingest", timeout_sec=1.5)
+        hook = relay.ConsumerTelemetryHook(timeout_sec=1.5, control=types.SimpleNamespace(readline=ports.get),
+                                           session_key="owned")
         try:
             mger = types.SimpleNamespace(
                 m=types.SimpleNamespace(id=1, type=relay.MsgType.Res, method=".lq.FastTest.authGame"),
                 member=17111680,
-                data={"seat_list": [17111680], "players": []},
+                data={"seat_list": [17111680], "token": "private", "players": []},
             )
+            self.assertEqual(hook._port, 0)
+            ports.put(str(port))
+            hook.apply(mger)
+            self.assertTrue(challenged.wait(3))
+            self.assertFalse(received)
+            proof_key[0] = b"owned"
             hook.apply(mger)
             deadline = time.time() + 4.0
             while time.time() < deadline and not any(p == "/api/monitor/ingest" for p, _ in received):
@@ -302,7 +353,16 @@ class Boundary(unittest.TestCase):
             ingested = [b for p, b in received if p == "/api/monitor/ingest"][0]
             self.assertEqual(ingested["method"], ".lq.FastTest.authGame")
             self.assertEqual(ingested["member"], 17111680)
+            self.assertEqual(ingested["data"], {"seat_list": [17111680]})
+            self.assertNotIn("private", str(hook._match_history_snapshot()))
+            ports.put("0")
+            deadline = time.time() + 1
+            while hook._port and time.time() < deadline:
+                time.sleep(.01)
+            with self.assertRaises(ConnectionError):
+                hook._post("heartbeat", {}, .2)
         finally:
+            ports.put("")
             hook._stop.set()
             srv.shutdown()
             srv.server_close()

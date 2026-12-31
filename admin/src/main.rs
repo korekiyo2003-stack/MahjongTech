@@ -11,7 +11,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{webview::NewWindowResponse, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -24,10 +24,35 @@ const HIDDEN: u32 = 0x0800_0000;
 fn here() -> PathBuf {
     std::env::current_exe().ok().and_then(|e| e.parent().map(Into::into)).filter(|d: &PathBuf| d.join("open_admin.pyw").is_file()).unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
 }
-fn python(op: &str) -> Command {
-    let mut c = Command::new(option_env!("MT_PYTHON").unwrap_or("pythonw"));
+fn host_python() -> Result<PathBuf, String> {
+    static PYTHON: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = std::env::var_os("MT_PYTHON") {
+        return Ok(path.into());
+    }
+    if let Some(path) = PYTHON.get() {
+        return Ok(path.clone());
+    }
+    // python.exe 可能仍指向 Python 2。只探测已安装的解释器，不自动下载。
+    let probe = "import sys; assert sys.version_info >= (3, 7); sys.stdout.buffer.write(sys.executable.encode('utf-8'))";
+    for (program, args) in [
+        ("py.exe", &["-3", "-I", "-c", probe][..]),
+        ("python.exe", &["-I", "-c", probe][..]),
+        ("uv.exe", &["--offline", "--no-python-downloads", "python", "find", ">=3.7"][..]),
+    ] {
+        let Ok(out) = Command::new(program).args(args).creation_flags(HIDDEN).output() else { continue };
+        if out.status.success() {
+            let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if path.is_file() {
+                return Ok(PYTHON.get_or_init(|| path).clone());
+            }
+        }
+    }
+    Err("找不到 Python 3.7 或更高版本。请安装后加入 PATH，或用 MT_PYTHON 指定解释器路径".into())
+}
+fn python(op: &str) -> Result<Command, String> {
+    let mut c = Command::new(host_python()?);
     c.arg(here().join("open_admin.pyw")).arg(op).env("PYTHONUTF8", "1").creation_flags(HIDDEN);
-    c
+    Ok(c)
 }
 struct StudioProc {
     child: Child,
@@ -37,19 +62,19 @@ struct StudioProc {
 static STUDIO: Mutex<Option<StudioProc>> = Mutex::new(None);
 
 fn studio_script() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from(r"D:\AImajon\riichi-app\studio\feed_studio.py"),
-        here().join("../../riichi-app/studio/feed_studio.py"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    let file = std::env::var_os("MT_STUDIO_SCRIPT").map_or_else(|| here().join("../../riichi-app/studio/feed_studio.py"), PathBuf::from);
+    file.is_file().then_some(file)
 }
 
-fn studio_python() -> PathBuf {
-    let venv = PathBuf::from(r"D:\AImajon\RIICHI-LAB\.venv\Scripts\python.exe");
-    if venv.is_file() {
-        return venv;
+fn studio_python() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("MT_STUDIO_PYTHON") {
+        return Ok(path.into());
     }
-    PathBuf::from(option_env!("MT_PYTHON").unwrap_or("python"))
+    let venv = here().join("../../RIICHI-LAB/.venv/Scripts/python.exe");
+    if venv.is_file() {
+        return Ok(venv);
+    }
+    host_python()
 }
 
 fn stop_studio_inner() {
@@ -75,11 +100,11 @@ async fn studio_start() -> Result<Value, String> {
             }
             let _ = guard.take();
         }
-        let script = studio_script().ok_or_else(|| "找不到本机公告台脚本 (riichi-app/studio/feed_studio.py)".to_string())?;
+        let script = studio_script().ok_or_else(|| "找不到本机公告台脚本，请用 MT_STUDIO_SCRIPT 指定 feed_studio.py 的路径".to_string())?;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let token_raw = Sha256::digest(format!("mt-studio-{}-{nanos}", std::process::id()).as_bytes());
         let token: String = token_raw.iter().take(16).map(|b| format!("{b:02x}")).collect();
-        let mut child = Command::new(studio_python())
+        let mut child = Command::new(studio_python()?)
             .arg(&script)
             .args(["--serve-only", "--embed", "--port", "0", "--token", &token])
             .env("PYTHONUTF8", "1")
@@ -141,18 +166,21 @@ fn outside(url: &Url) {
 #[tauri::command]
 async fn sign_in(window: WebviewWindow) -> Result<(), String> {
     let v = tauri::async_runtime::spawn_blocking(|| {
-        let out = python("--link").output().map_err(|e| format!("Python 打不开：{e}"))?;
+        let out = python("--link")?.output().map_err(|e| format!("Python 打不开，请检查 MT_PYTHON 设置。{e}"))?;
         serde_json::from_slice::<Value>(&out.stdout).map_err(|_| format!("取不到登录链接。{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default()))
     })
     .await
     .map_err(|e| e.to_string())??;
     let url = v["url"].as_str().and_then(|u| Url::parse(u).ok()).filter(ours).ok_or_else(|| v["error"].as_str().unwrap_or("登录链接不对").to_string())?;
     window.navigate(url).map_err(|e| e.to_string())?;
-    let _ = python("--tweets").spawn();
+    let _ = python("--tweets")?.spawn();
     Ok(())
 }
 
 static SEEN: Mutex<Option<HashMap<PathBuf, (u64, Value)>>> = Mutex::new(None);
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 fn look(path: &Path) -> Option<Value> {
     let at = fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
     let mut seen = SEEN.lock().ok()?;
@@ -165,7 +193,6 @@ fn look(path: &Path) -> Option<Value> {
     let raw = fs::read(path).ok().filter(|r| (1_000_000..55_000_000).contains(&r.len()))?;
     let (body, tail) = raw.split_at(raw.len() - 88);
     let version = std::str::from_utf8(&tail[8..24]).ok()?.trim_end_matches('\0').to_string();
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let app = match &tail[..8] {
         b"MTSEAL1\0" => "consumer",
         b"RDSEAL1\0" => "desk",
@@ -176,7 +203,8 @@ fn look(path: &Path) -> Option<Value> {
     }
     // 开发端打包时把更新说明写在旁边的 .txt 里
     let notes = fs::read_to_string(path.with_extension("txt")).unwrap_or_default().trim_start_matches('\u{feff}').trim().to_string();
-    let v = json!({"app": app, "version": version, "bytes": raw.len(), "sha256": hex(&Sha256::digest(&raw)), "inner": hex(&Sha256::digest(body)), "seal": hex(&tail[24..]), "at": at, "notes": notes});
+    let source = if app == "desk" { path.file_name() } else { path.parent()?.file_name() };
+    let v = json!({"app": app, "version": version, "bytes": raw.len(), "sha256": hex(&Sha256::digest(&raw)), "inner": hex(&Sha256::digest(body)), "seal": hex(&tail[24..]), "at": at, "notes": notes, "source": source?.to_string_lossy(), "pieceByDigest": true});
     seen.insert(path.into(), (at, v.clone()));
     Some(v)
 }
@@ -206,16 +234,67 @@ async fn builds(app: Option<String>) -> Vec<Value> {
 fn about() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
-/// 按块读出来，由页面上传。只读得到签过名的包。
+/// 上传期间只保留一份不可变快照。即使另一个构建覆盖了路径，也不能混用两个包的分片。
+static UPLOAD: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
+fn selected_piece(
+    cache: &mut Option<(String, Vec<u8>)>,
+    builds: impl FnOnce() -> Vec<(PathBuf, Value)>,
+    version: &str, sha256: &str, n: usize,
+) -> Result<String, String> {
+    if n == 0 || cache.as_ref().map_or(true, |(sha, _)| sha != sha256) {
+        let (path, _) = builds().into_iter()
+            .find(|(_, v)| v["version"] == version && v["sha256"] == sha256)
+            .ok_or("这个包已改变，请刷新并重新选择")?;
+        let raw = fs::read(path).map_err(|e| e.to_string())?;
+        if hex(&Sha256::digest(&raw)) != sha256 {
+            return Err("文件内容已改变，请刷新并重新选择".into());
+        }
+        *cache = Some((sha256.into(), raw));
+    }
+    let (_, raw) = cache.as_ref().ok_or("读取安装包失败")?;
+    let part = raw.chunks(PIECE).nth(n).ok_or("分片编号无效")?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(part);
+    if n + 1 == raw.len().div_ceil(PIECE) {
+        *cache = None;
+    }
+    Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_version_upload_uses_the_selected_bytes() {
+        let dir = std::env::temp_dir().join(format!("mt-upload-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("mock.bin");
+        let bytes = vec![42u8; PIECE + 50];
+        let sha = hex(&Sha256::digest(&bytes));
+        let version = "1.3.3";
+        let files = || vec![
+            (dir.join("wrong.bin"), json!({"version": version, "sha256": "wrong"})),
+            (path.clone(), json!({"version": version, "sha256": sha})),
+        ];
+        let mut cache = None;
+        fs::write(&path, &bytes).unwrap();
+        let first = selected_piece(&mut cache, files, version, &sha, 0).unwrap();
+        fs::write(&path, vec![0u8; bytes.len()]).unwrap();
+        let last = selected_piece(&mut cache, files, version, &sha, 1).unwrap();
+        assert_eq!(first, base64::engine::general_purpose::STANDARD.encode(&bytes[..PIECE]));
+        assert_eq!(last, base64::engine::general_purpose::STANDARD.encode(&bytes[PIECE..]));
+        assert!(cache.is_none());
+        assert!(selected_piece(&mut cache, files, version, &sha, 0).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}
+
 #[tauri::command]
-async fn piece(app: Option<String>, version: String, n: usize) -> Result<String, String> {
+async fn piece(app: Option<String>, version: String, sha256: String, n: usize) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        use std::io::{Read, Seek, SeekFrom};
-        let (path, _) = found(&line(app)).into_iter().find(|(_, v)| v["version"] == version).ok_or("这个包已经不在了")?;
-        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-        let mut b = Vec::new();
-        f.seek(SeekFrom::Start((n * PIECE) as u64)).and_then(|_| f.take(PIECE as u64).read_to_end(&mut b)).map_err(|e| e.to_string())?;
-        Ok(base64::engine::general_purpose::STANDARD.encode(b))
+        let mut upload = UPLOAD.lock().map_err(|_| "读取安装包失败")?;
+        selected_piece(&mut upload, || found(&line(app)), &version, &sha256, n)
     })
     .await
     .map_err(|e| e.to_string())?

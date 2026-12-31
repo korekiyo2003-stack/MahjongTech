@@ -49,13 +49,22 @@ def list_replays():
         if it["path"] in seen:
             continue
         seen.add(it["path"])
-        try:
-            with open(it["path"], encoding="utf-8") as f:
-                first = json.loads(f.readline())
-            it.update({k: first[k] for k in ("seat", "room", "names") if k in first})
-        except (OSError, ValueError):
-            pass
+        # Keep broken files visible and deletable, even if the header is unreadable.
         items.append(it)
+        try:
+            with open(it["path"], encoding="utf-8-sig") as f:
+                first = json.loads(f.readline())
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(first, dict) or first.get("type") != "start_game":
+            continue
+        seat, room, names = first.get("seat"), first.get("room"), first.get("names")
+        if type(seat) is int and 0 <= seat < 4:
+            it["seat"] = seat
+        if isinstance(room, str):
+            it["room"] = room
+        if isinstance(names, list) and len(names) in (3, 4) and all(isinstance(n, str) for n in names):
+            it["names"] = names
     m = onnx_engine.current()
     return {**data, "items": items, "engine": m and m["title"]}
 

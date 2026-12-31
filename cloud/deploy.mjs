@@ -47,7 +47,7 @@ function run(title, args, input) {
 const { own, verify } = await keys();
 if (process.argv[2] === "keys") process.exit(0);
 const wrangler = join(HERE, "node_modules/wrangler/bin/wrangler.js");
-run("测试", ["--test", "test/"]);
+run("测试", ["--test"]);
 run("部署", [wrangler, "deploy"]);
 run("写入密钥", [wrangler, "secret", "bulk"], JSON.stringify(own));
 

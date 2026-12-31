@@ -72,7 +72,7 @@ class LocalEngine:
         self.model_id = model_id
         self.version = 4
         onnx_path, onnx_sha = S42_ONNX, None
-        if model_id in MODELS:
+        if model_id in MODELS and not (ROOT / model_id / "model.json").is_file():
             self.tag = MODELS[model_id]["tag"]
             self.kind = MODELS[model_id]["kind"]
         else:  # 手动导入的 Mortal 系 ONNX（runtime.kind = onnx-mortal）

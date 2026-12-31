@@ -89,17 +89,50 @@ pub fn handle(app: &AppHandle, owner: isize, op: &str, file: Option<String>, sea
 }
 
 /// 只收 MJAI 格式（每行一个事件，或一个事件数组）。内容相同的牌谱不重复存。
-fn import(name: &str, text: &str) -> Res<PathBuf> {
+fn parse_replay(text: &str) -> Res<Vec<Value>> {
+    if text.len() > 8 << 20 {
+        return Err("牌谱大小超过 8 MB".into());
+    }
     let text = text.trim_start_matches('\u{feff}').trim();
     let events: Vec<Value> = if text.starts_with('[') {
         serde_json::from_str(text).map_err(|_| "不是 MJAI 牌谱")?
     } else {
         text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>().map_err(|_| "不是 MJAI 牌谱")?
     };
-    let start = events.iter().find(|e| e["type"] == "start_kyoku").ok_or("不是 MJAI 牌谱，里面没有对局")?;
-    if start["scores"].as_array().is_none_or(|s| s.len() != 4) {
-        return Err("现在只支持四人麻将".into());
+    let mut started = false;
+    for (i, event) in events.iter().enumerate() {
+        let n = i + 1;
+        let kind = event.get("type").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("第 {n} 个事件缺少类型"))?;
+        if kind == "start_kyoku" {
+            started = true;
+            if event.get("scores").is_none() {
+                return Err(format!("第 {n} 个事件缺少起始分数"));
+            }
+        }
+        for key in ["scores", "deltas"] {
+            if let Some(value) = event.get(key) {
+                if value.as_array().is_none_or(|a| a.len() != 4 || !a.iter().all(Value::is_i64)) {
+                    return Err(format!("第 {n} 个事件的 {key} 必须是四人整数分数"));
+                }
+            }
+        }
+        for key in ["seat", "oya", "actor", "target"] {
+            if let Some(value) = event.get(key) {
+                if !matches!(value.as_u64(), Some(0..=3)) {
+                    return Err(format!("第 {n} 个事件的 {key} 座位无效"));
+                }
+            }
+        }
     }
+    if !started {
+        return Err("不是 MJAI 牌谱，里面没有对局".into());
+    }
+    Ok(events)
+}
+
+fn import(name: &str, text: &str) -> Res<PathBuf> {
+    let events = parse_replay(text)?;
     let body: String = events.iter().map(|e| format!("{e}\n")).collect();
     let id = &net::hex(Sha256::digest(body.as_bytes()))[..8];
     let stem: String = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default().chars().filter(|c| !r#"<>:"/\|?*"#.contains(*c) && !c.is_control()).take(60).collect();
@@ -143,4 +176,20 @@ fn analyze(app: &AppHandle, args: &[&str]) -> Res<Value> {
         let _ = c.wait();
     }
     if STOP.swap(false, Relaxed) { Err("已取消".into()) } else { result }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_replay;
+
+    #[test]
+    fn validates_all_events_in_array_and_json_lines() {
+        let start = r#"{"type":"start_kyoku","scores":[25000,25000,25000,25000]}"#;
+        assert!(parse_replay(&format!("[{start},{{\"type\":\"end_kyoku\"}}]")).is_ok());
+        assert!(parse_replay(&format!("{start}\n{start}")).is_ok());
+        for bad in ["3", "null", "{}", r#"{"type":"start_kyoku","scores":[0,0,0,"x"]}"#,
+                    r#"{"type":"hora","deltas":[1,2,3]}"#, r#"{"type":"dahai","actor":4}"#] {
+            assert!(parse_replay(&format!("{start}\n{bad}")).is_err(), "{bad}");
+        }
+    }
 }

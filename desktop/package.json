@@ -17,8 +17,9 @@
   "name": "mahjongtech-consumer",
   "private": true,
   "scripts": {
+    "build:hud": "tsc --noEmit -p hud/tsconfig.json && vite build --config hud.config.mjs && python ../tools/pack.py --stamp-hud",
     "build": "tsc --noEmit && vite build --config portable.config.mjs"
   },
   "type": "module",
-  "version": "1.3.3"
+  "version": "1.3.32"
 }

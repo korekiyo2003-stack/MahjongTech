@@ -1,4 +1,5 @@
-// 设计库：配色主题、面板质感、背景特效和背景图片。只存在 localStorage，不碰后端设置。
+// 设计库：配色主题、面板质感、背景特效和背景图片。保留本地副本，通过桌面端同步到 HUD。
+import { invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 
 export interface ThemeColors {
@@ -365,17 +366,20 @@ export function syncDesignToConsumer(d: Design = current) {
   if (syncTimer !== null) window.clearTimeout(syncTimer);
   syncTimer = window.setTimeout(() => {
     syncTimer = null;
-    import("@tauri-apps/api/core")
-      .then(({ invoke }) =>
-        invoke("hud_prefs_save", { patch: { design: d } }),
-      )
-      .catch(() => {
-        fetch("http://127.0.0.1:8780/api/hud/preferences", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ design: d }),
-        }).catch(() => {});
+    const save = async () => {
+      if ("__TAURI_INTERNALS__" in window) {
+        await invoke("hud_prefs_save", { patch: { design: d } });
+        return;
+      }
+      const health = await fetch("/api/health").then(r => r.json());
+      if (health?.service !== "riichi-consumer-app" || health.status !== "ok") return;
+      const response = await fetch("/api/hud/preferences", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ design: d }),
       });
+      if (!response.ok || !(await response.json()).ok) throw new Error("HUD save failed");
+    };
+    save().catch(() => window.dispatchEvent(new Event("hud-design-save-failed")));
   }, 140);
 }
 

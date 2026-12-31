@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-sys.path[:0] = [str(ROOT), str(ROOT / "vendor")]
+sys.path.insert(0, str(ROOT))  # Use the verified runtime, not legacy vendored pyperclip.
 for stream in (sys.stdout, sys.stderr):
     stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
@@ -56,6 +56,10 @@ class Link(addons.WebSocketAddon):
         tell("link", count=len(addons.get_activated_flows()))
 
     def websocket_message(self, flow):
+        # Observer frames use a different wire format. Forward untouched and
+        # never feed spectator events into the player's match history.
+        if (flow.request.path or "").partition("?")[0].rstrip("/") == "/ob":
+            return
         super().websocket_message(flow)
         with addons._queue_lock:
             addons.messages_dict.pop(flow.id, None)

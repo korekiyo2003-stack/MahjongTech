@@ -8,92 +8,145 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Build sealed exe and upload GitHub Release artifact"
+        description: "Sign and upload this build as a workflow artifact (main only)"
+        type: boolean
         required: false
-        default: "false"
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   worker-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: cloud/package-lock.json
-      - name: Install cloud dependencies and test
+      - name: Install and test the Worker
         working-directory: cloud
         run: |
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm ci
           npm test
 
   consumer-build-and-test:
     runs-on: windows-latest
-    env:
-      MT_PACK_SECRET: ${{ secrets.MT_PACK_SECRET }}
-      MT_SIGNING_PKCS8: ${{ secrets.MT_SIGNING_PKCS8 }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Check Python syntax and dev-path hygiene
-        shell: pwsh
+      - name: Check Python syntax
         run: |
-          python -m pip install --upgrade pip cryptography
-          $pyFiles = Get-ChildItem -Recurse -Include *.py consumer-runtime,relay,study,tools | Select-Object -ExpandProperty FullName
-          python -m py_compile @pyFiles
-
-      - name: Build frontend
+          python -m pip install cryptography
+          if ($LASTEXITCODE) { throw "Python dependency installation failed" }
+          python -m compileall -q consumer-runtime relay study tools
+      - name: Install locked dependencies and check build requirements
+        run: |
+          npm ci --prefix desktop
+          if ($LASTEXITCODE) { throw "npm ci failed" }
+          .\desktop\build.ps1 -CheckOnly
+      - name: Build HUD and desktop UI
         working-directory: desktop
-        shell: pwsh
         run: |
-          if (Test-Path package-lock.json) { npm ci } else { npm install }
+          npm run build:hud
+          if ($LASTEXITCODE) { throw "HUD build failed" }
           npm run build
-
-      - name: Pack consumer runtime
-        shell: pwsh
+      - name: Pack with a disposable test key and an empty profile
         run: |
-          if (-not $env:MT_PACK_SECRET) {
-            Write-Host "Using ephemeral CI test secret for PR/fork verification."
-            $env:MT_PACK_SECRET = "ci-ephemeral-verification-secret-only"
-          }
-          python tools/pack.py
-
-      - name: Run Rust unit tests
-        working-directory: desktop/src-tauri
-        shell: pwsh
-        run: cargo test --bin mahjongtech-consumer
-
-      - name: Build & seal release binary (when signing keys are configured)
-        if: env.MT_SIGNING_PKCS8 != '' && env.MT_PACK_SECRET != ''
-        shell: pwsh
+          $profileDir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $profileDir | Out-Null
+          $env:USERPROFILE = $profileDir
+          $env:HOME = $profileDir
+          $env:MT_PACK_PATH = Join-Path $profileDir 'app.bin'
+          # --test-pack generates a random key in memory and refuses an existing destination.
+          python tools/pack.py --test-pack
+          if ($LASTEXITCODE) { throw "Test pack failed" }
+          "MT_PACK_PATH=$env:MT_PACK_PATH" >> $env:GITHUB_ENV
+      - name: Test the consumer and admin apps
         run: |
-          .\desktop\build.ps1
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --bin mahjongtech-consumer -- --test-threads=1
+          if ($LASTEXITCODE) { throw "Consumer tests failed" }
+          cargo test --locked --manifest-path admin/Cargo.toml
+
+  signed-bundle:
+    needs: [worker-tests, consumer-build-and-test]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare a clean release build
+        id: output
+        run: |
           $ver = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
-          $exe = "release/消费端 $ver/麻将科技.exe"
-          $env:MT_SEALED = (Resolve-Path $exe).Path
-          Push-Location desktop/src-tauri
-          cargo test --release --bin mahjongtech-consumer sealed_build -- --nocapture
-          Pop-Location
-          Compress-Archive -Path "release/消费端 $ver/*" -DestinationPath "release/麻将科技-消费端-v$ver.zip" -Force
-
-      - name: Upload built consumer bundle
-        if: env.MT_SIGNING_PKCS8 != '' && env.MT_PACK_SECRET != ''
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid release version" }
+          $exe = Join-Path $env:GITHUB_WORKSPACE "release/消费端 $ver/麻将科技.exe"
+          if (Test-Path -LiteralPath $exe) { throw "Refusing to overwrite $exe" }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "exe=$exe" >> $env:GITHUB_OUTPUT
+          python -m pip install cryptography
+          if ($LASTEXITCODE) { throw "Python dependency installation failed" }
+          npm ci --prefix desktop
+          if ($LASTEXITCODE) { throw "npm ci failed" }
+          .\desktop\build.ps1 -CheckOnly
+      - name: Build and sign the new executable
+        env:
+          MT_PACK_SECRET: ${{ secrets.MT_PACK_SECRET }}
+          MT_SIGNING_PKCS8: ${{ secrets.MT_SIGNING_PKCS8 }}
+        run: |
+          if (-not $env:MT_PACK_SECRET -or -not $env:MT_SIGNING_PKCS8) {
+            throw "Both release secrets must be configured"
+          }
+          .\desktop\build.ps1
+      - name: Verify the signature and stage only this version
+        id: verified
+        working-directory: desktop/src-tauri
+        env:
+          MT_SEALED: ${{ steps.output.outputs.exe }}
+          VERSION: ${{ steps.output.outputs.version }}
+        run: |
+          if (-not (Test-Path -LiteralPath $env:MT_SEALED -PathType Leaf)) { throw "Missing signed executable" }
+          cargo test --locked --release --bin mahjongtech-consumer -- --ignored --exact update::tests::sealed_build |
+            Tee-Object -Variable report
+          if ($LASTEXITCODE -or -not ($report -match '^test result: ok\. 1 passed; 0 failed;')) {
+            throw "Expected exactly one passing sealed_build test"
+          }
+          $stage = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -LiteralPath $env:MT_SEALED -Destination $stage
+          Compress-Archive -LiteralPath $env:MT_SEALED -DestinationPath "$stage/mahjongtech-consumer-v$env:VERSION.zip"
+          "stage=$stage" >> $env:GITHUB_OUTPUT
+      - name: Upload this verified build
         uses: actions/upload-artifact@v4
         with:
-          name: mahjongtech-consumer-win-x64
-          path: |
-            release/消费端 */麻将科技.exe
-            release/麻将科技-消费端-v*.zip
+          name: mahjongtech-consumer-v${{ steps.output.outputs.version }}-win-x64
+          path: ${{ steps.verified.outputs.stage }}
+          if-no-files-found: error

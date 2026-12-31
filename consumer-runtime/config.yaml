@@ -6,3 +6,8 @@ service:
   core_runtime_root: "vendor"
   releases_root: "releases"
   user_prefs_file: "user_prefs.json"
+  mortal_port: 8790
+  monitor_port: 8795
+  proxy_port: 7878
+  heartbeat_timeout_s: 15
+  event_timeout_s: 15

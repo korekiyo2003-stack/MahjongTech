@@ -2,14 +2,16 @@
 
 Captures the live Majsoul window client area into a normalized 16:9 RGB frame aligned 1:1
 with `majsoul_adapter._viewport_xy_to_window`, recognizes game screens and buttons using
-Windows built-in WinRT OCR + structural card geometry + ZNCC templates (immune to custom
-lobby backgrounds and animated character skins), and evaluates Yes/No ranked tier eligibility
+Windows built-in WinRT OCR + structural card geometry + ZNCC templates for varied backgrounds, and evaluates Yes/No ranked tier eligibility
 with automatic highest-eligible-tier fallback.
 """
 
 from __future__ import annotations
 
+from backend.service_health import faults
+
 import atexit
+import colorsys
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -29,6 +31,279 @@ try:
     from PIL import Image
 except ImportError:
     Image = None  # type: ignore[assignment]
+
+_LAST_CAPTURE_ERROR_LOCK = threading.Lock()
+_LAST_CAPTURE_ERROR: Optional[str] = None
+
+
+def _set_last_capture_error(err: Optional[str]) -> None:
+    global _LAST_CAPTURE_ERROR
+    with _LAST_CAPTURE_ERROR_LOCK:
+        _LAST_CAPTURE_ERROR = err
+
+
+def get_last_capture_error() -> Optional[str]:
+    with _LAST_CAPTURE_ERROR_LOCK:
+        return _LAST_CAPTURE_ERROR
+
+
+def _resize_rgb_bilinear(img: np.ndarray, dst_w: int, dst_h: int) -> np.ndarray:
+    """Resize HxWx3 or HxW uint8 image via PIL when present, or vectorized NumPy bilinear."""
+    dw = max(1, int(dst_w))
+    dh = max(1, int(dst_h))
+    if img.shape[1] == dw and img.shape[0] == dh:
+        return img
+    if Image is not None:
+        mode = "RGB" if img.ndim == 3 else "L"
+        pil_img = Image.fromarray(img, mode=mode).resize((dw, dh), Image.Resampling.BILINEAR)
+        return np.asarray(pil_img, dtype=np.uint8)
+    sh, sw = img.shape[:2]
+    ys = (np.arange(dh, dtype=np.float32) + 0.5) * (sh / float(dh)) - 0.5
+    xs = (np.arange(dw, dtype=np.float32) + 0.5) * (sw / float(dw)) - 0.5
+    ys = np.clip(ys, 0.0, float(max(0, sh - 1)))
+    xs = np.clip(xs, 0.0, float(max(0, sw - 1)))
+    y0 = np.floor(ys).astype(np.int32)
+    x0 = np.floor(xs).astype(np.int32)
+    y1 = np.minimum(y0 + 1, sh - 1)
+    x1 = np.minimum(x0 + 1, sw - 1)
+    wy = (ys - y0).astype(np.float32)[:, None]
+    wx = (xs - x0).astype(np.float32)[None, :]
+    if img.ndim == 3:
+        wy = wy[:, :, None]
+        wx = wx[:, :, None]
+    src = img.astype(np.float32)
+    top = src[y0][:, x0] * (1.0 - wx) + src[y0][:, x1] * wx
+    bot = src[y1][:, x0] * (1.0 - wx) + src[y1][:, x1] * wx
+    out = top * (1.0 - wy) + bot * wy
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def _to_luma_u8(rgb: np.ndarray) -> np.ndarray:
+    """Convert HxWx3 RGB uint8 array to HxW uint8 grayscale matching PIL Convert('L')."""
+    if Image is not None:
+        return np.asarray(Image.fromarray(rgb, mode="RGB").convert("L"), dtype=np.uint8)
+    arr = rgb.astype(np.float32)
+    luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    return np.clip(np.rint(luma), 0, 255).astype(np.uint8)
+
+
+def _write_bmp_rgb(path: Path, rgb: np.ndarray) -> None:
+    """Write 24-bit uncompressed BMP directly so WinRT OCR has zero PIL dependency."""
+    import struct
+
+    if Image is not None:
+        Image.fromarray(rgb, mode="RGB").save(path, format="BMP")
+        return
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    row_bytes = w * 3
+    pad = (4 - (row_bytes % 4)) % 4
+    stride = row_bytes + pad
+    img_bytes = stride * h
+    file_header = struct.pack("<2sIHHI", b"BM", 54 + img_bytes, 0, 0, 54)
+    info_header = struct.pack("<IIIHHIIIIII", 40, w, h, 1, 24, 0, img_bytes, 0, 0, 0, 0)
+    rows = np.flipud(bgr)
+    if pad:
+        padded = np.zeros((h, stride), dtype=np.uint8)
+        padded[:, :row_bytes] = rows.reshape(h, row_bytes)
+        pixel_blob = padded.tobytes()
+    else:
+        pixel_blob = rows.tobytes()
+    path.write_bytes(file_header + info_header + pixel_blob)
+
+
+def _write_png_rgb(path: Path, rgb: np.ndarray) -> None:
+    """Write RGB PNG via PIL or pure stdlib zlib+struct fallback."""
+    import struct
+    import zlib
+
+    if Image is not None:
+        Image.fromarray(rgb, mode="RGB").save(path)
+        return
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    raw = b"".join(b"\x00" + np.ascontiguousarray(rgb[y]).tobytes() for y in range(h))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, level=6))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def save_rgb_image(path: Path, rgb: np.ndarray) -> None:
+    """Save an HxWx3 RGB ndarray as PNG/BMP cleanly even without Pillow."""
+    if str(path).lower().endswith(".bmp"):
+        _write_bmp_rgb(path, rgb)
+    else:
+        _write_png_rgb(path, rgb)
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+_GDI_PROTOS_BOUND = False
+
+
+def _ensure_gdi_protos(u32: Any, g32: Any) -> None:
+    """Bind 64-bit-safe Win32 argtypes/restype once so HDC/HWND/HBITMAP handles are never truncated to c_int."""
+    global _GDI_PROTOS_BOUND
+    if _GDI_PROTOS_BOUND or os.name != "nt":
+        return
+    try:
+        u32.IsWindow.argtypes = [wintypes.HWND]
+        u32.IsWindow.restype = wintypes.BOOL
+        u32.GetDC.argtypes = [wintypes.HWND]
+        u32.GetDC.restype = wintypes.HDC
+        u32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        u32.ReleaseDC.restype = ctypes.c_int
+        u32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        u32.PrintWindow.restype = wintypes.BOOL
+        g32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        g32.CreateCompatibleDC.restype = wintypes.HDC
+        g32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        g32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        g32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        g32.SelectObject.restype = wintypes.HGDIOBJ
+        g32.DeleteDC.argtypes = [wintypes.HDC]
+        g32.DeleteDC.restype = wintypes.BOOL
+        g32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        g32.DeleteObject.restype = wintypes.BOOL
+        g32.BitBlt.argtypes = [
+            wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+        ]
+        g32.BitBlt.restype = wintypes.BOOL
+        g32.GetDIBits.argtypes = [
+            wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+        ]
+        g32.GetDIBits.restype = ctypes.c_int
+        _GDI_PROTOS_BOUND = True
+    except Exception as exc:
+        faults.record("vision.bind_gdi_protos", exc)
+
+
+def _capture_client_rgb_ctypes_gdi(hwnd: int, cw: int, ch: int) -> Optional[np.ndarray]:
+    """Capture Win32 HWND client area purely via ctypes user32/gdi32 (zero pywin32/PIL dependency)."""
+    if os.name != "nt" or not hwnd or cw < 64 or ch < 64:
+        return None
+    u32 = ctypes.windll.user32
+    g32 = ctypes.windll.gdi32
+    _ensure_gdi_protos(u32, g32)
+    hwnd_h = wintypes.HWND(int(hwnd))
+    if not u32.IsWindow(hwnd_h):
+        _set_last_capture_error("Window handle no longer valid")
+        return None
+    hwnd_dc = u32.GetDC(hwnd_h)
+    if not hwnd_dc:
+        _set_last_capture_error("GetDC returned NULL")
+        return None
+    mem_dc = bmp = old_obj = None
+    try:
+        mem_dc = g32.CreateCompatibleDC(hwnd_dc)
+        if not mem_dc:
+            _set_last_capture_error("CreateCompatibleDC failed")
+            return None
+        bmp = g32.CreateCompatibleBitmap(hwnd_dc, cw, ch)
+        if not bmp:
+            _set_last_capture_error(f"CreateCompatibleBitmap({cw}x{ch}) failed")
+            return None
+        old_obj = g32.SelectObject(mem_dc, bmp)
+        if not old_obj:
+            _set_last_capture_error("SelectObject failed")
+            return None
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.biWidth = cw
+        bmi.biHeight = -ch
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+        buf = (ctypes.c_ubyte * (cw * ch * 4))()
+
+        def _read_bits() -> Optional[np.ndarray]:
+            lines = int(g32.GetDIBits(mem_dc, bmp, 0, ch, buf, ctypes.byref(bmi), 0))
+            if lines <= 0:
+                return None
+            arr = np.frombuffer(buf, dtype=np.uint8).reshape((ch, cw, 4))
+            return arr[:, :, [2, 1, 0]].copy()
+
+        # Prefer PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3, then PrintWindow(1), then BitBlt
+        for flags in (3, 1):
+            ok = bool(u32.PrintWindow(hwnd_h, mem_dc, flags))
+            if ok:
+                rgb = _read_bits()
+                if rgb is not None and float(rgb[::16, ::16].std()) >= 1.5:
+                    _set_last_capture_error(None)
+                    return rgb
+        # Fallback to BitBlt from client DC (visible/unoccluded regions)
+        if g32.BitBlt(mem_dc, 0, 0, cw, ch, hwnd_dc, 0, 0, 0x00CC0020):
+            rgb = _read_bits()
+            if rgb is not None and float(rgb[::16, ::16].std()) >= 1.0:
+                _set_last_capture_error(None)
+                return rgb
+        _set_last_capture_error(f"PrintWindow/BitBlt returned blank frame ({cw}x{ch})")
+        return None
+    finally:
+        if old_obj:
+            _cleanup_capture("restore", lambda: g32.SelectObject(mem_dc, old_obj))
+        if mem_dc:
+            _cleanup_capture("memory_dc", lambda: g32.DeleteDC(mem_dc))
+        if bmp:
+            _cleanup_capture("bitmap", lambda: g32.DeleteObject(bmp))
+        _cleanup_capture(
+            "window_dc",
+            lambda: 1 if not u32.IsWindow(hwnd_h) else u32.ReleaseDC(hwnd_h, hwnd_dc),
+        )
+
+
+def _cleanup_capture(stage, release):
+    try:
+        if release() == 0:
+            raise OSError("Capture cleanup failed")
+    except Exception as exc:
+        faults.record("vision.release_" + stage, exc)
+
+
+def _release_capture(gui, hwnd, hwnd_dc, mfc_dc, save_dc, bitmap, prior):
+    # A partially initialized capture still owns each resource it already acquired.
+    if prior is not None and save_dc is not None:
+        _cleanup_capture("restore", lambda: save_dc.SelectObject(prior))
+    if save_dc is not None:
+        _cleanup_capture("memory_dc", lambda: save_dc.DeleteDC())
+    if bitmap is not None:
+        _cleanup_capture("bitmap", lambda: gui.DeleteObject(bitmap.GetHandle()))
+    if mfc_dc is not None:
+        _cleanup_capture("detach", lambda: mfc_dc.Detach())
+    if hwnd_dc:
+        def _rel_win_dc():
+            res = gui.ReleaseDC(hwnd, hwnd_dc)
+            if res == 0 and os.name == "nt":
+                u32 = ctypes.windll.user32
+                _ensure_gdi_protos(u32, ctypes.windll.gdi32)
+                if not u32.IsWindow(wintypes.HWND(int(hwnd))):
+                    return 1
+            return res
+        _cleanup_capture("window_dc", _rel_win_dc)
+
 
 from backend.majsoul_adapter import detect_game_window, enrich_window_info, load_coord_offsets
 from backend.vision_cv import (
@@ -369,6 +644,33 @@ class VisionAnalysis:
         }
 
 
+def _map_client_targets(targets, transform, fw, fh):
+    """Map frame pixels once. Reject inconsistent crop metadata instead of clamping to a button."""
+    if not transform:
+        return
+    rect = transform.get("crop_rect")
+    if not rect and "crop_rect" not in transform:
+        return
+    try:
+        left, top, width, height = map(float, rect)
+        cw, ch = map(float, transform.get("client_size", (left + width, top + height)))
+        valid = (all(math.isfinite(n) for n in (left, top, width, height, cw, ch))
+                 and 0 <= left < left + width <= cw and 0 <= top < top + height <= ch)
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    if not valid:
+        targets.clear()
+        return
+    for key, target in list(targets.items()):
+        x = target.raw_x if target.raw_x is not None else target.x_1280 * fw / 1280
+        y = target.raw_y if target.raw_y is not None else target.y_720 * fh / 720
+        if not (0 <= x < fw and 0 <= y < fh):
+            del targets[key]
+            continue
+        target.raw_x = left + x * width / fw
+        target.raw_y = top + y * height / fh
+
+
 def crop_16x9_client_rgb_with_bounds(
     client_rgb: np.ndarray,
     window_info: Optional[Dict[str, Any]] = None,
@@ -441,8 +743,7 @@ def extract_16x9_viewport_rgb(client_rgb: np.ndarray, window_info: Optional[Dict
     cropped = crop_16x9_client_rgb(client_rgb, window_info)
     if cropped.shape[1] == 1280 and cropped.shape[0] == 720:
         return cropped
-    pil_img = Image.fromarray(cropped, mode="RGB").resize((1280, 720), Image.Resampling.BILINEAR)
-    return np.asarray(pil_img, dtype=np.uint8)
+    return _resize_rgb_bilinear(cropped, 1280, 720)
 
 
 def capture_window_client_rgb_detail(
@@ -450,67 +751,72 @@ def capture_window_client_rgb_detail(
 ) -> Optional[Tuple[np.ndarray, np.ndarray, Dict[str, Any]]]:
     """Capture live Win32 window client pixels -> `(frame_1280x720, raw_viewport_rgb, transform_meta)`."""
     if os.name != "nt":
+        _set_last_capture_error("non_windows_os")
         return None
     win = enrich_window_info(window_info or detect_game_window())
     hwnd = int(win.get("hwnd") or 0)
-    if not hwnd or bool(win.get("minimized")):
+    if not hwnd:
+        _set_last_capture_error("no_hwnd")
+        return None
+    if bool(win.get("minimized")):
+        _set_last_capture_error("window_minimized")
         return None
     try:
-        import win32gui  # type: ignore[import-untyped]
-        import win32ui  # type: ignore[import-untyped]
-
-        cr = win32gui.GetClientRect(hwnd)
-        cw = int(cr[2] - cr[0])
-        ch = int(cr[3] - cr[1])
+        u32 = ctypes.windll.user32
+        cr = wintypes.RECT()
+        if not u32.GetClientRect(wintypes.HWND(hwnd), ctypes.byref(cr)):
+            _set_last_capture_error(f"GetClientRect failed for hwnd={hwnd}")
+            return None
+        cw = int(cr.right - cr.left)
+        ch = int(cr.bottom - cr.top)
         if cw < 64 or ch < 64:
+            _set_last_capture_error(f"client_rect too small ({cw}x{ch})")
             return None
 
-        hwnd_dc = win32gui.GetDC(hwnd)
-        mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
-        save_dc = mfc_dc.CreateCompatibleDC()
-        bmp = win32ui.CreateBitmap()
-        bmp.CreateCompatibleBitmap(mfc_dc, cw, ch)
-        save_dc.SelectObject(bmp)
-        try:
-            u32 = ctypes.windll.user32
-            # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3
-            ok = bool(u32.PrintWindow(wintypes.HWND(hwnd), save_dc.GetSafeHdc(), 3))
-            raw_bits = bmp.GetBitmapBits(True)
-            arr = np.frombuffer(raw_bits, dtype=np.uint8).reshape((ch, cw, 4))
-            rgb = arr[:, :, [2, 1, 0]].copy()
-            if not ok or float(rgb.std()) < 1.5:
-                save_dc.BitBlt((0, 0), (cw, ch), mfc_dc, (0, 0), 0x00CC0020)  # SRCCOPY
-                raw_bits = bmp.GetBitmapBits(True)
-                arr = np.frombuffer(raw_bits, dtype=np.uint8).reshape((ch, cw, 4))
-                rgb = arr[:, :, [2, 1, 0]].copy()
-            if float(rgb.std()) < 1.0:
-                return None
-            raw_16x9, crop_rect = crop_16x9_client_rgb_with_bounds(rgb, win)
-            if raw_16x9.shape[1] == 1280 and raw_16x9.shape[0] == 720:
-                f720 = raw_16x9
-            else:
-                f720 = np.asarray(
-                    Image.fromarray(raw_16x9, mode="RGB").resize((1280, 720), Image.Resampling.BILINEAR),
-                    dtype=np.uint8,
-                )
-            meta = {
-                "client_size": (cw, ch),
-                "crop_rect": crop_rect,
-                "raw_client_rgb": rgb,
-            }
-            return (f720, raw_16x9, meta)
-        finally:
+        rgb = _capture_client_rgb_ctypes_gdi(hwnd, cw, ch)
+        if rgb is None:
+            # Optional legacy pywin32 path only when ctypes GDI yielded blank and pywin32 exists
             try:
-                win32gui.DeleteObject(bmp.GetHandle())
-            except Exception:
-                pass
-            try:
-                save_dc.DeleteDC()
-                mfc_dc.DeleteDC()
-                win32gui.ReleaseDC(hwnd, hwnd_dc)
-            except Exception:
-                pass
-    except Exception:
+                import win32gui  # type: ignore[import-untyped]
+                import win32ui  # type: ignore[import-untyped]
+
+                hwnd_dc = mfc_dc = save_dc = bmp = prior = None
+                try:
+                    hwnd_dc = win32gui.GetDC(hwnd)
+                    mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+                    save_dc = mfc_dc.CreateCompatibleDC()
+                    bmp = win32ui.CreateBitmap()
+                    bmp.CreateCompatibleBitmap(mfc_dc, cw, ch)
+                    prior = save_dc.SelectObject(bmp)
+                    ok = bool(u32.PrintWindow(wintypes.HWND(hwnd), save_dc.GetSafeHdc(), 3))
+                    raw_bits = bmp.GetBitmapBits(True)
+                    arr = np.frombuffer(raw_bits, dtype=np.uint8).reshape((ch, cw, 4))
+                    cand = arr[:, :, [2, 1, 0]].copy()
+                    if not ok or float(cand.std()) < 1.5:
+                        save_dc.BitBlt((0, 0), (cw, ch), mfc_dc, (0, 0), 0x00CC0020)
+                        raw_bits = bmp.GetBitmapBits(True)
+                        arr = np.frombuffer(raw_bits, dtype=np.uint8).reshape((ch, cw, 4))
+                        cand = arr[:, :, [2, 1, 0]].copy()
+                    if float(cand.std()) >= 1.0:
+                        rgb = cand
+                        _set_last_capture_error(None)
+                finally:
+                    _release_capture(win32gui, hwnd, hwnd_dc, mfc_dc, save_dc, bmp, prior)
+            except Exception as pyw_exc:
+                if get_last_capture_error() is None:
+                    _set_last_capture_error(f"{type(pyw_exc).__name__}: {pyw_exc}")
+        if rgb is None:
+            return None
+        raw_16x9, crop_rect = crop_16x9_client_rgb_with_bounds(rgb, win)
+        f720 = _resize_rgb_bilinear(raw_16x9, 1280, 720)
+        meta = {
+            "client_size": (cw, ch),
+            "crop_rect": crop_rect,
+            "raw_client_rgb": rgb,
+        }
+        return (f720, raw_16x9, meta)
+    except Exception as exc:
+        _set_last_capture_error(f"{type(exc).__name__}: {exc}")
         return None
 
 
@@ -547,7 +853,7 @@ function Await($WinRtTask, $ResultType) {
 [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime] | Out-Null
 [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime] | Out-Null
 $engines = @()
-$prefixes = @('^zh-Hans','^zh-Hant','^en($|-)')
+$prefixes = @('^zh-Hans','^zh-Hant','^ja($|-)','^en($|-)')
 foreach ($prefix in $prefixes) {
     $lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object { $_.LanguageTag -match $prefix } | Select-Object -First 1
     if ($null -ne $lang) {
@@ -584,7 +890,7 @@ while ($true) {
         foreach ($engine in $engines) {
             $candidate = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
             $clean = $candidate.Text -replace '\s',''
-            $kwHits = [int]([regex]::Matches($clean,'(?i)ranked|room|match|confirm|playagain|cancel|continue|results|east|south|back|lobby|reconnect|events|friends|rankup|network|段位|之[間间]|の[間间]|再[來来]|[確确][認认定]|決定|取消|匹配|マッチング|[繼继][續续]|返回|戻る|[三四][人麻]|[結结]果|[連连]接|接[続续]|[郵邮]件|好友|[終终]局|終了|[晉晋]升|升段|昇段|もう一[局回度]').Count)
+            $kwHits = [int]([regex]::Matches($clean,'(?i)ranked|room|match|confirm|playagain|cancel|continue|results|east|south|back|lobby|reconnect|events|friends|rankup|network|loading|段位|之[間间]|の[間间]|再[來来]|[確确][認认定]|決定|取消|匹配|マッチング|[繼继][續续]|返回|戻る|[三四][人麻]|[結结]果|[連连]接|接[続续]|[郵邮]件|好友|[終终]局|終了|いいえ|アクセス|ロビー|ロード|読み込み|[晉晋]升|升段|昇段|もう一[局回度]').Count)
             $lineCnt = [int](@($candidate.Lines).Count)
             $score = ($kwHits * 1000) + $lineCnt
             if ($score -gt $best) { $res=$candidate; $best=$score }
@@ -632,8 +938,11 @@ def _supplement_confirm(frame, lines):
     """
     if any(ln["norm"] in ("确认","确定","yes","confirm") for ln in lines):
         return
-    from scipy import ndimage
-    from backend.vision_cv import _match_hash
+    try:
+        from scipy import ndimage
+        from backend.vision_cv import _match_hash
+    except ImportError:
+        return
     height,width=frame.shape[:2]
     top=int(.47*height)
     a=frame[top:,:,:3]
@@ -671,19 +980,24 @@ class _PersistentWinRtOcrWorker:
     """Hidden persistent Windows.Media.Ocr worker (~45ms/frame, zero extra packages, no console popup)."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen[str]] = None
+        self._restart_after = 0.0
         self._disabled = os.name != "nt"
         self._seq = 0
-        self._tmp_img_path = Path(tempfile.gettempdir()) / f"riichi_ocr_probe_{os.getpid()}.bmp"
         self._tmp_ps1_path = Path(tempfile.gettempdir()) / f"riichi_ocr_worker_{os.getpid()}.ps1"
         atexit.register(self.close)
 
     def _ensure_started(self) -> bool:
-        if self._disabled:
+        if self._disabled or time.monotonic() < self._restart_after:
             return False
-        if self._proc is not None and self._proc.poll() is None:
-            return True
+        if self._proc is not None:
+            if not getattr(self, "_stop_pending", False) and self._proc.poll() is None:
+                return True
+            self.close()
+            if self._proc is not None:
+                self._restart_after = time.monotonic() + 5.0
+                return False
         try:
             self._tmp_ps1_path.write_text(_PS_OCR_SCRIPT.strip() + "\n", encoding="utf-8-sig")
             creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
@@ -704,6 +1018,7 @@ class _PersistentWinRtOcrWorker:
                 errors="replace",
                 creationflags=creationflags,
             )
+            self._proc = proc
             assert proc.stdin is not None and proc.stdout is not None
 
             ready_line: List[str] = []
@@ -711,25 +1026,26 @@ class _PersistentWinRtOcrWorker:
             def _read_ready() -> None:
                 try:
                     ready_line.append(proc.stdout.readline().strip())  # type: ignore[union-attr]
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("vision.ocr_ready_pipe", exc)
 
             th = threading.Thread(target=_read_ready, daemon=True)
             th.start()
             th.join(timeout=12.0)
             if not ready_line or ready_line[0] != "READY":
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                return False
-            self._proc = proc
+                raise TimeoutError() if th.is_alive() else RuntimeError("OCR startup failed")
+            faults.recovered("vision.ocr_start")
             return True
-        except Exception:
-            self._disabled = True
+        except Exception as exc:
+            faults.record("vision.ocr_start", exc)
+            self._startup_failed()
             return False
 
-    def recognize(self, image_rgb: np.ndarray) -> List[Dict[str, Any]]:
+    def _startup_failed(self):
+        self.close()
+        self._restart_after = time.monotonic() + 5.0
+
+    def recognize(self, image_rgb: np.ndarray, *, native: bool = False) -> List[Dict[str, Any]]:
         if self._disabled or image_rgb.ndim != 3:
             return []
         with self._lock:
@@ -740,14 +1056,15 @@ class _PersistentWinRtOcrWorker:
             tmp_path = Path(tempfile.gettempdir()) / f"riichi_ocr_probe_{os.getpid()}_{self._seq}.bmp"
             try:
                 ih, iw = image_rgb.shape[:2]
-                pil = Image.fromarray(image_rgb, mode="RGB")
-                # Preserve exact aspect ratio when upscaling/downscaling so non-16:9 / zoomed OCR text isn't distorted
-                if iw < 1400 or iw > 2200:
+                # Avoid resizing 1280x720 or 2560x1440 into the ~1800x1012 WinRT OCR dead zone on dark settlement screens.
+                if not native and (iw < 960 or iw > 2600):
                     sc = 1800.0 / float(max(1, iw))
                     nw = max(64, min(2200, int(round(iw * sc))))
                     nh = max(64, min(2200, int(round(ih * sc))))
-                    pil = pil.resize((nw, nh), Image.Resampling.BILINEAR)
-                pil.save(tmp_path, format="BMP")
+                    scaled_rgb = _resize_rgb_bilinear(image_rgb, nw, nh)
+                else:
+                    scaled_rgb = image_rgb
+                _write_bmp_rgb(tmp_path, scaled_rgb)
 
                 assert proc.stdin is not None and proc.stdout is not None
                 proc.stdin.write(str(tmp_path) + "\n")
@@ -758,19 +1075,17 @@ class _PersistentWinRtOcrWorker:
                 def _read_line() -> None:
                     try:
                         out_holder.append(proc.stdout.readline())  # type: ignore[union-attr]
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        faults.record("vision.ocr_response_pipe", exc)
 
                 th = threading.Thread(target=_read_line, daemon=True)
                 th.start()
                 th.join(timeout=5.0)
-                if not out_holder:
-                    self.close()
-                    return []
+                if not out_holder or not out_holder[0]:
+                    raise TimeoutError() if th.is_alive() else EOFError()
                 payload = json.loads(out_holder[0])
                 if not isinstance(payload, dict) or not payload.get("ok"):
-                    self.close()
-                    return []
+                    raise ValueError("Invalid OCR response")
                 if self._seq > 0 and (self._seq % 400) == 0:
                     # Periodically recycle PowerShell WinRT host to prevent multi-hour .NET memory growth
                     self.close()
@@ -805,37 +1120,54 @@ class _PersistentWinRtOcrWorker:
                         }
                     )
                 _supplement_confirm(image_rgb,out)
+                faults.recovered("vision.ocr_response")
                 return out
-            except Exception:
-                self.close()
+            except Exception as exc:
+                faults.record("vision.ocr_response", exc)
+                self._startup_failed()
                 return []
             finally:
                 try:
                     tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                except OSError as exc:
+                    faults.record("vision.ocr_cleanup", exc)
 
     def close(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is not None:
+        with self._lock:
+            proc, self._proc = self._proc, None
+            if proc is not None:
+                try:
+                    if proc.poll() is None and proc.stdin:
+                        proc.stdin.write("QUIT\n")
+                        proc.stdin.flush()
+                    proc.wait(timeout=.5)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        faults.record("vision.ocr_stop", exc)
+                        if proc.poll() is None:
+                            self._proc = proc
+                            self._stop_pending = True
+                            return
+                finally:
+                    if self._proc is None:
+                        self._stop_pending = False
+                        self._close_pipes(proc)
             try:
-                if proc.stdin:
-                    proc.stdin.write("QUIT\n")
-                    proc.stdin.flush()
-            except Exception:
-                pass
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        try:
-            if self._tmp_img_path.exists():
-                self._tmp_img_path.unlink(missing_ok=True)
-            if self._tmp_ps1_path.exists():
                 self._tmp_ps1_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+            except OSError as exc:
+                faults.record("vision.ocr_script_cleanup", exc)
+
+    @staticmethod
+    def _close_pipes(proc):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError as exc:
+                    faults.record("vision.ocr_pipe_close", exc)
 
 
 _SHARED_OCR_WORKER: Optional[_PersistentWinRtOcrWorker] = None
@@ -867,27 +1199,37 @@ def match_template_zncc(
 
     eff_scales = tuple(DEFAULT_WIDE_SCALES) if tuple(scales) == (0.94, 1.0, 1.06) else tuple(scales)
     # Navigation runs alongside the game. Keep it off the rendering GPU.
-    from scipy.signal import fftconvolve
+    try:
+        from scipy.signal import fftconvolve
+    except ImportError:
+        def fftconvolve(in1: np.ndarray, in2: np.ndarray, mode: str = "valid") -> np.ndarray:
+            h1, w1 = in1.shape[:2]
+            h2, w2 = in2.shape[:2]
+            fh_p = 1 << int(math.ceil(math.log2(max(1, h1))))
+            fw_p = 1 << int(math.ceil(math.log2(max(1, w1))))
+            res = np.fft.irfft2(np.fft.rfft2(in1, (fh_p, fw_p)) * np.fft.rfft2(in2, (fh_p, fw_p)), (fh_p, fw_p))
+            return res[h2 - 1 : h1, w2 - 1 : w1].astype(np.float32) if mode == "valid" else res[:h1, :w1].astype(np.float32)
     # Coarse correlation using integral-image variance, then verify actual pixels.
     x0,y0,x1,y1=roi_1280 or (0,0,fw,fh)
     x0,y0,x1,y1=max(0,x0),max(0,y0),min(fw,x1),min(fh,y1)
     if x1<=x0 or y1<=y0: return None
-    frame=Image.fromarray(frame_rgb[y0:y1,x0:x1]).convert("L")
-    template=Image.fromarray(template_rgb).convert("L")
-    gray=np.asarray(frame,dtype=np.float32)
-    step=max(1,min(int(stride),min(template.size)//12))
-    small=np.asarray(frame.resize((max(1,frame.width//step),max(1,frame.height//step)),Image.Resampling.BOX),dtype=np.float32)
-    sx,sy=frame.width/small.shape[1],frame.height/small.shape[0]
+    gray=_to_luma_u8(frame_rgb[y0:y1,x0:x1]).astype(np.float32)
+    tpl_gray=_to_luma_u8(template_rgb)
+    frame_w, frame_h = gray.shape[1], gray.shape[0]
+    tpl_w, tpl_h = tpl_gray.shape[1], tpl_gray.shape[0]
+    step=max(1,min(int(stride),min(tpl_w, tpl_h)//12))
+    small=_resize_rgb_bilinear(gray.astype(np.uint8), max(1, frame_w//step), max(1, frame_h//step)).astype(np.float32)
+    sx,sy=frame_w/small.shape[1],frame_h/small.shape[0]
     def integral(a):
         return np.pad(a.cumsum(0,dtype=np.float64).cumsum(1),((1,0),(1,0)))
     sums,squares=integral(small),integral(small*small)
     best_score,best_center=-1.,None
     sizes=sorted(eff_scales,key=lambda x:abs(1-x))
     for sc in sizes:
-        tw,th=[max(8,round(d*sc)) for d in template.size]
+        tw,th=[max(8,round(d*sc)) for d in (tpl_w, tpl_h)]
         w,h=max(3,round(tw/sx)),max(3,round(th/sy))
-        if w>small.shape[1] or h>small.shape[0] or tw>frame.width or th>frame.height: continue
-        tpl=np.asarray(template.resize((w,h),Image.Resampling.BILINEAR),dtype=np.float32)
+        if w>small.shape[1] or h>small.shape[0] or tw>frame_w or th>frame_h: continue
+        tpl=_resize_rgb_bilinear(tpl_gray, w, h).astype(np.float32)
         tpl=tpl-tpl.mean()
         norm=float(np.sqrt((tpl*tpl).sum()))
         if norm<1e-4: continue
@@ -898,11 +1240,11 @@ def match_template_zncc(
         iy,ix=np.unravel_index(score.argmax(),score.shape)
         if score[iy,ix]<threshold-.2: continue
         px,py=round((ix+w/2)*sx-tw/2),round((iy+h/2)*sy-th/2)
-        t=np.asarray(template.resize((tw,th),Image.Resampling.BILINEAR),dtype=np.float32)
+        t=_resize_rgb_bilinear(tpl_gray, tw, th).astype(np.float32)
         t=t-t.mean()
         energy=float((t*t).sum())
-        for yy in range(max(0,py-step),min(frame.height-th,py+step)+1):
-            for xx in range(max(0,px-step),min(frame.width-tw,px+step)+1):
+        for yy in range(max(0,py-step),min(frame_h-th,py+step)+1):
+            for xx in range(max(0,px-step),min(frame_w-tw,px+step)+1):
                 p=gray[yy:yy+th,xx:xx+tw]
                 p=p-p.mean()
                 val=float((p*t).sum())/max(1e-6,float(np.sqrt(energy*(p*p).sum())))
@@ -1150,8 +1492,7 @@ def compute_queue_timer_signature(
     if (x1 - x0) < 16 or (y1 - y0) < 8:
         return None
     patch = frame_rgb[y0:y1, x0:x1]
-    pil = Image.fromarray(patch, mode="RGB").resize((24, 10), Image.Resampling.BILINEAR)
-    arr = np.asarray(pil, dtype=np.float32)
+    arr = _resize_rgb_bilinear(patch, 24, 10).astype(np.float32)
     luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
     bg_luma = float(np.percentile(luma, 35))
     mask = ((luma - bg_luma) >= 48.0) & (luma >= 135.0)
@@ -1217,6 +1558,422 @@ def estimate_rank_from_top_left_badge(
     return _classify_badge_core_hue(crest_core)
 
 
+_MODE_COUNT_RE = re.compile(r"(?:在线|在線|在绒|接続|接續|接续|接繞|接绕|接綫|接线|接統|接统|online|players|[:：]\s*\d{1,6})", re.IGNORECASE)
+
+
+def _is_mode_count_line(ln):
+    norm = str(ln.get("norm") or "")
+    # Require digits after a colon (allowing one OCR '1'-lookalike such as ']' before 2+ digits, e.g. '：]293')
+    # or explicit online/players keyword with digits so tier_list rank subtitles (初心者、雀士) can never match.
+    if re.search(r"[:：]\s*(?:\d{1,6}|[\]\[|Il!]\d{2,5})", norm):
+        return True
+    if re.search(r"(?:在线|在線|在绒|接続|接續|接续|online|players)\D{0,4}\d{1,6}", norm, re.IGNORECASE):
+        return True
+    return False
+
+
+def _mode_rows(lines):
+    """Keep only one aligned stack of online counts. Repeated OCR lines are not rows."""
+    counts = sorted((ln for ln in lines if .58 <= ln["u"] <= .85 and .31 <= ln["v"] <= .94
+                     and _is_mode_count_line(ln)),
+                    key=lambda ln: ln["v"])
+    rows = []
+    for ln in counts:
+        if rows:
+            dy = ln["v"] - rows[-1]["v"]
+            if abs(ln["u"] - rows[0]["u"]) > .08:
+                return []
+            if dy < .025:
+                continue
+            if not .11 <= dy <= .19:
+                return []
+        rows.append(ln)
+    if not 2 <= len(rows) <= 4:
+        return []
+    pitch = (rows[-1]["v"] - rows[0]["v"]) / (len(rows) - 1)
+    if any(abs(b["v"] - a["v"] - pitch) > .025 for a, b in zip(rows, rows[1:])):
+        return []
+    return [(row, pitch, "".join(t["norm"] for t in lines
+            if abs(t["u"] - row["u"]) <= .09 and .2 * pitch <= row["v"] - t["v"] <= .75 * pitch))
+            for row in rows]
+
+
+def _locked_label(text):
+    return any(word in text for word in ("段位不符", "段徵不符", "段位不足", "未解锁", "无法进入"))
+
+
+
+def _reservation_panel(frame):
+    """Return panel presence and a separately validated X, in 1280x720 space."""
+    if Image is None:
+        return False, None
+    h,w=frame.shape[:2]
+    # Limit background work to the lower left of the game viewport.
+    crop=frame[round(580*h/720):, :round(380*w/1280)]
+    if not crop.size:
+        return False, None
+    panel=np.asarray(Image.fromarray(crop).resize((380,140)),dtype=np.int16)
+    r,g,b=panel.transpose(2,0,1)
+    green=(g>132)&(g-r>33)&(g-b>18)
+    light=(panel.min(2)>149)&(np.ptp(panel,axis=2)<76)
+    dark=panel.max(2)<165
+    if (green[91:129,20:115].sum()<36 or light[92:129,124:215].sum()<35
+            or dark[26:82,33:345].mean()<.54 or light[28:81,30:295].sum()<110):
+        return False, None
+    # Inactive or occluded close icons must never result in a coordinate.
+    gray=panel.mean(2)
+    yy,xx=np.indices((19,19))-9
+    cross=np.abs(abs(xx)-abs(yy))<=1
+    outer=np.abs(abs(xx)-abs(yy))>=5
+    best=(0,None)
+    for y in range(45,62):
+        for x in range(307,328):
+            patch=gray[y-9:y+10,x-9:x+10]
+            contrast=float(patch[cross].mean()-patch[outer].mean())
+            if contrast>best[0] and all(patch[cross & (xx*s>2) & (yy*t>2)].mean()>patch[outer].mean()+14
+                                        for s in (-1,1) for t in (-1,1)):
+                best=(contrast,(x,y+580))
+    return True, best[1] if best[0]>=22 else None
+
+
+def _jp_four_player_pair(frame):
+    """Require both white titles, including distinct wind glyphs, on blue cards.
+    Only the unscrolled drawer is supported by this OCR fallback.
+    """
+    import zlib, base64
+    if Image is None:
+        return {}
+    packed = "eJzdlbFuFDEQhr04iiMR4dCdUJQ9ngDKIIVzOl4jHW0kmitO50UUdNwj5FUWUaQ8ngA2ikTKGNFshNlh/pndZA+lpECsdLfnz/bM+PfMnDF/9XHVPdDXG8OFfJfNBuwUpjGzpNvbuY6fiwcSFz5lhcsx/KGwkKEj8etJoaNmDFt1KG8vU6eBNKa4yjKFERH1Jt91tzD2Cy01mNV9w25HKVbDGreuT8VPSLGGNY3zkm0V1WGZIi/qQwmYtM1p2TAsSJV41fA2m7qyZmg19uJ9HXhwQz0Uk9u+jokHtKp5ldOg25BgnOhrBhQdinR+A9jFMzj04txe+p9jKM7tNw6J41tECU0vzOZ4DY+LpUKNKEeCOvOlv4Mmq/Lz7L5zOL7S61LlD1v3keEzvcOg2r1I2wXDLwr7e3vZ7Fq2rQeC4rKhnriORdKsMVEchmrqAYdblNlgjoNAlYlkdsYgI70gP0SDq5nBy7Z8RPGe2JhZOuJ4XasJGlhFtjOLAhNcwk+FAEq6YAjlON0trSvDi302IQl0jfGdrwrCdRrfKEwmZC4ZtlA02DfApq+jKQqKt+KanmwUlz3pf2yN4H/yPLoPho1RqS+91NslOqK+4PXR3OCOoLky0SUNvrl0aGRbS87SW7pbUwzQdfpuBUrROPJiRhPVDlCNhU8kMCtU57FBwG6ArUaWQj00pJqGyFpA6U52TfRB/Kxa1KC0IE7LDEcn+46LnN11EojCdOQSYNREPs9RSrSH8GM7m5F0mc4bwKGf/cJxia4AC+02KI+MLL/qpC+pqo4u2GM4u0bAti/D16JnKNcC+0tIhNqdlStCC9JWx8EIDBuQfzM8Ck6g9r8tIjZg9me2le4ocDfQZ4YHiwJ6PtQwd0ILmwdza+5a0MTdwOYBGktlgsI9IzZ9s4vTBD3m3mNKfAx/PEHvjHo305Dx/+K5sQgUmaYkjjwL1SG9pK1OKcFYqV0HnOFTSjBWsoIKywol3ZaAJWQtsnQGhhH/M/znFBUWCXG+AWR1fd+UJKgTGON5biNYafizw01ORRw9D/4E//TzG6BhGWI="
+    masks = np.unpackbits(np.frombuffer(zlib.decompress(base64.b64decode(packed)), dtype=np.uint8)).reshape(2,52,168).astype(bool)
+    h,w=frame.shape[:2]
+    strip=frame[round(238*h/720):round(402*h/720),round(850*w/1280):round(1018*w/1280)]
+    if not strip.size:
+        return {}
+    img=np.asarray(Image.fromarray(strip).resize((168,164)))
+    result={}
+    for i,(wind,y) in enumerate((("east",264),("south",376))):
+        roi=img[y-264:y-212,:,:3].astype(np.int16)
+        if (roi[:,:,2]-roi[:,:,0]>25).mean()<.40:
+            return {}
+        ink=roi.min(2)>156
+        for area in (slice(0,108),slice(108,None)):
+            a,b=ink[:,area],masks[i,:,area]
+            if (a & b).sum() < .68 * (a | b).sum():
+                return {}
+        name=f"round_{wind}_4p"
+        result[name]=VisionTarget(name,934,y,.94,raw_x=934*w/1280,raw_y=y*h/720,cv_method="jp_pair_mask")
+    return result
+
+
+def _mode_cards(frame, rows):
+    """Measure card edges around the count row, independently of desktop resolution."""
+    if not rows:
+        return {}
+    h, w = frame.shape[:2]
+    results = {}
+    # Canonical Majsoul drawer order when OCR cannot read calligraphic JP titles
+    # (e.g. WinRT zh-CN OCR reads 接続数 cleanly while missing 四人東/四人南/三人東):
+    # row 0 = 4p east, row 1 = 4p south, row 2 = 3p east, row 3 = 3p south.
+    jp_count_stack = (
+        len(rows) >= 3
+        and all(_is_mode_count_line(r[0]) for r in rows)
+        and not any(re.search("[四三34]人", r[2]) for r in rows)
+    )
+    if jp_count_stack:
+        canonical = (("4p", "east"), ("4p", "south"), ("3p", "east"), ("3p", "south"))
+        for idx, (count, pitch, title) in enumerate(rows[:4]):
+            if _locked_label(title):
+                continue
+            players, wind = canonical[idx]
+            u, v = count["u"], count["v"]
+            half = pitch * 1.8 * 720 / 1280
+            x0, x1 = max(0, round((u - half) * w)), min(w, round((u + half) * w))
+            y0, y1 = max(0, round((v - .9 * pitch) * h)), min(h, round((v - .15 * pitch) * h))
+            crop = frame[y0:y1, x0:x1].astype(np.int16)
+            cx, cy = u * w, max(0.0, (v - 0.36 * pitch) * h)
+            score, method = 0.88, "mode_count_stack"
+            if crop.size:
+                r, g, b = crop.transpose(2, 0, 1)
+                blue = (b > r + 23) & (b > g + 10) & (b >= 48)
+                cols = np.flatnonzero(blue.mean(axis=0) >= .48)
+                if len(cols) >= .47 * crop.shape[1]:
+                    left, right = int(cols[0]), int(cols[-1]) + 1
+                    width = right - left
+                    if len(cols) >= .75 * width and width <= .93 * crop.shape[1]:
+                        bands = np.flatnonzero(blue[:, left:right].mean(axis=1) >= .44)
+                        if len(bands):
+                            bands = max(np.split(bands, np.flatnonzero(np.diff(bands) > 3) + 1), key=len)
+                        if len(bands) >= .54 * crop.shape[0]:
+                            top, bottom = int(bands[0]), int(bands[-1]) + 1
+                            center = crop[top:bottom, left + width//3:right - width//3]
+                            if ((center[:, :, 0] > 130) & (center[:, :, 0] > center[:, :, 1] + 45)).mean() > .025:
+                                continue
+                            cx, cy = x0 + (left + right) / 2, y0 + (top + bottom) / 2
+                            score, method = 0.92, "mode_card_edges_jp"
+            key = f"round_{wind}_{players}"
+            results[key] = VisionTarget(name=key, x_1280=cx * 1280 / w, y_720=cy * 720 / h,
+                raw_x=cx, raw_y=cy, score=score, cv_method=method, grounded=True)
+        return results
+    # Four-player cards precede three-player cards. Do not assign a cropped pair
+    # to a player count if the text does not establish which pair is visible.
+    for offset in range(len(rows) - 1):
+        pair = rows[offset:offset + 2]
+        first, second = (entry[2] for entry in pair)
+        four = bool(re.search("[四4]人", first + second))
+        three = bool(re.search("[三3]人", first + second))
+        if (four and three) or "南" in first or "东" in second:
+            continue
+        if not four and not three:
+            if offset or len(rows) < 3 or not _locked_label(rows[2][2]):
+                continue
+            four = True
+        if four and len(rows) == 2 and not re.search("[四4]人", second):
+            # A cropped view can start on four-player south and end on three-player east.
+            continue
+        if (four and offset != 0) or (three and offset != len(rows) - 2):
+            continue
+        if three and not all(re.search("[三3]人", title) for title in (first, second)):
+            continue
+        for wind, (count, pitch, title) in zip(("east", "south"), pair):
+            if _locked_label(title):
+                continue
+            u, v = count["u"], count["v"]
+            half = pitch * 1.8 * 720 / 1280
+            x0, x1 = max(0, round((u - half) * w)), min(w, round((u + half) * w))
+            y0, y1 = max(0, round((v - .9 * pitch) * h)), min(h, round((v - .15 * pitch) * h))
+            crop = frame[y0:y1, x0:x1].astype(np.int16)
+            if not crop.size:
+                continue
+            r, g, b = crop.transpose(2, 0, 1)
+            blue = (b > r + 23) & (b > g + 10) & (b >= 48)
+            cols = np.flatnonzero(blue.mean(axis=0) >= .48)
+            if len(cols) < .47 * crop.shape[1]:
+                continue
+            left, right = int(cols[0]), int(cols[-1]) + 1
+            width = right - left
+            if len(cols) < .75 * width or width > .93 * crop.shape[1]:
+                continue
+            bands = np.flatnonzero(blue[:, left:right].mean(axis=1) >= .44)
+            # A sliver of the neighbouring card can appear beyond the dark separator.
+            if len(bands):
+                bands = max(np.split(bands, np.flatnonzero(np.diff(bands) > 3) + 1), key=len)
+            if len(bands) < .54 * crop.shape[0]:
+                continue
+            top, bottom = int(bands[0]), int(bands[-1]) + 1
+            center = crop[top:bottom, left + width//3:right - width//3]
+            # Red restriction text can remain visible when OCR misses the lock.
+            if ((center[:, :, 0] > 130) & (center[:, :, 0] > center[:, :, 1] + 45)).mean() > .025:
+                continue
+            if not re.search("[四三34]人", title) and (center.min(axis=2) > 125).mean() < .025:
+                continue
+            x, y = x0 + (left + right) / 2, y0 + (top + bottom) / 2
+            key = f"round_{wind}_{'4p' if four else '3p'}"
+            results[key] = VisionTarget(name=key, x_1280=x * 1280 / w, y_720=y * 720 / h,
+                raw_x=x, raw_y=y, score=.88, cv_method="mode_card_edges", grounded=True)
+    return results
+
+
+def _drawer_rows(raw, frame):
+    """Retry on the drawer alone when full-frame OCR cannot resolve the card column."""
+    width = raw.shape[1]
+    left, right = round(.54 * width), round(.91 * width)
+    if right <= left:
+        return []
+    crop = _resize_rgb_bilinear(raw[:, left:right], 640, round(640 * 720 / (1280 * .37)))
+    lines = _get_shared_ocr_worker().recognize(crop, native=True)
+    mapped = []
+    for line in lines:
+        text = line["norm"]
+        # Accept degraded count labels only in a verified column with player titles and card edges.
+        if re.fullmatch(r"在[饩焱]?[:：][0-9]+", text):
+            text = "在线:" + text.split(":")[-1]
+        elif re.search(r"[:：]\s*[0-9]{1,6}", text):
+            digits = re.search(r"[0-9]{1,6}", text).group(0)
+            text = "接続数:" + digits
+        mapped.append(dict(line, norm=text, u=(left + line["u"] * (right - left)) / width))
+    rows = _mode_rows(mapped)
+    if not _mode_card_layout(rows) or not _mode_cards(frame, rows):
+        return []
+    return rows
+
+
+def _mode_card_layout(rows):
+    if any(re.search("[四三34]人", title) or (len(rows) >= 3 and _locked_label(title))
+           for _, _, title in rows):
+        return True
+    # Any aligned stack of 3-4 player-count rows (<label> : <digits>) uniquely identifies mode_select,
+    # independent of language or OCR kanji accuracy (e.g. 接綫数:1293, 接数:564, 接続数:1277, Online:500).
+    return len(rows) >= 3 and all(_is_mode_count_line(r[0]) for r in rows)
+
+
+# Board patches flank the tile river. One vote per patch prevents a bright
+# portrait, a hand, or large central artwork from deciding the whole theme.
+_CLOTH_POINTS = np.array([
+    (.22, .209), (.25, .16), (.325, .157), (.676, .157), (.71, .22), (.755, .26),
+    (.188, .35), (.228, .385), (.78, .38), (.818, .43), (.162, .62), (.235, .632),
+    (.792, .64), (.842, .668), (.28, .726), (.742, .725),
+])
+
+
+def _unknown_theme():
+    return dict(color="unknown", confidence=0.0, brightness=0, samples=0, adapted=False)
+
+
+def _table_theme(rgb):
+    """Estimate the visible cloth, never a game state or an input target."""
+    h, w = rgb.shape[:2]
+    if h < 180 or w < 320 or not 1.60 <= w / h <= 1.95:
+        return _unknown_theme()
+
+    # Fixed sample cost at all resolutions. Use hue consensus on a circle so
+    # reds on either side of 0 degrees agree, even under uneven illumination.
+    x = np.rint(w * (_CLOTH_POINTS[:, 0, None] + np.linspace(-.014, .014, 9))).astype(int)
+    y = np.rint(h * (_CLOTH_POINTS[:, 1, None] + np.linspace(-.022, .022, 9))).astype(int)
+    patches = rgb[y[:, :, None], x[:, None, :], :3]
+    med = np.median(patches, axis=(1, 2))
+    value = med.max(axis=1)
+    # Reject clipped whites, not saturated dyes with a single bright channel.
+    valid = (value >= 16) & (med.min(axis=1) < 238)
+    neutral = (np.ptp(med, axis=1) <= np.maximum(4, .15 * value)) & valid
+    colors = valid & ~neutral
+    hues = np.array([colorsys.rgb_to_hsv(*v)[0] * 360 for v in med])
+    diff = (hues[None, :] - hues[:, None] + 180) % 360 - 180
+    neighbors = (np.abs(diff) <= 30) & colors[:, None] & colors[None, :]
+    index = int(neighbors.sum(axis=1).argmax())
+    votes = neighbors[index]
+    color = "neutral"
+    if neutral.sum() >= votes.sum():
+        votes = neutral
+    else:
+        hue = (hues[index] + np.median(diff[index, votes])) % 360
+        # IEEE 754: (-1e-15) % 360 == 360.0, which previously raised StopIteration in next(... if hue < limit).
+        if not math.isfinite(float(hue)) or hue >= 360.0:
+            hue = 0.0
+        color = next((name for limit, name in (
+            (15, "red"), (45, "orange"), (70, "yellow"), (160, "green"),
+            (202, "cyan"), (250, "blue"), (299, "purple"), (335, "pink"),
+            (360, "red")) if hue < limit), "red")
+    count = int(votes.sum())
+    if not count:
+        return _unknown_theme()
+    # Require a majority of all sites (not just surviving pixels) and
+    # support on both sides. An occluded table is allowed to be unknown.
+    left = int((_CLOTH_POINTS[votes, 0] < .5).sum())
+    if count <= len(med) // 2 or min(left, count - left) < 3:
+        color = "unknown"
+    return dict(color=color, confidence=round(count / len(med), 3),
+                brightness=int(round(np.median(value[votes]))), samples=count, adapted=False)
+
+
+def _score_animation(rgb, *, theme=None):
+    """Passive result cues. Never normalize the frame used for controls."""
+    h, w = rgb.shape[:2]
+    if h < 180 or w < 320:
+        return None
+    if theme is None:
+        theme = _table_theme(rgb)
+    blue_cloth = theme["color"] in ("blue", "cyan")
+    hit = _score_geometry(rgb, blue_cloth, 1.0)
+    if hit:
+        return hit
+    # Estimate neutral highlights from the current frame, not from a previous
+    # skin. Do not stretch nearly-black transitions or already bright frames.
+    step = max(1, h // 144)
+    white = float(np.percentile(rgb[::step, ::step, :3].min(2), 99.9))
+    if not 112 <= white < 225:
+        return None
+    hit = _score_geometry(rgb, blue_cloth, max(.5, white / 249))
+    theme["adapted"] = bool(hit)
+    return hit
+
+
+def _score_geometry(rgb, blue_cloth, exposure):
+    h, w = rgb.shape[:2]
+
+    def region(x, y, width, height):
+        return rgb[round(h*y):round(h*(y+height)), round(w*x):round(w*(x+width)), :3]
+
+    # Four blue score panels around the board, each with a white score.
+    def blue_area(patch):
+        r, g, b = patch.astype(np.int16).transpose(2, 0, 1)
+        return ((b > 92 * exposure) & (b - r > 42 * exposure) & (g > r)).mean()
+
+    def score_panel(x, y):
+        patch = region(x, y, .195, .092)
+        if blue_area(patch) <= .35 or (patch.min(2) > 190 * exposure).mean() <= .025:
+            return False
+        # A blue cloth with white tiles can look like four score panels. Check
+        # the boundary of the panel, especially after exposure compensation.
+        limit = .25 if blue_cloth else .35
+        edges = (region(x+.015, y-.035, .17, .02), region(x+.015, y+.099, .17, .02))
+        if min(map(blue_area, edges)) < limit:
+            return True
+        # The panel and its surroundings may both be blue. In that case
+        # demand a visible step in color above *and* below the panel.
+        center = np.median(patch[::3, ::3], axis=(0, 1))
+        return all(np.abs(np.median(edge, axis=(0, 1)) - center).max() > 24 * exposure
+                   for edge in edges)
+
+    if all(score_panel(x, y) for x, y in ((.42, .268), (.42, .763), (.195, .50), (.64, .50))):
+        return "score_panels"
+
+    # The score breakdown is slanted. Sample the *overlay*, never the table,
+    # avatar or title art. A blue patch alone (common on other skins) is not a result.
+    def band(x0, x1, intercept, slope, radius):
+        xs = np.arange(round(x0*w), round(x1*w))
+        ys = np.rint(h * (intercept - slope * xs / w)).astype(int)
+        dy = max(1, round(radius*h))
+        return rgb[ys[None, :] + np.arange(-dy, dy+1)[:, None], xs, :3].astype(np.int16)
+
+    # The thin lower rule, the row of white tiles above and the panel between
+    # must agree across many columns. No action is inferred from these bands.
+    r, g, b = band(.65, .96, .898, .218, .017).transpose(2, 0, 1)
+    if ((r - b > 50 * exposure) & (r > g) & (g > b)).any(0).mean() > .57:
+        tiles = band(.42, .84, .264, .20, .035)
+        r, g, b = band(.76, .96, .63, .20, .088).transpose(2, 0, 1)
+        light = tiles.min(2)
+        white = (light > max(164 * exposure, np.percentile(light, 85) - 24 * exposure)).mean(0) > .32
+        if white.mean() > .61 and np.count_nonzero(np.diff(white)) >= 8 and (
+                (b - r > 44 * exposure) & (b > g) & (g > r)).mean() > .62:
+            return "hand_breakdown"
+
+    # Short white two-character end title. Check the score bars before
+    # considering the older dark-screen/portrait cue: some skins cover both.
+    title = region(.45, .04, .10, .075).min(2) > 180 * exposure
+    cols = np.flatnonzero(title.any(0))
+    if not len(cols) or title.mean(0).max() <= .20 or not .042*w < np.ptp(cols) < .065*w:
+        return None
+    groups = np.split(cols, np.flatnonzero(np.diff(cols) > 1) + 1)
+    if len(groups) != 2 or not all(.015*w < len(group) < .031*w for group in groups):
+        return None
+    first = region(.44, .17, .35, .10).astype(np.int16)
+    second = region(.49, .36, .34, .11).astype(np.int16)
+    if ((first[:, :, 0] - first[:, :, 2] > 55 * exposure).mean() > .18
+            and (second[:, :, 2] - second[:, :, 0] > 37 * exposure).mean() > .13
+            and all((bar.min(2) > 170 * exposure).mean() > .025 for bar in (first, second))):
+        return "rank_bars"
+    if (region(.5, .16, .43, .73).mean() < 72 * exposure
+            and (region(.04, .16, .4, .68).min(2) > 190 * exposure).mean() > .045):
+        return "end_title"
+    return None
+
+
+def active_table(frame):
+    """Detect central turn counter together with the hero tile strip.
+    Ignore animated mat pixels and reject dimmed end-of-game overlays.
+    """
+    h,w = frame.shape[:2]
+    if w < 400 or h < 225:
+        return False
+    r,g,b = frame[round(.346*h):round(.444*h),round(.455*w):round(.545*w),:3].astype(np.int16).transpose(2,0,1)
+    cyan=(g-r>46)&(b-r>46)&(g>114)&(abs(g-b)<63)
+    if cyan.mean()<.018 or (g<108).mean()<.28:
+        return False
+    hand=frame[round(.89*h):round(.98*h),round(.135*w):round(.73*w),:3]
+    light=(hand.min(2)>145)&(np.ptp(hand,axis=2)<75)
+    return bool((light.mean(0)>.42).mean()>.20 and (hand.max(2)<130).mean()>.02)
+
+
 class WindowVisionRecognizer:
     """Combines background-invariant WinRT OCR, structural card checks, and ZNCC templates."""
 
@@ -1226,17 +1983,24 @@ class WindowVisionRecognizer:
         "设置", "公告", "邮件", "邮箱", "成就", "社交", "排行", "观战",
     )
     _TIER_HEADER_PATTERNS = {
-        "copper": re.compile(r"铜之[间问门]|铜[间问门]|copper|bronze"),
-        "silver": re.compile(r"银之[间问门]|银[间问门]|silver"),
-        "gold": re.compile(r"金之[间问门]|金[间问门]|gold"),
-        "jade": re.compile(r"玉之[间问门]|玉[间问门]|jade"),
+        "copper": re.compile(r"[铜銅][之の][间问门間]|[铜銅][间问门間]|copper|bronze"),
+        "silver": re.compile(r"[银銀][之の][间问门間]|[银銀][间问门間]|silver"),
+        "gold": re.compile(r"金[之の][间问门間]|金[间问门間]|gold"),
+        "jade": re.compile(r"玉[之の][间问门間]|玉[间问门間]|jade"),
         "king": re.compile(r"王座|throne"),
     }
+    _TIER_SUBTITLE_PATTERNS = {
+        "copper": re.compile(r"初心者.{0,3}雀士|初心.{0,3}雀士|novice.{0,4}adept"),
+        "silver": re.compile(r"雀士.{0,3}雀[傑杰]|雀士[、,，/·\s]{1,3}雀|adept.{0,4}expert"),
+        "gold": re.compile(r"雀[傑杰]?[、,，/·\s]{1,3}雀豪|雀[傑杰]?[、,，/·\s]{1,3}雀(?![士聖圣])|expert.{0,4}master"),
+        "jade": re.compile(r"雀豪.{0,3}雀[聖圣]|master.{0,4}saint"),
+        "king": re.compile(r"雀[聖圣].{0,3}魂天|saint.{0,4}celestial"),
+    }
     _MODE_PATTERNS = {
-        "round_east_4p": re.compile(r"(四人|4人).{0,3}[东東]"),
-        "round_south_4p": re.compile(r"(四人|4人).{0,3}南"),
-        "round_east_3p": re.compile(r"(三人|3人).{0,3}[东東]"),
-        "round_south_3p": re.compile(r"(三人|3人).{0,3}南"),
+        "round_east_4p": re.compile(r"(四人|4人|4p).{0,4}[东東]|four.{0,4}east"),
+        "round_south_4p": re.compile(r"(四人|4人|4p).{0,4}南|four.{0,4}south"),
+        "round_east_3p": re.compile(r"(三人|3人|3p).{0,4}[东東]|three.{0,4}east"),
+        "round_south_3p": re.compile(r"(三人|3人|3p).{0,4}南|three.{0,4}south"),
     }
 
     def __init__(
@@ -1254,7 +2018,7 @@ class WindowVisionRecognizer:
 
     def reload_templates(self) -> List[str]:
         self._templates.clear()
-        if not self.templates_dir.exists():
+        if not self.templates_dir.exists() or Image is None:
             return []
         for p in sorted(self.templates_dir.glob("*.png")):
             try:
@@ -1269,7 +2033,7 @@ class WindowVisionRecognizer:
         x, y, w, h = [int(v) for v in bbox_1280]
         crop = frame_rgb[max(0, y) : min(720, y + h), max(0, x) : min(1280, x + w)]
         out = self.templates_dir / f"{name}.png"
-        Image.fromarray(crop, mode="RGB").save(out)
+        save_rgb_image(out, crop)
         self._templates[name] = crop.copy()
         return out
 
@@ -1384,10 +2148,23 @@ class WindowVisionRecognizer:
         def _to_1280_xy(rx: float, ry: float) -> Tuple[float, float]:
             return (rx * 1280.0 / float(max(1, fw)), ry * 720.0 / float(max(1, fh)))
 
+        if active_table(frame_rgb):
+            return VisionAnalysis(screen="in_game",confidence=.97,
+                                  details={"table_theme":_table_theme(frame_rgb),"active_table":True})
+
         lines = self._run_ocr(ocr_rgb if ocr_rgb is not None else frame_rgb, precomputed_lines=ocr_lines)
-        if not lines and ocr_lines is None and ocr_rgb is not None and ocr_rgb is not frame_rgb:
-            # High-res raw16 downscale can blur/thin dark-background settlement text ('確認', '511/800'); fallback to 720p frame_rgb!
-            lines = self._run_ocr(frame_rgb, precomputed_lines=None)
+        if (not lines and ocr_lines is None and ocr_rgb is not None and ocr_rgb is not frame_rgb
+                and (ocr_rgb.shape != frame_rgb.shape or not np.array_equal(ocr_rgb, frame_rgb))):
+            # High-res raw16 downscale can blur/thin dark-background settlement text ('確認', '511/800'); fallback to 720p native OCR!
+            if self.use_ocr and self._ocr_fn is None:
+                lines = _get_shared_ocr_worker().recognize(frame_rgb, native=True)
+            else:
+                lines = self._run_ocr(frame_rgb, precomputed_lines=None)
+        # Upsampling or mid-scale resizing can erase thin dark-screen labels. Retry built-in OCR at native resolution.
+        if (ocr_lines is None and self.use_ocr and self._ocr_fn is None
+                and not any(len(ln["norm"]) > 1 for ln in lines)
+                and 960 <= fw <= 2600 and float(frame_rgb.std()) >= 4.5):
+            lines = _get_shared_ocr_worker().recognize(frame_rgb, native=True) or lines
         has_ocr = len(lines) > 0
 
         # Ensure every line carries dimensionless (u, v) fractional geometry across arbitrary resolutions
@@ -1424,18 +2201,14 @@ class WindowVisionRecognizer:
         if cert_hit is not None:
             cert_target, cert_meta = cert_hit
             targets["dialog_confirm"] = cert_target
-            if isinstance(viewport_transform, dict) and isinstance(viewport_transform.get("crop_rect"), (list, tuple)):
-                ox_c, oy_c, cw_c, ch_c = [float(v) for v in viewport_transform["crop_rect"]]
-                fx_pt = cert_target.raw_x if cert_target.raw_x is not None else (cert_target.x_1280 * fw / 1280.0)
-                fy_pt = cert_target.raw_y if cert_target.raw_y is not None else (cert_target.y_720 * fh / 720.0)
-                cert_target.raw_x = ox_c + (fx_pt / float(max(1, fw))) * cw_c
-                cert_target.raw_y = oy_c + (fy_pt / float(max(1, fh))) * ch_c
+            _map_client_targets(targets, viewport_transform, fw, fh)
             return VisionAnalysis(
                 screen="dialog",
                 confidence=cert_target.score,
                 targets=targets,
                 locked_tiers=[],
                 details={
+                    "table_theme": _unknown_theme(),
                     "ocr_lines": len(lines),
                     "ocr_sample": [ln["text"] for ln in lines[:12]],
                     "dialog_text": "雀力认定书（段位晋升）",
@@ -1468,13 +2241,23 @@ class WindowVisionRecognizer:
         )
         if drawer_back_tpl is not None and drawer_back_tpl.used_template:
             calib_pairs.append(((815.0, 175.0), (drawer_back_tpl.x_1280, drawer_back_tpl.y_720)))
+        mode_rows = _mode_rows(right_lines)
+        if (ocr_lines is None and self.use_ocr and self._ocr_fn is None
+                and ocr_rgb is not None and expected_phase not in ("matching", "settling")
+                and not _mode_card_layout(mode_rows)):
+            mode_rows = _drawer_rows(ocr_rgb, frame_rgb) or mode_rows
+        mode_card_layout = _mode_card_layout(mode_rows)
         in_ranked_drawer = bool(
-            drawer_back_tpl is not None
-            or _norm_contains_any(drawer_header_text, ("返回", "之间", "之问"))
+            mode_card_layout
+            or drawer_back_tpl is not None
+            or _norm_contains_any(drawer_header_text, ("返回", "戻る", "之间", "之问", "の間", "段位戦"))
         )
 
         # Non-ranked submenu headers or left navigation tabs
-        wrong_sub_name = _norm_contains_any(header_text, self._WRONG_SUBMENU_HEADERS)
+        # A room badge with a player count is not a menu title.
+        menu_header = "".join(ln["norm"] for ln in header_lines
+                              if not re.search(r"(?:友人场|比赛场|大会)[·•.・-]?[三四34]人", ln["norm"]))
+        wrong_sub_name = _norm_contains_any(menu_header, self._WRONG_SUBMENU_HEADERS)
         if not wrong_sub_name and not in_ranked_drawer:
             # '雀士' only indicates the character submenu when it sits in the title area right of the rank medallion.
             if any("雀士" in ln["norm"] and ln["u"] >= 0.085 for ln in header_lines):
@@ -1488,6 +2271,11 @@ class WindowVisionRecognizer:
                 if hit_tab:
                     wrong_sub_name = hit_tab
                     break
+        from .lobby_nav import lobby_landmarks, submenu_back
+        from .nav_labels import overlay
+        nav_back = None if in_ranked_drawer else submenu_back(frame_rgb, lines, wrong_sub_name)
+        if nav_back:
+            wrong_sub_name = wrong_sub_name or nav_back["menu"]
         header_has_room_word = _norm_contains_any(drawer_header_text, ("之间", "之问", "之门", "の間", "room", "throne"))
         header_tier_name: Optional[str] = None
         if not wrong_sub_name:
@@ -1507,11 +2295,21 @@ class WindowVisionRecognizer:
         )
 
         # Lobby landmarks via OCR anywhere in right-half column
+        _has_settle_or_modal_cue = _norm_contains_any(
+            full_text,
+            ("终局", "終局", "牌谱确认", "牌譜確認", "参加", "再来一场", "再来一局",
+             "もう一局", "もう一度", "获得奖励", "獲得獎勵", "報酬獲得", "対局結果", "对战结果"),
+        )
         lobby_ranked_ln: Optional[Dict[str, Any]] = None
         lobby_nav_hits = 0
         for ln in right_lines:
             nm = ln["norm"]
-            if "段位" in nm and 0.10 <= ln["v"] <= 0.50 and "之" not in nm and "返回" not in nm:
+            if (
+                "段位" in nm
+                and 0.10 <= ln["v"] <= 0.50
+                and ln["u"] >= 0.62
+                and not _norm_contains_any(nm, ("之", "间", "間", "问", "返回", "戻る", "·", "参加", "?", "？", "再来", "一局"))
+            ):
                 lobby_ranked_ln = ln
                 lobby_nav_hits += 1
             elif _norm_contains_any(nm, ("比赛场", "比赛", "友人场", "友人", "修罗", "交流赛")):
@@ -1519,14 +2317,35 @@ class WindowVisionRecognizer:
         lobby_dock_hits = sum(
             1 for ln in bottom_dock_lines if _norm_contains_any(ln["norm"], ("商店", "寻觅", "宿舍", "仓库", "牌谱", "图鉴", "好友"))
         )
+        nav = lobby_landmarks(lines)
+        # Retry the menu text separately. Convert from crop-local fractions
+        # before combining the result with full-screen landmarks.
+        if (ocr_lines is None and self.use_ocr and self._ocr_fn is None
+                and expected_phase in ("navigating","selecting_tier",None)
+                and not (nav["ranked"] or wrong_sub_name or in_ranked_drawer or header_tier_name)
+                and not _has_settle_or_modal_cue
+                and not _norm_contains_any(full_text, ("终局","終局","匹配中","再来","对局结果"))):
+            source = ocr_rgb if ocr_rgb is not None else frame_rgb
+            sh,sw = source.shape[:2]
+            x0,x1,y0,y1 = round(sw*.50),round(sw*.94),round(sh*.12),round(sh*.81)
+            region = source[y0:y1,x0:x1]
+            local = self._run_ocr(region, precomputed_lines=None) if region.size else []
+            relocated = [dict(ln, u=(x0+ln["u"]*(x1-x0))/sw,
+                              v=(y0+ln["v"]*(y1-y0))/sh) for ln in local]
+            if relocated:
+                nav = lobby_landmarks(lines + relocated)
+
+        lobby_ranked_ln = nav["ranked"] or lobby_ranked_ln
         ocr_is_lobby = (
             not wrong_sub_name
             and not in_ranked_drawer
             and not header_is_ranked_hall
             and header_tier_name is None
+            and not _has_settle_or_modal_cue
             and (
                 lobby_ranked_ln is not None
                 or lobby_nav_hits >= 1
+                or nav["lobby"]
                 or lobby_dock_hits >= 2
                 or lobby_top_hits >= 2
                 or (lobby_top_hits >= 1 and lobby_dock_hits >= 1)
@@ -1536,8 +2355,11 @@ class WindowVisionRecognizer:
         # Dynamic Foreground Modal Contour + Pill Segmentation MUST run before tier/mode card extraction
         # so modal sentences like "段位場·銅之間·四人南" don't impersonate tier/mode buttons!
         modal_bbox, modal_pills = segment_foreground_modal_and_buttons(frame_rgb)
+        if modal_bbox is not None:
+            ocr_is_lobby = False
 
         ocr_dialog_btn: Optional[Dict[str, Any]] = None
+        ocr_dismiss_btn: Optional[Dict[str, Any]] = None
         ocr_dialog_msg = False
         dialog_text_parts: List[str] = []
         if modal_bbox is not None:
@@ -1548,6 +2370,7 @@ class WindowVisionRecognizer:
             mu0, mv0, mu1, mv1 = 0.22, 0.16, 0.78, 0.86
 
         confirm_candidates: List[Dict[str, Any]] = []
+        dismiss_candidates: List[Dict[str, Any]] = []
         for ln in center_lines:
             nm = ln["norm"]
             in_modal_region = (mu0 <= ln["u"] <= mu1 and mv0 <= ln["v"] <= mv1)
@@ -1556,24 +2379,19 @@ class WindowVisionRecognizer:
             is_drawer_card_region = bool(in_ranked_drawer and modal_bbox is None and ln["u"] >= 0.54)
             if in_modal_region and not is_drawer_card_region:
                 dialog_text_parts.append(str(ln.get("text") or "").strip())
-            if (
-                in_modal_region
-                and not is_drawer_card_region
-                and (
-                    _norm_contains_any(
-                        nm,
-                        (
-                            "确定", "确认", "知道了", "好的", "はい", "了解",
-                            "立即重", "重新连接", "重新登", "重连", "重试",
-                            "再接続", "再起動", "reconnect", "restart", "retry",
-                        ),
-                    )
-                    or nm in ("ok", "yes", "confirm", "是")
-                )
-                and ln["v"] >= (mv0 + 0.35 * (mv1 - mv0))
-            ):
+            # Explanatory sentences containing a verb are not controls.
+            if (in_modal_region and not is_drawer_card_region
+                    and ln["v"] >= mv0 + .35 * (mv1 - mv0)
+                    and nm in ("确定", "确认", "確定", "確認", "確認する", "知道了", "好的", "はい", "次へ",
+                               "了解", "受取", "受け取る", "立即重试", "立即重连", "重新连接", "重新登录",
+                               "重连", "重试", "再接続", "reconnect", "retry", "ok", "yes", "confirm", "是")):
                 confirm_candidates.append(ln)
-            if not is_drawer_card_region and (
+            if (in_modal_region and not is_drawer_card_region
+                    and ln["u"] >= 0.48
+                    and ln["v"] >= mv0 + .35 * (mv1 - mv0)
+                    and nm in ("いいえ", "取消", "否", "不退出", "cancel", "no")):
+                dismiss_candidates.append(ln)
+            if in_modal_region and not is_drawer_card_region and (
                 _norm_contains_any(
                     nm,
                     (
@@ -1581,10 +2399,14 @@ class WindowVisionRecognizer:
                         "无法正常连", "连接失败", "连接已断", "断开连接", "连接错误", "连接异常", "连接超时",
                         "请求超时", "网络异常", "网络错误", "通信异常", "通信错误", "发生错误",
                         "重新连接", "重连", "请重新登", "掉线", "挂机", "托管", "确认退出",
-                        "正在维护", "维护中", "错误码", "切换线", "切换绵路",
-                        "晋升", "升段", "段位提升", "段位晋升", "恭喜晋升", "恭喜升段",
+                        "ゲームを终了", "ゲームを終了", "终了しますか", "終了しますか", "退出游戏", "退出遊戲", "quitgame", "exitgame",
+                        "维护", "网络中断", "连接中断", "请求失败", "错误码", "切换线", "切换绵路",
+                        "晋升", "升段", "昇段", "昇格", "ランクアップ", "段位提升", "段位晋升", "恭喜晋升", "恭喜升段",
+                        "メンテナンス", "保守", "点検", "切断", "無操作", "通信エラー", "タイムアウト", "ログインし直",
+                        "段位が", "足りません", "入場できません", "参加できません", "未解放", "条件を満た",
+                        "获得奖励", "獲得獎勵", "领取成功", "領取成功", "報酬獲得", "獲得しました", "ギフト獲得",
                         "maintenance", "disconnected", "relogin", "connectionlost", "reconnect", "timeout",
-                        "networkerror", "promotion", "rankup",
+                        "networkerror", "promotion", "rankup", "rewardobtained", "rewardsclaimed",
                         "要再进行", "匹配对局", "マッチング",
                     ),
                 )
@@ -1601,75 +2423,96 @@ class WindowVisionRecognizer:
                     and in_modal_region
                     and ln["v"] <= (mv0 + 0.65 * (mv1 - mv0))
                 )
+                or (
+                    in_modal_region
+                    and ln["v"] <= (mv0 + 0.65 * (mv1 - mv0))
+                    and _norm_contains_any(nm, ("一局", "参加"))
+                    and _norm_contains_any(full_text, ("段位", "对局", "対局", "银", "銀", "铜", "銅", "金", "玉", "王座"))
+                )
             ):
                 ocr_dialog_msg = True
         dialog_text_joined = " | ".join(p for p in dialog_text_parts if p)[:160]
 
-        if confirm_candidates:
-            if modal_pills:
-                best_pair = min(
-                    confirm_candidates,
-                    key=lambda c: min(
-                        math.hypot((p.cx / float(fw)) - c["u"], (p.cy / float(fh)) - c["v"])
-                        for p in modal_pills
-                    ),
-                )
-                ocr_dialog_btn = best_pair
-            else:
-                ocr_dialog_btn = confirm_candidates[0]
+        if len(confirm_candidates) == 1:
+            ocr_dialog_btn = confirm_candidates[0]
+        if len(dismiss_candidates) == 1:
+            ocr_dismiss_btn = dismiss_candidates[0]
+
+        _dialog_norm = _normalize_ocr_text(dialog_text_joined)
+        is_exit_game_dialog = bool(
+            ocr_dialog_msg
+            and _norm_contains_any(
+                _dialog_norm,
+                ("ゲームを终了", "终了しますか", "退出游戏", "quitgame", "exitgame", "areyousureyouwanttoquit"),
+            )
+            and not _norm_contains_any(_dialog_norm, ("匹配", "对局", "登出", "注销", "logout", "purchase", "购买"))
+        )
+        if is_exit_game_dialog:
+            ocr_dialog_btn = None
 
         # Tier list items via OCR anywhere in right column (suppressed when blocking dialog modal is visible)
         ocr_tiers: Dict[str, Dict[str, Any]] = {}
         if not ocr_dialog_msg:
             for ln in right_lines:
-                if ln["v"] < 0.22:
+                if ln["v"] < 0.22 or (ln["v"] <= .34 and header_tier_name and not header_is_ranked_hall):
                     continue
                 nm = ln["norm"]
                 raw_txt = str(ln.get("text") or "")
                 # Ignore drawer header ('< 返回 銀之間'), settlement chests ('銀之寶匣'), and modal summary sentences ("段位場·銅之間·四人南")
-                if "返回" in nm or "·" in raw_txt or "?" in raw_txt or "？" in raw_txt or _norm_contains_any(nm, ("进行", "匹配对局", "再来", "宝匣", "宝箱", "查看牌", "牌谱", "终局", "称号")):
+                if "返回" in nm or "戻る" in nm or "·" in raw_txt or "?" in raw_txt or "？" in raw_txt or _norm_contains_any(nm, ("进行", "匹配对局", "再来", "宝匣", "宝箱", "查看牌", "牌谱", "终局", "称号")):
                     continue
                 matched_tk: Optional[str] = None
+                is_subtitle = False
                 for tk, pat in self._TIER_HEADER_PATTERNS.items():
                     if pat.search(nm):
                         matched_tk = tk
                         break
                 if matched_tk is None:
-                    if "初心" in nm:
-                        matched_tk = "copper"
-                    elif "雀豪" in nm and "雀圣" in nm:
-                        matched_tk = "jade"
-                    elif "魂天" in nm or ("雀圣" in nm and "雀豪" not in nm and ln["v"] > 0.52):
-                        matched_tk = "king"
-                    elif "雀士" in nm and ("雀杰" in nm or ln["v"] > 0.42):
-                        matched_tk = "silver"
-                    elif "雀杰" in nm or ("雀豪" in nm and "雀圣" not in nm and ln["v"] > 0.50):
-                        matched_tk = "gold"
-                    if matched_tk is not None and matched_tk not in ocr_tiers:
-                        lh_rel = max(0.024, float(ln["v1"] - ln["v0"]))
-                        new_v = max(0.22, ln["v"] - 1.85 * lh_rel)
-                        new_u = max(0.55, min(0.88, ln["u"] if ln["u"] >= 0.65 else 0.73))
-                        ocr_tiers[matched_tk] = {
-                            **ln,
-                            "u": new_u,
-                            "v": new_v,
-                            "cx": new_u * 1280.0,
-                            "cy": new_v * 720.0,
-                        }
-                        continue
+                    for tk, pat in self._TIER_SUBTITLE_PATTERNS.items():
+                        if pat.search(nm) or pat.search(raw_txt.replace(" ", "")):
+                            matched_tk = tk
+                            is_subtitle = True
+                            break
                 if matched_tk is not None and matched_tk not in ocr_tiers:
+                    # Subtitle sits directly below the banner title; shift slightly up onto the card center.
+                    v_adj = max(0.20, ln["v"] - 0.045) if is_subtitle else ln["v"]
                     ocr_tiers[matched_tk] = {
                         **ln,
+                        "u": ln["u"],
+                        "v": v_adj,
                         "cx": ln["u"] * 1280.0,
-                        "cy": ln["v"] * 720.0,
+                        "cy": v_adj * 720.0,
                     }
+            # If two non-adjacent tiers are visible (e.g. JP OCR read copper & gold subtitles while skipping silver),
+            # interpolate the missing intermediate tier card directly at the vertical midpoint.
+            _order = ("copper", "silver", "gold", "jade", "king")
+            for idx_a in range(len(_order) - 2):
+                ta, tm, tb = _order[idx_a], _order[idx_a + 1], _order[idx_a + 2]
+                if ta in ocr_tiers and tb in ocr_tiers and tm not in ocr_tiers:
+                    dy = ocr_tiers[tb]["v"] - ocr_tiers[ta]["v"]
+                    dx = abs(ocr_tiers[tb]["u"] - ocr_tiers[ta]["u"])
+                    if 0.16 <= dy <= 0.42 and dx <= 0.15:
+                        mu = 0.5 * (ocr_tiers[ta]["u"] + ocr_tiers[tb]["u"])
+                        mv = 0.5 * (ocr_tiers[ta]["v"] + ocr_tiers[tb]["v"])
+                        ocr_tiers[tm] = {
+                            "text": f"interp:{tm}",
+                            "norm": tm,
+                            "u": mu,
+                            "v": mv,
+                            "u0": mu - 0.08,
+                            "u1": mu + 0.08,
+                            "v0": mv - 0.04,
+                            "v1": mv + 0.04,
+                            "cx": mu * 1280.0,
+                            "cy": mv * 720.0,
+                        }
 
-        # Round mode pills (四人东/南, 三人东/南) anywhere in right-half drawer
+        # Round mode pills (四人东/南, 三人东/南) anywhere in right-half drawer (never inside a modal or settlement screen)
         ocr_modes: Dict[str, Dict[str, Any]] = {}
-        if not ocr_dialog_msg:
+        if not ocr_dialog_msg and modal_bbox is None and not _has_settle_or_modal_cue:
             for ln in right_lines:
                 raw_txt = str(ln.get("text") or "")
-                if "·" in raw_txt or "?" in raw_txt or "？" in raw_txt or _norm_contains_any(ln["norm"], ("进行", "匹配对局", "再来")):
+                if "·" in raw_txt or "?" in raw_txt or "？" in raw_txt or _norm_contains_any(ln["norm"], ("进行", "匹配对局", "再来", "参加", "一局")):
                     continue
                 for mk, pat in self._MODE_PATTERNS.items():
                     if pat.search(ln["norm"]) and mk not in ocr_modes:
@@ -1695,7 +2538,7 @@ class WindowVisionRecognizer:
         bl_box_has_context = False
         for ln in bottom_left_lines:
             nm = ln["norm"]
-            if _norm_contains_any(nm, ("配对中", "等待配对", "队列中", "队列", "排队中", "匹配中", "寻找对手", "正在寻找", "等待匹配", "匹配队列", "matching", "searching", "マッチング", "対局検索", "検索中")):
+            if _norm_contains_any(nm, ("配对中", "等待配对", "队列中", "队列", "排队中", "匹配中", "寻找对手", "正在寻找", "等待匹配", "匹配队列", "matching", "searching", "マッチング", "対局検索", "検索中", "予約中", "预约中", "预約中", "予约中")):
                 ocr_bottom_left_queue_ln = ln
                 if ocr_matching_ln is None:
                     ocr_matching_ln = ln
@@ -1740,7 +2583,7 @@ class WindowVisionRecognizer:
                     }
                     nm = mapped["norm"]
                     if ocr_bottom_left_queue_ln is None and _norm_contains_any(
-                        nm, ("配对中", "等待配对", "队列中", "队列", "排队中", "匹配中", "寻找对手", "正在寻找", "等待匹配", "匹配队列", "matching", "searching", "マッチング", "対局検索", "検索中")
+                        nm, ("配对中", "等待配对", "队列中", "队列", "排队中", "匹配中", "寻找对手", "正在寻找", "等待匹配", "匹配队列", "matching", "searching", "マッチング", "対局検索", "検索中", "予約中", "预约中", "预約中", "予约中")
                     ):
                         ocr_bottom_left_queue_ln = mapped
                         if ocr_matching_ln is None:
@@ -1753,8 +2596,9 @@ class WindowVisionRecognizer:
                             bl_timer_sec, bl_timer_str = parsed
                             bl_timer_bbox_raw = (u0_m * fw, v0_m * fh, u1_m * fw, v1_m * fh)
 
+        reservation_panel, close_xy = _reservation_panel(frame_rgb)
         bl_queue_detected = bool(
-            ocr_bottom_left_queue_ln is not None
+            reservation_panel or ocr_bottom_left_queue_ln is not None
             or (bl_timer_sec is not None and (bl_box_has_context or expected_phase == "matching" or ocr_cancel_btn is not None))
         )
         if bl_timer_bbox_raw is None and ocr_bottom_left_queue_ln is not None:
@@ -1782,8 +2626,8 @@ class WindowVisionRecognizer:
             "nextgame", "nextmatch", "continuematching", "matchagain", "queueagain",
         )
         _SETTLE_CONFIRM_KWS = (
-            "确定", "确认", "继续", "下一局", "领取",
-            "次へ", "はい", "终了", "confirm", "continue", "ok", "next", "claim",
+            "确定", "确认", "確定", "確認", "继续", "下一局", "领取", "領取",
+            "次へ", "はい", "终了", "終局", "了解", "confirm", "continue", "ok", "next", "claim",
         )
         ocr_settle_again_btn: Optional[Dict[str, Any]] = None
         for ln in bottom_lines:
@@ -1799,15 +2643,24 @@ class WindowVisionRecognizer:
             if _norm_contains_any(ln["norm"], _SETTLE_CONFIRM_KWS):
                 ocr_settle_btn = ln
                 break
+        # A cosmetic title such as 连胜之道 is visible during a live hand.
+        # Require the count on the same OCR line for the streak cue.
+        streak = any(re.search(r"(?:\d+连胜|连胜[:：x×]?\d+)", ln["norm"])
+                     for ln in center_lines if .22 < ln["v"] < .83 and "连胜之道" not in ln["norm"])
+        has_rank_pt_ratio = bool(
+            any(re.search(r"\b\d{1,5}\s*/\s*\d{3,5}\b", ln["norm"]) and ln["u"] >= 0.72 and 0.30 <= ln["v"] <= 0.65 for ln in right_lines)
+        )
         ocr_settle_context = bool(
-            _norm_contains_any(
+            streak
+            or has_rank_pt_ratio
+            or _norm_contains_any(
                 full_text,
                 (
-                    "终局", "对战结果", "对局结果", "对局结束", "段位分", "羁绊", "每日任务",
-                    "累计", "铜币", "自摸", "经验", "连胜", "点数", "得点", "胜率",
-                    "一位", "二位", "三位", "四位", "任务完成", "奖励", "拦胡",
+                    "终局", "終局", "对战结果", "对局结果", "对局结束", "段位分", "羁绊", "絆", "每日任务",
+                    "累计", "铜币", "自摸", "经验", "点数", "得点", "胜率",
+                    "一位", "二位", "三位", "四位", "任务完成", "奖励", "獎勵", "報酬", "獲得", "ギフト", "拦胡",
                     "满贯", "跳满", "倍满", "役满",
-                    "宝匣", "宝箱", "查看牌", "查看牌谱", "牌谱确认", "牌谱を见る",
+                    "宝匣", "宝箱", "查看牌", "查看牌谱", "牌谱确认", "牌譜確認", "牌谱を见る",
                     "再来一场", "再来一局", "再战", "自家", "暂无称号", "暂号", "最终得点",
                     "もう一局", "もう一回", "もう一度", "续けて", "次の对局",
                     "playagain", "rematch", "anothergame", "anotherround", "nextmatch",
@@ -1819,6 +2672,19 @@ class WindowVisionRecognizer:
         # Pre-detect bottom-right gold '確定' pill ONLY in far-right bottom corner (x>=1010, y>=590)
         # so it NEVER steals '再來一場' (x~840..1000) and NEVER latches onto lobby dock icons (y~568).
         warm_conf = _detect_warm_button(frame_rgb, _scale_roi_1280((1010, 590, 1275, 718)), min_pixels=200)
+        _wc_bb = warm_conf.bbox_1280 if warm_conf is not None else None
+        is_confirm_pill_shape = bool(
+            _wc_bb is not None
+            and _wc_bb[0] >= 1030
+            and _wc_bb[1] >= 610
+            and (_wc_bb[0] + _wc_bb[2]) <= 1272
+            and (_wc_bb[1] + _wc_bb[3]) <= 712
+            and 100 <= _wc_bb[2] <= 230
+            and 32 <= _wc_bb[3] <= 72
+            and (_wc_bb[2] / float(max(1, _wc_bb[3]))) >= 2.2
+            and warm_conf is not None
+            and warm_conf.score >= 0.85
+        )
         has_strong_bottom_right_confirm = bool(
             warm_conf is not None
             and warm_conf.score >= 0.85
@@ -1855,7 +2721,10 @@ class WindowVisionRecognizer:
             sy0 = int(round(sh * 0.80))
             if (sw - sx0) >= 120 and (sh - sy0) >= 36:
                 br_crop = src_ocr[sy0:sh, sx0:sw]
-                br_lines = self._run_ocr(br_crop, precomputed_lines=None)
+                if self._ocr_fn is None:
+                    br_lines = _get_shared_ocr_worker().recognize(br_crop, native=True)
+                else:
+                    br_lines = self._run_ocr(br_crop, precomputed_lines=None)
                 for cln in br_lines:
                     u0_m = (sx0 + float(cln["u0"]) * (sw - sx0)) / float(max(1, sw))
                     u1_m = (sx0 + float(cln["u1"]) * (sw - sx0)) / float(max(1, sw))
@@ -1874,6 +2743,48 @@ class WindowVisionRecognizer:
                         ocr_settle_again_btn = mapped
                     elif ocr_settle_btn is None and mapped["u"] >= 0.78 and not _norm_contains_any(nm, _SETTLE_AGAIN_KWS) and _norm_contains_any(nm, _SETTLE_CONFIRM_KWS):
                         ocr_settle_btn = mapped
+            # Tight pill-crop OCR at native resolution catches stylized gold '確認/確定/Continue'
+            # even when wide strip OCR blurs or picks up adjacent hand tiles (e.g. '北 北').
+            if (
+                ocr_settle_btn is None
+                and is_confirm_pill_shape
+                and _wc_bb is not None
+                and self._ocr_fn is None
+                and not ocr_tiers
+                and not ocr_modes
+            ):
+                _bx, _by, _bw, _bh = _wc_bb
+                _pad = 6
+                for _cand_img in ((src_ocr, frame_rgb) if src_ocr is not frame_rgb else (frame_rgb,)):
+                    _ch, _cw = int(_cand_img.shape[0]), int(_cand_img.shape[1])
+                    _px0 = max(0, int(round((_bx - _pad) * _cw / 1280.0)))
+                    _py0 = max(0, int(round((_by - _pad) * _ch / 720.0)))
+                    _px1 = min(_cw, int(round((_bx + _bw + _pad) * _cw / 1280.0)))
+                    _py1 = min(_ch, int(round((_by + _bh + _pad) * _ch / 720.0)))
+                    if (_px1 - _px0) >= 60 and (_py1 - _py0) >= 24:
+                        _plines = _get_shared_ocr_worker().recognize(_cand_img[_py0:_py1, _px0:_px1], native=True)
+                        _ptext = "".join(str(x.get("norm") or "") for x in _plines)
+                        if (
+                            _ptext
+                            and not _norm_contains_any(_ptext, ("取消", "放弃", "放棄", "退出", "購入", "购买", "課金", "cancel", "quit", "logout", "no"))
+                            and not _norm_contains_any(_ptext, _SETTLE_AGAIN_KWS)
+                            and _norm_contains_any(_ptext, _SETTLE_CONFIRM_KWS)
+                        ):
+                            _u0 = _px0 / float(max(1, _cw))
+                            _u1 = _px1 / float(max(1, _cw))
+                            _v0 = _py0 / float(max(1, _ch))
+                            _v1 = _py1 / float(max(1, _ch))
+                            ocr_settle_btn = {
+                                "text": _ptext,
+                                "norm": _ptext,
+                                "u0": _u0, "u1": _u1, "v0": _v0, "v1": _v1,
+                                "u": 0.5 * (_u0 + _u1), "v": 0.5 * (_v0 + _v1),
+                                "x0": _u0 * 1280.0, "x1": _u1 * 1280.0,
+                                "y0": _v0 * 720.0, "y1": _v1 * 720.0,
+                                "cx": 0.5 * (_u0 + _u1) * 1280.0, "cy": 0.5 * (_v0 + _v1) * 720.0,
+                                "method": "ocr_pill_crop_confirm",
+                            }
+                            break
 
         # ---- Build actionable Visual Targets (all scaled across full resolution) ----
         # 1. Modal dialog confirm (GPU multi-scale template -> OCR/Pill fusion -> modal gold pill)
@@ -1899,11 +2810,6 @@ class WindowVisionRecognizer:
             # Strictly centered modal button band (x=440..840): never hits anime character on the left!
             warm_dlg = _detect_warm_button(frame_rgb, _scale_roi_1280((440, 415, 840, 595)), min_pixels=180)
 
-        # Shop 4-column price pill guard (relative proportions)
-        shop_grid_like = (
-            _detect_warm_button(frame_rgb, _scale_roi_1280((320, 405, 500, 468)), min_pixels=110) is not None
-            and _detect_warm_button(frame_rgb, _scale_roi_1280((750, 405, 920, 468)), min_pixels=110) is not None
-        )
         dlg_hit = tpl_dlg
         if dlg_hit is None and ocr_dialog_btn is not None:
             # Prefer visually segmented gold pill centroid if it sits cleanly on OCR text
@@ -1932,19 +2838,38 @@ class WindowVisionRecognizer:
                     cv_method="ocr_modal",
                     grounded=True,
                 )
-        elif dlg_hit is None and warm_dlg is not None and not wrong_sub_name and not ocr_is_lobby and not shop_grid_like and not ocr_tiers and not ocr_modes:
-            # Never treat background character sparkles/gold accents as a modal dialog when no modal_bbox exists
-            # and a strong bottom-right settlement '確認' pill is clearly visible!
-            if (modal_bbox is not None) or ocr_dialog_msg or (
-                not has_ocr
-                and not in_ranked_drawer
-                and not has_strong_bottom_right_confirm
-                and expected_phase in ("settling", "selecting_tier", "selecting_mode", "matching")
-            ):
-                dlg_hit = warm_dlg
-        if dlg_hit:
+        if dlg_hit is None and ocr_dialog_msg and warm_dlg is not None and not _norm_contains_any(
+            dialog_text_joined, ("退出", "登出", "注销", "註銷", "购买", "購買", "支付", "放弃", "放棄", "取消匹配", "ログアウト", "購入", "課金")
+        ):
+            # When OCR confirmed a safe dialog (e.g. JP reward/promotion/rematch) but couldn't read
+            # the stylized glyph inside the gold button, snap cleanly to the centered gold pill.
+            dlg_hit = VisionTarget(
+                name="dialog_confirm",
+                x_1280=warm_dlg.x_1280,
+                y_720=warm_dlg.y_720,
+                raw_x=warm_dlg.raw_x,
+                raw_y=warm_dlg.raw_y,
+                score=0.92,
+                bbox_1280=warm_dlg.bbox_1280,
+                cv_scale=warm_dlg.cv_scale,
+                cv_method="modal_gold_fallback",
+                grounded=True,
+            )
+        if dlg_hit and not is_exit_game_dialog:
             dlg_hit.name = "dialog_confirm"
             targets["dialog_confirm"] = dlg_hit
+        if is_exit_game_dialog and ocr_dismiss_btn is not None:
+            dx_px, dy_px = _to_frame_xy(ocr_dismiss_btn["u"], ocr_dismiss_btn["v"])
+            targets["dialog_dismiss"] = VisionTarget(
+                name="dialog_dismiss",
+                x_1280=ocr_dismiss_btn["u"] * 1280.0,
+                y_720=ocr_dismiss_btn["v"] * 720.0,
+                raw_x=dx_px,
+                raw_y=dy_px,
+                score=0.95,
+                cv_method="ocr_modal_dismiss",
+                grounded=True,
+            )
 
         # 2. Settlement confirm & rematch buttons (scale-invariant GPU template -> OCR -> bottom-right pills)
         tpl_conf = self._try_template("confirm_btn", frame_rgb, (880, 520, 1275, 718), allow_global_fallback=True)
@@ -2043,9 +2968,9 @@ class WindowVisionRecognizer:
                     pr, pg, pb = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
                     pmx = np.maximum(np.maximum(pr, pg), pb)
                     pmn = np.minimum(np.minimum(pr, pg), pb)
-                    blue_mask = ((pb - pr) >= 24) & ((pmx - pmn) >= 38) & (pmx >= 85) & (pmx <= 245)
+                    blue_mask = ((pb - pr) >= 22) & ((pmx - pmn) >= 32) & (pmx >= 75) & (pmx <= 245)
                     ys, xs = np.nonzero(blue_mask)
-                    min_blue_px = max(380, int(round(0.14 * patch.shape[0] * patch.shape[1])))
+                    min_blue_px = max(320, int(round(0.12 * patch.shape[0] * patch.shape[1])))
                     if len(xs) >= min_blue_px:
                         bw = int(xs.max() - xs.min()) + 1
                         bh = int(ys.max() - ys.min()) + 1
@@ -2094,7 +3019,6 @@ class WindowVisionRecognizer:
         }
         active_tier_cards = 0
         tier_tpl_hits = 0
-        deferred_tiers: List[str] = []
         for tname, troi in tier_rois_1280.items():
             tpl_hit = self._try_template(f"tier_{tname}", frame_rgb, troi, threshold=0.72, allow_global_fallback=False)
             if tpl_hit is not None:
@@ -2144,7 +3068,6 @@ class WindowVisionRecognizer:
                 active_tier_cards += 1
                 continue
 
-            deferred_tiers.append(tname)
 
         # 6. Round Mode pills (四人东/南, 三人东/南) via OCR + template + calibration
         mode_canon_rois_1280 = (
@@ -2153,7 +3076,6 @@ class WindowVisionRecognizer:
             ("round_east_3p", (740, 380, 1120, 480)),
             ("round_south_3p", (740, 475, 1120, 575)),
         )
-        deferred_modes: List[Tuple[str, Tuple[int, int, int, int]]] = []
         for mkey, roi_m in mode_canon_rois_1280:
             ocr_ln = ocr_modes.get(mkey)
             if ocr_ln is not None:
@@ -2175,8 +3097,6 @@ class WindowVisionRecognizer:
             if m_hit is not None:
                 targets[mkey] = m_hit
                 calib_pairs.append((CANONICAL_UI_POINTS_720P[mkey], (m_hit.x_1280, m_hit.y_720)))
-            else:
-                deferred_modes.append((mkey, roi_m))
 
         # Fit live RANSAC Visual Affine Calibration across grounded landmarks (sanity-clamped so offsets never explode)
         calib: VisualAffineCalibration = fit_visual_affine_calibration(calib_pairs)
@@ -2196,49 +3116,32 @@ class WindowVisionRecognizer:
             mx, my = calib.map_point(vx, vy)
             return (max(8.0, min(1272.0, mx)), max(8.0, min(712.0, my)))
 
-        # Resolve back_btn: inside ranked/mode drawer, back is the '< 返回' drawer arrow (NOT top-left player avatar!)
+        # Use visible return text or an actual arrow template. A submenu title alone
+        # does not locate the button, and drawer coordinates are not valid in a shop.
         if in_ranked_drawer and not wrong_sub_name:
-            if drawer_back_tpl is not None:
-                targets["back_btn"] = VisionTarget(
-                    name="back_btn",
-                    x_1280=drawer_back_tpl.x_1280,
-                    y_720=drawer_back_tpl.y_720,
-                    raw_x=drawer_back_tpl.raw_x,
-                    raw_y=drawer_back_tpl.raw_y,
-                    score=drawer_back_tpl.score,
-                    used_template=drawer_back_tpl.used_template,
-                    cv_scale=drawer_back_tpl.cv_scale,
-                    cv_method=drawer_back_tpl.cv_method,
-                    grounded=True,
-                )
-            else:
-                bx_ref, by_ref = CANONICAL_UI_POINTS_720P["ranked_drawer_back"]
-                bx_cal, by_cal = _cal_pt(bx_ref, by_ref)
-                targets["back_btn"] = VisionTarget(
-                    name="back_btn",
-                    x_1280=bx_cal,
-                    y_720=by_cal,
-                    raw_x=bx_cal * fw / 1280.0,
-                    raw_y=by_cal * fh / 720.0,
-                    score=0.88,
-                    cv_scale=0.5 * (calib.scale_x + calib.scale_y) if use_calib else 1.0,
-                    cv_method="drawer_back_prior",
-                    grounded=False,
-                )
+            back = drawer_back_tpl
+            candidates = drawer_header_lines
         else:
-            bx_ref, by_ref = CANONICAL_UI_POINTS_720P["back_btn"]
-            bx_cal, by_cal = _cal_pt(bx_ref, by_ref)
-            targets["back_btn"] = VisionTarget(
-                name="back_btn",
-                x_1280=bx_cal,
-                y_720=by_cal,
-                raw_x=bx_cal * fw / 1280.0,
-                raw_y=by_cal * fh / 720.0,
-                score=0.90 if wrong_sub_name else 0.60,
-                cv_scale=0.5 * (calib.scale_x + calib.scale_y) if use_calib else 1.0,
-                cv_method="affine_calib" if use_calib else "layout_prior",
-                grounded=False,
-            )
+            back = self._try_template("back_btn", frame_rgb, (0, 0, 395, 165),
+                                      allow_global_fallback=False) if wrong_sub_name else None
+            candidates = header_lines
+        if not ocr_dialog_msg and modal_bbox is None:
+            if back is not None:
+                back.name = "back_btn"
+                targets["back_btn"] = back
+            elif wrong_sub_name or in_ranked_drawer:
+                for ln in candidates:
+                    if ln["norm"].strip("<《‹〈←") in ("返回", "回到大厅", "back", "戻る"):
+                        x, y = _to_frame_xy(ln["u"], ln["v"])
+                        targets["back_btn"] = VisionTarget(
+                            name="back_btn", x_1280=ln["u"]*1280, y_720=ln["v"]*720,
+                            raw_x=x, raw_y=y, score=.94, cv_method="ocr_back", grounded=True)
+                        break
+
+            if nav_back and "back_btn" not in targets:
+                u,v = nav_back["u"],nav_back["v"]
+                targets["back_btn"] = VisionTarget("back_btn",u*1280,v*720,.94,
+                    raw_x=u*fw,raw_y=v*fh,cv_method=nav_back["method"])
 
         # Resolve ranked_entry OCR / calibrated layout fallback if template missed
         sparse_top_bar_ocr = bool(
@@ -2277,8 +3180,8 @@ class WindowVisionRecognizer:
                     cv_method="affine_lobby_est" if use_calib else "lobby_top_est",
                     grounded=False,
                 )
-            elif (not has_ocr and r_sat >= 16.0 and r_val >= 55.0) or (
-                sparse_top_bar_ocr and r_sat >= 30.0 and r_val >= 85.0
+            elif (expected_phase != "settling" and not has_ocr and r_sat >= 16.0 and r_val >= 55.0) or (
+                expected_phase != "settling" and sparse_top_bar_ocr and r_sat >= 30.0 and r_val >= 85.0
             ):
                 rx, ry = _cal_pt(*CANONICAL_UI_POINTS_720P["ranked_entry"])
                 ranked_hit = VisionTarget(
@@ -2308,58 +3211,43 @@ class WindowVisionRecognizer:
             )
         )
 
-        # Resolve deferred tier cards using live calibrated geometry + visual saturation check
-        for tname in deferred_tiers:
-            ref_x, ref_y = CANONICAL_UI_POINTS_720P[f"tier_{tname}"]
-            est_x, est_y = _cal_pt(ref_x, ref_y)
-            c_roi_1280 = (
-                int(round(est_x - 190)),
-                int(round(est_y - 50)),
-                int(round(est_x + 190)),
-                int(round(est_y + 50)),
-            )
-            sat, val = _region_saturation_and_brightness(frame_rgb, _scale_roi_1280(c_roi_1280))
-            is_locked = sat < 14.0 and val > 40.0
-            if is_locked and (not has_ocr or header_is_ranked_hall or in_ranked_drawer or expected_phase == "selecting_tier"):
-                locked_tiers.append(tname)
-            if (not has_ocr or header_is_ranked_hall or in_ranked_drawer or expected_phase == "selecting_tier") and val >= 55.0:
-                targets[f"tier_{tname}"] = VisionTarget(
-                    name=f"tier_{tname}",
-                    x_1280=est_x,
-                    y_720=est_y,
-                    raw_x=est_x * fw / 1280.0,
-                    raw_y=est_y * fh / 720.0,
-                    score=min(0.84, 0.50 + sat / 110.0),
-                    locked=is_locked,
-                    cv_scale=0.5 * (calib.scale_x + calib.scale_y) if use_calib else 1.0,
-                    cv_method="affine_tier_est" if use_calib else "chroma_tier_est",
-                    grounded=False,
-                )
-                if sat >= 16.0:
-                    active_tier_cards += 1
+        # Associate a lock with its nearest observed title, never a nominal scroll half.
+        for ln in right_lines:
+            if not _locked_label(ln["norm"]):
+                continue
+            distances = sorted((abs(t.y_720 / 720 - ln["v"]), key)
+                               for key, t in targets.items() if key.startswith("tier_")
+                               and abs(t.x_1280 / 1280 - ln["u"]) < .14)
+            if distances and distances[0][0] < .075:
+                _, key = distances[0]
+                targets[key].locked = True
+                if key[5:] not in locked_tiers:
+                    locked_tiers.append(key[5:])
 
-        # Resolve deferred round mode pills via calibrated saturation or affine map
-        for mkey, roi_m in deferred_modes:
-            if not has_ocr or header_tier_name is not None or expected_phase == "selecting_mode" or in_ranked_drawer:
-                ref_x, ref_y = CANONICAL_UI_POINTS_720P[mkey]
-                mx, my = _cal_pt(ref_x, ref_y)
-                m_roi_1280 = (int(round(mx - 190)), int(round(my - 48)), int(round(mx + 190)), int(round(my + 48)))
-                sat, val = _region_saturation_and_brightness(frame_rgb, _scale_roi_1280(m_roi_1280))
-                if (sat >= 18.0 and val >= 75.0) or (in_ranked_drawer and tier_tpl_hits == 0 and expected_phase == "selecting_mode"):
-                    targets[mkey] = VisionTarget(
-                        name=mkey,
-                        x_1280=mx,
-                        y_720=my,
-                        raw_x=mx * fw / 1280.0,
-                        raw_y=my * fh / 720.0,
-                        score=min(0.85, max(0.72, 0.50 + sat / 120.0)),
-                        cv_scale=0.5 * (calib.scale_x + calib.scale_y) if calib.valid else 1.0,
-                        cv_method="affine_mode_est" if calib.valid else "chroma_mode_est",
-                        grounded=False,
-                    )
+        # Never manufacture an actionable target from a calibrated default.
+        if mode_card_layout and modal_bbox is None and not ocr_dialog_msg and not ocr_tiers and not tier_tpl_hits:
+            for key, target in _mode_cards(frame_rgb, mode_rows).items():
+                targets.setdefault(key, target)
+
+        if modal_bbox is None and not ocr_dialog_msg and not ocr_tiers and not tier_tpl_hits:
+            pair = _jp_four_player_pair(frame_rgb)
+            if pair:
+                mode_card_layout = True
+                targets.pop("ranked_entry", None)
+                for key, target in pair.items():
+                    if key not in targets or not targets[key].locked:
+                        targets[key] = target
+
+        # A lock can cover a still-readable label. Apply it to OCR and template hits too.
+        for key, target in targets.items():
+            if not key.startswith("round_"):
+                continue
+            if any(_locked_label(ln["norm"]) and abs(ln["u"] - target.x_1280 / 1280) < .09
+                   and abs(ln["v"] - target.y_720 / 720) < .06 for ln in right_lines):
+                target.locked = True
 
         # 7. Matchmaking Queue Cancel button (GPU global pyramid -> OCR -> connected warm pill)
-        cancel_hit = self._try_template("cancel_match", frame_rgb, (380, 380, 900, 680), allow_global_fallback=True)
+        cancel_hit = self._try_template("cancel_match", frame_rgb, (380, 380, 900, 680), allow_global_fallback=False)
         if cancel_hit is None and ocr_cancel_btn is not None:
             cx_r, cy_r = _to_frame_xy(ocr_cancel_btn["u"], ocr_cancel_btn["v"])
             cancel_hit = VisionTarget(
@@ -2372,44 +3260,177 @@ class WindowVisionRecognizer:
                 cv_method="ocr_cancel",
                 grounded=True,
             )
-        elif cancel_hit is None and expected_phase == "matching" and not wrong_sub_name and not ocr_is_lobby:
-            cancel_hit = _detect_warm_button(frame_rgb, _scale_roi_1280((380, 390, 900, 680)), min_pixels=180)
+        if reservation_panel:
+            cancel_hit = None
+            if close_xy and (ocr_bottom_left_queue_ln is not None or bl_timer_sec is not None):
+                x,y=close_xy
+                cancel_hit=VisionTarget("cancel_match",x,y,.92,raw_x=x*fw/1280,
+                                        raw_y=y*fh/720,cv_method="reservation_close")
         if cancel_hit:
             cancel_hit.name = "cancel_match"
             targets["cancel_match"] = cancel_hit
 
-        # Synthesize calibrated settlement confirm button when OCR clearly confirms a settlement/quest/reward page
-        if conf_hit is None and ocr_settle_context and not is_lobby and not wrong_sub_name and not in_ranked_drawer and not ocr_dialog_msg:
-            sx_c, sy_c = _cal_pt(*CANONICAL_UI_POINTS_720P["confirm"])
-            conf_hit = VisionTarget(
-                name="confirm",
-                x_1280=sx_c,
-                y_720=sy_c,
-                raw_x=sx_c * fw / 1280.0,
-                raw_y=sy_c * fh / 720.0,
-                score=0.86,
-                cv_scale=0.5 * (calib.scale_x + calib.scale_y) if use_calib else 1.0,
-                cv_method="ocr_settle_context_est",
-                grounded=False,
-            )
-            targets["confirm"] = conf_hit
+        # A final standings panel has several aligned rows of signed point changes.
+        # Unlike the table's four seat scores, these occupy one vertical column.
+        deltas = [ln for ln in right_lines if .55 < ln["u"] < .92
+                  and re.search(r"[+\-]\d.*[+\-]\d", ln["norm"])]
+        standings = any(.12 < abs(a["v"] - b["v"]) < .24 and abs(a["u"] - b["u"]) < .09
+                        for a in deltas for b in deltas)
+        # Context can identify a result animation, but cannot supply a button.
+        # A saturated cloth can produce an ungrounded lobby estimate when OCR
+        # is unavailable. It must not suppress stronger score geometry.
+        color_only = (set(targets) == {"ranked_entry"} and not ranked_hit.grounded
+                      and ranked_hit.cv_method in ("chroma_region", "sparse_ocr_lobby_chroma"))
+        if expected_phase == "settling" and not is_lobby:
+            try:
+                theme = _table_theme(frame_rgb)
+            except Exception as exc:
+                faults.record("vision.table_theme", exc)
+                theme = _unknown_theme()
+        else:
+            theme = _unknown_theme()
+        animation = (_score_animation(frame_rgb, theme=theme) if expected_phase == "settling"
+                     and (not targets or color_only) and not modal_bbox and not ocr_dialog_msg else None)
+        if color_only and (animation or (expected_phase == "settling" and not has_ocr)):
+            # A coherent surface cannot stand in for the lobby entry. Keep
+            # looking for text or a real template instead of reporting lobby.
+            targets.pop("ranked_entry")
+            ranked_hit = None
+            is_lobby = False
+        result_pending = (not is_lobby and not in_ranked_drawer and not wrong_sub_name
+                          and not ocr_dialog_msg and not modal_bbox and not ocr_tiers and not ocr_modes
+                          and (animation or standings or ocr_settle_context or ("宝牌" in full_text and "红宝牌" in full_text))
+                          and (expected_phase == "settling" or has_rank_pt_ratio or _norm_contains_any(
+                              full_text, ("终局", "終局", "对战结果", "对局结果", "对局结束", "获得奖励", "獲得獎勵", "牌谱确认", "牌譜確認"))))
 
-        # Map all raw pixel coordinates to actual Win32 client pixels if viewport_transform provided
-        if isinstance(viewport_transform, dict) and isinstance(viewport_transform.get("crop_rect"), (list, tuple)):
-            ox_c, oy_c, cw_c, ch_c = [float(v) for v in viewport_transform["crop_rect"]]
-            for t in targets.values():
-                fx_pt = t.raw_x if t.raw_x is not None else (t.x_1280 * fw / 1280.0)
-                fy_pt = t.raw_y if t.raw_y is not None else (t.y_720 * fh / 720.0)
-                t.raw_x = ox_c + (fx_pt / float(max(1, fw))) * cw_c
-                t.raw_y = oy_c + (fy_pt / float(max(1, fh))) * ch_c
+        label = overlay(frame_rgb, full_text)
+        _unsafe_dialog_words = (
+            "购买", "購買", "支付", "退出", "放弃", "放棄", "注销", "註銷",
+            "取消匹配", "取消配對", "取消排队", "課金", "購入", "決済", "ログアウト",
+            "终了", "終了", "ゲームを终了", "ゲームを終了", "logout", "quit", "purchase",
+        )
+        if label == "rematch" and not is_exit_game_dialog and not any(t in full_text for t in _unsafe_dialog_words):
+            if "もう一局" not in dialog_text_joined and "再来" not in dialog_text_joined and "rematch" not in dialog_text_joined.lower():
+                dialog_text_joined = (dialog_text_joined + " | 再来一场").strip(" |")
+            ocr_dialog_msg = True
+            ocr_modes = {}
+            ocr_tiers = {}
+            is_lobby = False
+            ranked_hit = None
+            wrong_sub_name = None
+            dlg_hit = VisionTarget("dialog_confirm", 528, 528, .97, raw_x=fw * .4125,
+                                   raw_y=fh * 528 / 720, cv_method="rematch_pair", grounded=True)
+            targets = {"dialog_confirm": dlg_hit}
+        elif label == "reward" and not any(t in full_text for t in _unsafe_dialog_words) and not (modal_bbox and ocr_dialog_msg and dlg_hit is not None):
+            if "获得奖励" not in dialog_text_joined and "獲得" not in dialog_text_joined:
+                dialog_text_joined = (dialog_text_joined + " | 获得奖励").strip(" |")
+            ocr_dialog_msg = True
+            ocr_modes = {}
+            ocr_tiers = {}
+            is_lobby = False
+            ranked_hit = None
+            wrong_sub_name = None
+            rx_1280 = warm_dlg.x_1280 if warm_dlg is not None else 640.0
+            ry_720 = warm_dlg.y_720 if warm_dlg is not None else 562.0
+            dlg_hit = VisionTarget("dialog_confirm", rx_1280, ry_720, .97, raw_x=fw * rx_1280 / 1280.0,
+                                   raw_y=fh * ry_720 / 720.0, cv_method="reward_overlay", grounded=True)
+            targets = {"dialog_confirm": dlg_hit}
+        elif label == "again" and not (ocr_dialog_msg or modal_bbox or in_ranked_drawer or
+                wrong_sub_name or bl_queue_detected or ocr_matching_ln or nav["lobby"]):
+            is_lobby = False
+            dlg_hit = conf_hit = None
+            settlement_again_hit = VisionTarget("settlement_again",955,660,.97,
+                raw_x=fw*955/1280,raw_y=fh*660/720,cv_method="dual_settlement_labels")
+            targets = {"settlement_again":settlement_again_hit}
+        elif (label == "lobby" or nav["lobby"]) and not (ocr_dialog_msg or modal_bbox or
+                in_ranked_drawer or wrong_sub_name or bl_queue_detected or ocr_matching_ln
+                or ocr_tiers or ocr_modes or tier_tpl_hits >= 1 or header_is_ranked_hall
+                or header_tier_name is not None or mode_card_layout):
+            is_lobby = True
+            conf_hit = settlement_again_hit = dlg_hit = None
+            targets = {}
+            if label == "lobby":
+                ranked_hit = VisionTarget("ranked_entry",896,210,.97,raw_x=fw*.7,
+                                          raw_y=fh*210/720,cv_method="ranked_label_pair",grounded=True)
+            elif ranked_hit is None:
+                rx, ry = _cal_pt(*CANONICAL_UI_POINTS_720P["ranked_entry"])
+                ranked_hit = VisionTarget(
+                    name="ranked_entry",
+                    x_1280=rx,
+                    y_720=ry,
+                    raw_x=rx * fw / 1280.0,
+                    raw_y=ry * fh / 720.0,
+                    score=0.90,
+                    cv_scale=0.5 * (calib.scale_x + calib.scale_y) if use_calib else 1.0,
+                    cv_method="lobby_landmark_canonical",
+                    grounded=True,
+                )
+            elif not ranked_hit.grounded:
+                # 已经通过大厅地标确认在主界面（含日服/多皮肤/英文），段位入口始终位于右侧固定木牌位置
+                ranked_hit.grounded = True
+                ranked_hit.score = max(ranked_hit.score, 0.88)
+            targets["ranked_entry"] = ranked_hit
+
+        # Coloured dock icons alone never establish a settlement.
+        # Only preserve a geometry-only bottom-right gold pill during active settling
+        # when it matches the exact horizontal Majsoul confirm-pill silhouette.
+        if not (standings or ocr_settle_context or ocr_settle_again_btn or ocr_settle_btn
+                or label == "again" or (conf_hit and conf_hit.used_template)
+                or (settlement_again_hit and settlement_again_hit.used_template)
+                or (is_confirm_pill_shape and expected_phase == "settling" and not is_lobby
+                    and not wrong_sub_name and not in_ranked_drawer and not ocr_dialog_msg
+                    and not ocr_tiers and not ocr_modes and not bl_queue_detected and not ocr_matching_ln)):
+            if conf_hit and conf_hit.cv_method == "cc_warm_pill":
+                targets.pop("confirm", None)
+                conf_hit = None
+            if settlement_again_hit and settlement_again_hit.cv_method.startswith("dual_settlement_"):
+                targets.pop("settlement_again", None)
+                settlement_again_hit = None
+        _map_client_targets(targets, viewport_transform, fw, fh)
+
+        _LOADING_KWS = (
+            "アクセス中", "ロビーにアクセス", "ロード中", "读み込み中", "読み込み中", "接续中", "接続中",
+            "正在进入大厅", "正在進入大廳", "正在连接", "正在連接",
+            "加载中", "载入中", "載入中", "enteringlobby", "loading",
+        )
+        _has_loading_kw = any(_norm_contains_any(ln["norm"], _LOADING_KWS) for ln in (bottom_lines + center_lines))
+        _has_bottom_pct_bar = bool(
+            any(
+                re.fullmatch(r"\d{1,3}%", ln["norm"]) and 0.36 <= ln["u"] <= 0.64 and ln["v"] >= 0.86
+                for ln in bottom_lines
+            )
+            and any(
+                0.28 <= ln["u"] <= 0.72 and 0.78 <= ln["v"] <= 0.94 and not re.fullmatch(r"\d{1,3}%", ln["norm"])
+                for ln in bottom_lines
+            )
+            and float(frame_rgb[int(fh * 0.86) : int(fh * 0.97), int(fw * 0.15) : int(fw * 0.85)].mean()) < 95.0
+        )
+        ocr_is_loading = bool(
+            has_ocr
+            and (_has_loading_kw or _has_bottom_pct_bar)
+            and not wrong_sub_name
+            and not ocr_dialog_msg
+            and not bl_queue_detected
+            and ocr_matching_ln is None
+            and not ocr_tiers
+            and not ocr_modes
+            and not is_lobby
+            and not ocr_settle_context
+            and conf_hit is None
+            and settlement_again_hit is None
+        )
 
         # ---- Background-Invariant Decision Tree ----
         if wrong_sub_name:
             screen = "wrong_submenu"
             conf = 0.96
-        elif ocr_dialog_msg:
+        elif ocr_dialog_msg or (dlg_hit is not None and (modal_bbox is not None or ocr_dialog_btn is not None)):
             screen = "dialog"
-            conf = dlg_hit.score if dlg_hit else 0.92
+            conf = dlg_hit.score if dlg_hit else (targets["dialog_dismiss"].score if "dialog_dismiss" in targets else 0.92)
+        elif ocr_is_loading:
+            screen = "loading"
+            conf = 0.90
+            targets = {}
         elif (
             bl_queue_detected
             or ocr_matching_ln is not None
@@ -2418,9 +3439,7 @@ class WindowVisionRecognizer:
             screen = "matching"
             conf = 0.96
         elif dlg_hit and not is_lobby and (
-            ocr_dialog_btn is not None
-            or dlg_hit.used_template
-            or (modal_bbox is not None and not in_ranked_drawer)
+            dlg_hit.used_template
             or (not has_ocr and not in_ranked_drawer and expected_phase in ("settling", "selecting_tier", "selecting_mode", None))
         ):
             screen = "dialog"
@@ -2440,7 +3459,13 @@ class WindowVisionRecognizer:
                 conf_hit.score if conf_hit else 0.0,
                 settlement_again_hit.score if settlement_again_hit else 0.0,
             )
-        elif ocr_modes or (header_tier_name is not None and not ocr_tiers and tier_tpl_hits == 0):
+        elif result_pending:
+            screen = "settlement"
+            conf = .76
+        elif ocr_modes or (
+            not ocr_tiers and not tier_tpl_hits
+            and (header_tier_name is not None or (mode_card_layout and modal_bbox is None))
+        ):
             screen = "mode_select"
             conf = max((t.score for k, t in targets.items() if k.startswith("round_")), default=0.88)
         elif tier_tpl_hits >= 1 or header_is_ranked_hall or len(ocr_tiers) >= 2:
@@ -2471,6 +3496,17 @@ class WindowVisionRecognizer:
             screen = "unknown"
             conf = 0.35
 
+        if screen == "matching":
+            # A reserved row is still drawn behind the live timer.
+            targets = {k:v for k,v in targets.items() if k == "cancel_match"}
+        # Do not classify the surface of a modal, top-level menu or opaque
+        # result overlay as a cloth. Keep a successful second-pass diagnostic.
+        if ((screen not in ("unknown", "settlement") and not (screen == "lobby" and color_only))
+                or animation in ("hand_breakdown", "rank_bars", "end_title")):
+            theme = {**_unknown_theme(), "adapted": theme["adapted"]}
+        elif expected_phase != "settling":
+            theme = _table_theme(frame_rgb)
+
         badge_primary: Optional[int] = None
         badge_source: Optional[str] = None
         if screen in ("lobby", "tier_list", "mode_select") and not wrong_sub_name and not ocr_dialog_msg:
@@ -2490,6 +3526,9 @@ class WindowVisionRecognizer:
                 "modal_detected": bool(modal_bbox is not None),
                 "dialog_text": dialog_text_joined if (ocr_dialog_msg or modal_bbox is not None or screen == "dialog") else None,
                 "in_ranked_drawer": in_ranked_drawer,
+                "score_animation": animation,
+                "table_theme": theme,
+                "mode_card_layout": mode_card_layout,
                 "tier_tpl_hits": tier_tpl_hits,
                 "ocr_tiers": sorted(ocr_tiers.keys()),
                 "header_text": (header_text + " | " + drawer_header_text)[:50],
@@ -2498,7 +3537,9 @@ class WindowVisionRecognizer:
                 "detected_badge_primary": badge_primary,
                 "detected_badge_source": badge_source,
                 "has_settlement_again": bool("settlement_again" in targets),
+                "queue_label_visible": ocr_matching_ln is not None or ocr_bottom_left_queue_ln is not None,
                 "bottom_left_queue": bl_queue_detected,
+                "reservation_panel": reservation_panel,
                 "bottom_left_timer_text": bl_timer_str,
                 "bottom_left_timer_sec": bl_timer_sec,
                 "bottom_left_timer_sig": bl_timer_sig,

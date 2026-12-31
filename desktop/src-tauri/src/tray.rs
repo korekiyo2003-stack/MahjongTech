@@ -1,20 +1,19 @@
 //! 系统托盘（右下角状态栏）与悬浮窗（HUD）启停控制。
 //! 修复 P0-01/P0-02/P0-04/P1-05/P1-07/P1-09/P2-02：
-//! - 统一使用麻将科技自有 Python 3.12 沙盒与解包后的 consumer-runtime（零 D 盘硬编码）。
+//! - 使用检测通过的本机 Python 3.12 或独立沙盒与解包后的 consumer-runtime。
 //! - 无独立 Electron 壳时自动使用内置 Tauri WebView2 置顶悬浮窗加载 /hud/，单文件也能完整打开悬浮窗。
 //! - 严格核对 /api/health 产品身份（service == "riichi-consumer-app"），端口被其他软件占用时自动换端口、不杀外部进程。
 //! - 仅记录并回收本程序拉起的子进程句柄，统一所有退出入口。
-use super::{cert, chain, hud_window, login, os, runtime, settings};
+use super::{cert, chain, hud_boot, hud_window, login, os, runtime, settings};
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddrV4, TcpStream},
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
         Mutex,
     },
     thread,
@@ -27,10 +26,8 @@ use tauri::{
     AppHandle, Emitter, Manager, Wry,
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HUD_IMAGE: &str = "RiichiHudOverlay.exe";
 const HUD_TITLE_MATCH: &str = "实时对局助手";
-const HUD_SERVICE_ID: &str = "riichi-consumer-app";
 const TRAY_SIZES: &[u32] = &[16, 20, 24, 28, 32, 40, 48];
 
 macro_rules! tray_pngs {
@@ -80,17 +77,7 @@ extern "system" {
     fn AllowSetForegroundWindow(pid: u32) -> i32;
 }
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-    fn CloseHandle(handle: isize) -> i32;
-    fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
-}
-
 const SM_CXSMICON: i32 = 49;
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-const STILL_ACTIVE: u32 = 259;
-
 struct TrayItems {
     relay_line: MenuItem<Wry>,
     game_line: MenuItem<Wry>,
@@ -101,13 +88,16 @@ struct TrayItems {
 
 static TRAY: Mutex<Option<TrayItems>> = Mutex::new(None);
 static TRAY_LEVEL: Mutex<String> = Mutex::new(String::new());
-static HUD_PID: Mutex<Option<u32>> = Mutex::new(None);
-static HUD_PORT: AtomicU16 = AtomicU16::new(8780);
+static HUD_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+static HUD_PORT: AtomicU16 = AtomicU16::new(0);
 static BACKEND_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 pub fn hud_port() -> u16 {
-    HUD_PORT.load(Ordering::Relaxed)
+    match HUD_PORT.load(Ordering::Acquire) {
+        0 => crate::ports::hud(),
+        port => port,
+    }
 }
 
 #[cfg(test)]
@@ -123,26 +113,21 @@ fn hud_url() -> String {
     format!("http://127.0.0.1:{}/hud/", hud_port())
 }
 
-fn hidden_cmd(exe: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut c = Command::new(exe);
-    c.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null());
-    c
+pub fn hud_session() -> os::Res<&'static str> {
+    static ID: std::sync::OnceLock<os::Res<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(os::token).as_deref().map_err(Clone::clone)
 }
 
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h == 0 {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE;
-        CloseHandle(h);
-        ok
-    }
+static VERIFIED_PORT: AtomicU16 = AtomicU16::new(0);
+static VERIFIED_PID: AtomicU32 = AtomicU32::new(0);
+
+pub fn publish_owned_hud() {
+    chain::publish_hud_port(VERIFIED_PORT.load(Ordering::Acquire));
+}
+
+fn owned_health(health: &Value) -> bool {
+    let mut slot = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    slot.as_mut().is_some_and(|c| health["pid"] == c.id() && matches!(c.try_wait(), Ok(None)))
 }
 
 fn tray_px() -> u32 {
@@ -220,16 +205,9 @@ pub fn find_consumer_runtime_dir() -> Option<PathBuf> {
     cands.into_iter().find(|d| d.join("backend").join("server.py").is_file())
 }
 
-/// 查找悬浮窗后端使用的 Python：优先使用麻将科技自有 Python 3.12 沙盒，其次是环境变量或局部虚拟环境。
+/// Only use an interpreter that passed the shared runtime probe.
 pub fn find_backend_python() -> Option<PathBuf> {
-    let mut cands = vec![runtime::python_exe()];
-    if let Some(env_py) = std::env::var_os("MAHJONGTECH_PYTHON") {
-        cands.push(PathBuf::from(env_py));
-    }
-    if let Some(rt_dir) = find_consumer_runtime_dir() {
-        cands.push(rt_dir.join(".venv").join("Scripts").join("python.exe"));
-    }
-    cands.into_iter().find(|p| p.is_file())
+    runtime::components_ready().then(runtime::python_exe)
 }
 
 struct HudEnumState {
@@ -277,32 +255,15 @@ unsafe extern "system" fn enum_hud_cb(hwnd: isize, lparam: isize) -> i32 {
 }
 
 pub fn hud_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
-    let out = hidden_cmd("tasklist")
-        .args(["/FI", &format!("IMAGENAME eq {HUD_IMAGE}"), "/FO", "CSV", "/NH"])
-        .output();
-    if let Ok(o) = out {
-        let text = String::from_utf8_lossy(&o.stdout);
-        let want = format!("\"{}\"", HUD_IMAGE.to_lowercase());
-        for line in text.lines() {
-            let mut cols = line.split(',');
-            if cols.next().map(|c| c.trim().to_lowercase()) == Some(want.clone()) {
-                if let Some(pid) = cols.next().and_then(|p| p.trim().trim_matches('"').parse::<u32>().ok()) {
-                    if pid_alive(pid) && !pids.contains(&pid) {
-                        pids.push(pid);
-                    }
-                }
-            }
+    let mut tracked = HUD_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(child) = tracked.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return vec![child.id()],
+            Ok(Some(_)) => *tracked = None,
+            Err(_) => {}
         }
     }
-    if let Ok(g) = HUD_PID.lock() {
-        if let Some(tracked) = *g {
-            if pid_alive(tracked) && !pids.contains(&tracked) {
-                pids.push(tracked);
-            }
-        }
-    }
-    pids
+    Vec::new()
 }
 
 fn inspect_hud_windows(pids: &[u32], bring_to_front: bool) -> (usize, usize) {
@@ -343,9 +304,12 @@ fn spawn_hud_process(reload: bool) -> Result<std::process::Child, String> {
 /// 核对指定端口上的健康接口是否真正属于本产品（避免其他程序占了 8780 被误判绿灯，修复 P1-07）。
 pub fn probe_backend_health(port: u16) -> Option<Value> {
     let v = local_http_json_on(port, "GET", "/api/health", None).ok()?;
-    let ok = v.get("status").and_then(Value::as_str) == Some("ok");
-    let svc = v.get("service").and_then(Value::as_str) == Some(HUD_SERVICE_ID);
-    (ok && svc).then_some(v)
+    let profile = if cfg!(test) && std::env::var_os("MAHJONGTECH_HUD_TEST_PORT").is_some() {
+        "test"
+    } else {
+        "default"
+    };
+    hud_boot::identity(&v, port, profile).then_some(v)
 }
 
 fn native_hud_open(app: Option<&AppHandle>) -> bool {
@@ -356,9 +320,11 @@ pub fn hud_state_with_app(app: Option<&AppHandle>) -> Value {
     let pids = hud_pids();
     let port = hud_port();
     let health = probe_backend_health(port);
-    let backend_running = health.is_some();
-    let port_conflict = !backend_running && port_listening(port);
-    let mortal_running = port_listening(8790);
+    let port_matches = health.as_ref().is_some_and(|h| h["relay_port"] == settings::get().port);
+    let backend_running = port_matches && health.as_ref().is_some_and(hud_boot::ready);
+    let port_conflict = health.is_none() && port_listening(port);
+    let mortal_running = health.as_ref().and_then(|h| h.get("mortal_konten_online"))
+        .and_then(Value::as_bool).unwrap_or(false);
     let native_open = native_hud_open(app);
     let running = !pids.is_empty() || native_open;
     let owner = if port_conflict {
@@ -372,7 +338,10 @@ pub fn hud_state_with_app(app: Option<&AppHandle>) -> Value {
         "pids": pids,
         "backend_port": port,
         "backend_running": backend_running,
+        "execution_mode": health.as_ref().and_then(|h| h.get("execution_mode")),
+        "estop": health.as_ref().and_then(|h| h.get("estop")),
         "backend_health": health,
+        "relay_port_matches": port_matches,
         "port_conflict": port_conflict,
         "port_owner": owner,
         "mortal_running": mortal_running,
@@ -380,7 +349,7 @@ pub fn hud_state_with_app(app: Option<&AppHandle>) -> Value {
 }
 
 static BACKEND_BOOT_LOCK: Mutex<()> = Mutex::new(());
-static BACKEND_OWNED: AtomicBool = AtomicBool::new(false);
+static STOP_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn port_listening(port: u16) -> bool {
     let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
@@ -389,47 +358,57 @@ fn port_listening(port: u16) -> bool {
 
 /// 同步当前实际使用的皮肤中继端口给悬浮窗后端，修复 P1-07（绝不强制切换真实点击模式，修复 P0-03）。
 pub fn sync_relay_port_to_backend() {
+    let _guard = BACKEND_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let port = hud_port();
-    let relay_port = settings::get().port;
-    let _ = local_http_json_on(
-        port,
-        "POST",
-        "/api/majsoul/connect",
-        Some(&json!({ "host": "127.0.0.1", "port": relay_port })),
-    );
+    let Some(health) = probe_backend_health(port).filter(owned_health) else { return };
+    if let Err(reason) = sync_checked(port, &health) {
+        runtime::log("chain.log", &format!("HUD :{port} 中继端口同步失败：{reason}"));
+    }
 }
 
-/// 确保本地悬浮窗后端就绪，完全基于麻将科技自有 Python 3.12 沙盒与 consumer-runtime，不依赖开发端和 D 盘路径。
+fn sync_checked(port: u16, health: &Value) -> Result<(), String> {
+    let relay = settings::get().port;
+    hud_boot::sync_existing(health, relay, || {
+        local_http_json_on(port, "POST", "/api/majsoul/connect",
+            Some(&json!({ "host": "127.0.0.1", "port": relay })))?;
+        probe_backend_health(port).ok_or_else(|| "同步后无法确认悬浮窗服务".into())
+    })
+}
+
+/// 确保本地悬浮窗后端就绪，使用通过探测的解释器和本次解包的脚本。
 pub fn ensure_hud_backend() -> Result<bool, String> {
     if is_exiting() {
         return Err("程序正在退出".into());
     }
-    let cur_port = hud_port();
-    if probe_backend_health(cur_port).is_some() {
-        sync_relay_port_to_backend();
-        return Ok(false);
-    }
+    let generation = STOP_GENERATION.load(Ordering::SeqCst);
     let _guard = BACKEND_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if is_exiting() {
-        return Err("程序正在退出".into());
+    let cancelled = || is_exiting() || generation != STOP_GENERATION.load(Ordering::SeqCst);
+    if cancelled() {
+        return Err("已取消启动悬浮窗".into());
     }
     let cur_port = hud_port();
-    if probe_backend_health(cur_port).is_some() {
-        sync_relay_port_to_backend();
+    if let Some(health) = probe_backend_health(cur_port).filter(owned_health) {
+        sync_checked(cur_port, &health)?;
+        if cancelled() {
+            return Err("已取消启动悬浮窗".into());
+        }
         return Ok(false);
     }
-
-    // 自动自愈：若 Python 沙盒、悬浮窗依赖或脚本尚未装齐，直接自动下载部署缺失环境后再启动，绝不只甩报错
-    if !runtime::python_exe().is_file() || !runtime::ready() || find_consumer_runtime_dir().is_none() {
-        runtime::log("chain.log", "ensure_hud_backend | 检测到运行环境未齐，正在自动下载并部署缺失组件");
-        if let Err(e) = runtime::install_target(None, false) {
-            return Err(format!("自动部署悬浮窗所需环境失败：{e}。请前往「环境管理中心」点击「一键维修异常环境」。"));
+    {
+        let mut slot = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = slot.as_mut() {
+            match previous.try_wait() {
+                Ok(Some(_)) => *slot = None,
+                Ok(None) => return Err("原悬浮窗后端仍在运行但未通过健康检查，已保留原进程".into()),
+                Err(e) => return Err(format!("无法确认原悬浮窗进程状态：{e}")),
+            }
         }
     }
-    if login::key().is_some() {
-        let _ = runtime::unpack();
-    }
 
+    if !runtime::components_ready() {
+        return Err(chain::missing_components());
+    }
+    runtime::unpack()?;
     let py = find_backend_python().ok_or_else(|| {
         "悬浮窗所需的 Python 3.12 运行环境部署失败。请前往「环境管理中心」点击「一键维修异常环境」。".to_string()
     })?;
@@ -438,18 +417,10 @@ pub fn ensure_hud_backend() -> Result<bool, String> {
     })?;
 
     // 如果当前端口被其他程序占用，自动选择一个空闲端口，绝不强制结束外部程序（P0-04 & P1-07）
-    let mut target_port = cur_port;
-    if port_listening(target_port) && probe_backend_health(target_port).is_none() {
-        if let Some(free) = (8780u16..=8810u16).find(|p| !port_listening(*p)) {
-            runtime::log(
-                "chain.log",
-                &format!("ensure_hud_backend | 端口 {target_port} 被其他程序占用，自动改用 {free}"),
-            );
-            target_port = free;
-            HUD_PORT.store(free, Ordering::Relaxed);
-        } else {
-            return Err(format!("端口 {target_port} 及附近端口均被占用，请释放端口后重试"));
-        }
+    let relay_port = settings::get().port;
+    let target_port = hud_boot::choose_port(cur_port, relay_port, os::port_free)?;
+    if cancelled() {
+        return Err("已取消启动悬浮窗".into());
     }
 
     let logs_dir = runtime::logs();
@@ -468,32 +439,33 @@ pub fn ensure_hud_backend() -> Result<bool, String> {
         .unwrap_or_else(|_| Stdio::null());
 
     // 嵌入式 Python 会忽略 PYTHONPATH，用启动片段显式把 consumer-runtime 和 vendor 加入 sys.path
-    let vendor_dir = consumer_dir.join("vendor");
     let dist_hud = consumer_dir.join("dist-hud");
-    let boot = format!(
-        "import sys, uvicorn; sys.path.insert(0, r'{}'); sys.path.insert(0, r'{}'); uvicorn.run('backend.server:app', host='127.0.0.1', port={}, log_level='warning')",
-        vendor_dir.display(),
-        consumer_dir.display(),
-        target_port
-    );
-
     runtime::log(
         "chain.log",
         &format!("ensure_hud_backend | 启动自有悬浮窗后端 :{target_port} ({})", py.display()),
     );
-    let child = hidden_cmd(&py)
+    let child = runtime::python_command()
         .current_dir(&consumer_dir)
-        .args(["-c", &boot])
+        .args(["-I", "-B", "-X", "utf8", "-c", hud_boot::SCRIPT])
+        .stdin(Stdio::piped())
+        .env("MT_HUD_CONTROL", "stdin")
+        .env("MT_HUD_SESSION", hud_session()?)
+        .env("RIICHI_PROFILE", "default")
         .env_remove("PYTHONPATH")
         .env_remove("PYTHONHOME")
+        .env_remove("MAHJONGTECH_QUEUE_CHECK_ONLY")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("RIICHI_PORT", target_port.to_string())
+        .env("RIICHI_PROXY_PORT", relay_port.to_string())
         .env("RIICHI_AUTO_HUD", "0")
         .env("MAHJONGTECH_HOME", os::home())
         .env("MAHJONGTECH_VERSION", env!("CARGO_PKG_VERSION"))
         .env("HUD_PANEL_DIST", &dist_hud)
         .env("REPLAYS_DIR", os::home().join("replays"))
+        .env("MODELS_DIR", crate::feed::models_dir())
+        .env("RIICHI_MODELS", crate::feed::models_dir())
+        .env("STUDY_DATA", os::home().join("study"))
         .stdout(out_log)
         .stderr(err_log)
         .spawn()
@@ -504,25 +476,24 @@ pub fn ensure_hud_backend() -> Result<bool, String> {
     let child_pid = child.id();
     {
         let mut g = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut prev) = g.take() {
-            let _ = prev.kill();
-            let _ = prev.wait();
-        }
+        // A previous backend may have exited without a normal close.
+        VERIFIED_PORT.store(0, Ordering::Release);
+        VERIFIED_PID.store(0, Ordering::Release);
         *g = Some(child);
     }
-    BACKEND_OWNED.store(true, Ordering::Relaxed);
 
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(24) {
-        if is_exiting() {
-            stop_owned_hud_backend();
-            return Err("程序正在退出".into());
+    // First imports of the native Python packages can take over 30s on a busy machine.
+    const START_TIMEOUT_SECS: u64 = 60;
+    while t0.elapsed() < Duration::from_secs(START_TIMEOUT_SECS) {
+        if cancelled() {
+            stop_child(Some(child_pid));
+            return Err("已取消启动悬浮窗".into());
         }
         if let Ok(mut g) = BACKEND_CHILD.lock() {
             if let Some(c) = g.as_mut() {
                 if let Ok(Some(code)) = c.try_wait() {
                     *g = None;
-                    BACKEND_OWNED.store(false, Ordering::Relaxed);
                     let tail = fs::read_to_string(logs_dir.join("hud-backend.err.log"))
                         .ok()
                         .and_then(|s| s.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string))
@@ -531,27 +502,67 @@ pub fn ensure_hud_backend() -> Result<bool, String> {
                 }
             }
         }
-        if probe_backend_health(target_port).is_some() {
+        if let Some(health) = probe_backend_health(target_port) {
+            if let Err(reason) = hud_boot::confirmed(&health, child_pid, relay_port) {
+                stop_child(Some(child_pid));
+                return Err(reason);
+            }
+            {
+                let slot = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+                if cancelled() || slot.as_ref().map(Child::id) != Some(child_pid) {
+                    drop(slot);
+                    stop_child(Some(child_pid));
+                    return Err("启动已取消，未切换悬浮窗地址".into());
+                }
+                HUD_PORT.store(target_port, Ordering::Release);
+                VERIFIED_PID.store(child_pid, Ordering::Release);
+                VERIFIED_PORT.store(target_port, Ordering::Release);
+                publish_owned_hud();
+            }
             runtime::log(
                 "chain.log",
                 &format!("ensure_hud_backend | 悬浮窗后端 :{target_port} (pid {child_pid}) 就绪，用时 {} ms", t0.elapsed().as_millis()),
             );
-            sync_relay_port_to_backend();
             return Ok(true);
         }
         thread::sleep(Duration::from_millis(300));
     }
-    stop_owned_hud_backend();
-    Err("悬浮窗后端启动超时（24 秒未响应）。请前往「环境管理中心」检查悬浮窗组件或查看诊断日志。".to_string())
+    stop_child(Some(child_pid));
+    Err(format!("悬浮窗后端启动超时（{START_TIMEOUT_SECS} 秒未响应）。请前往「环境管理中心」检查悬浮窗组件或查看诊断日志。"))
 }
 
 pub fn stop_owned_hud_backend() {
-    BACKEND_OWNED.store(false, Ordering::Relaxed);
-    if let Ok(mut g) = BACKEND_CHILD.lock() {
+    STOP_GENERATION.fetch_add(1, Ordering::SeqCst);
+    stop_child(None);
+}
+
+// The pipe belongs to the verified child, even if another process reuses its TCP port.
+// One byte fits in the empty pipe and cannot queue behind network requests.
+const HUD_STOP_GRACE_MS: u32 = 180;
+
+fn request_hud_stop(pid: u32, verified_pid: u32, verified_port: u16, input: Option<impl Write>) -> bool {
+    pid != 0 && pid == verified_pid && verified_port != 0
+        && input.is_some_and(|mut pipe| pipe.write_all(b"!").is_ok())
+}
+
+fn stop_child(expected: Option<u32>) {
+    {
+        let mut g = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some() && g.as_ref().map(Child::id) != expected {
+            return;
+        }
+        let port = VERIFIED_PORT.swap(0, Ordering::AcqRel);
+        let verified_pid = VERIFIED_PID.swap(0, Ordering::AcqRel);
+        publish_owned_hud();
         if let Some(mut c) = g.take() {
             let pid = c.id();
+            if matches!(c.try_wait(), Ok(None)) && request_hud_stop(pid, verified_pid, port, c.stdin.take()) {
+                os::wait_exit(pid, HUD_STOP_GRACE_MS);
+            }
             runtime::log("chain.log", &format!("stop_owned_hud_backend | 停止自有悬浮窗后端 pid {pid}"));
-            let _ = c.kill();
+            if !matches!(c.try_wait(), Ok(Some(_))) {
+                let _ = c.kill();
+            }
             let _ = c.wait();
         }
     }
@@ -562,7 +573,13 @@ pub fn open_hud(app: &AppHandle, reload_existing: bool) -> Result<Value, String>
     if is_exiting() {
         return Err("程序正在退出".into());
     }
+    let generation = STOP_GENERATION.load(Ordering::SeqCst);
+    if !login::active() { return Err("请先登录".into()); }
     ensure_hud_backend()?;
+    if generation != STOP_GENERATION.load(Ordering::SeqCst) || !login::active() {
+        stop_owned_hud_backend();
+        return Err("已取消启动悬浮窗".into());
+    }
 
     // 优先复用或打开独立外置悬浮窗（仅当本机实际存在 RiichiHudOverlay.exe）
     if hud_exe().is_some() {
@@ -607,19 +624,14 @@ pub fn open_hud(app: &AppHandle, reload_existing: bool) -> Result<Value, String>
                     }));
                 }
             }
-            close_hud(app);
+            close_windows(app);
             thread::sleep(Duration::from_millis(250));
         }
 
-        if let Ok(mut child) = spawn_hud_process(false) {
+        if let Ok(child) = spawn_hud_process(false) {
             let pid = child.id();
             os::tie(&child);
-            if let Ok(mut g) = HUD_PID.lock() {
-                *g = Some(pid);
-            }
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
+            *HUD_CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
             let mut visible = 0usize;
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_millis(5000) {
@@ -651,17 +663,18 @@ pub fn open_hud(app: &AppHandle, reload_existing: bool) -> Result<Value, String>
 }
 
 pub fn close_hud(app: &AppHandle) -> bool {
+    stop_owned_hud_backend();
+    close_windows(app)
+}
+
+fn close_windows(app: &AppHandle) -> bool {
     let mut was_running = hud_window::close_all(app);
-    // 仅关闭本程序启动记录的悬浮窗进程（P0-04 & P1-09）
-    if let Ok(mut g) = HUD_PID.lock() {
-        if let Some(pid) = g.take() {
-            if pid_alive(pid) {
-                was_running = true;
-                let _ = hidden_cmd("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .output();
-            }
+    if let Some(mut child) = HUD_CHILD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if matches!(child.try_wait(), Ok(None)) {
+            was_running = true;
+            let _ = child.kill();
         }
+        let _ = child.wait();
     }
     let _ = app.emit("hud-state", hud_state_with_app(Some(app)));
     refresh(app);
@@ -673,7 +686,6 @@ pub fn quit_all(app: &AppHandle) {
     EXITING.store(true, Ordering::Relaxed);
     chain::stop();
     close_hud(app);
-    stop_owned_hud_backend();
     app.exit(0);
 }
 
@@ -750,8 +762,26 @@ fn default_hud_prefs_json() -> Value {
     })
 }
 
-fn local_http_json(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
-    local_http_json_on(hud_port(), method, path, body)
+static PREFS_LOCK: Mutex<()> = Mutex::new(());
+
+fn prefs_backend() -> Option<u16> {
+    let port = hud_port();
+    let health = probe_backend_health(port).filter(owned_health)?;
+    (health.get("profile").and_then(Value::as_str) == Some("default")).then_some(port)
+}
+
+fn disk_preferences(path: &std::path::Path) -> Result<Value, String> {
+    let mut cur = default_hud_prefs_json();
+    let raw = match fs::read_to_string(path) {
+        Ok(value) => value,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cur),
+        Err(e) => return Err(format!("读取 HUD 设置失败：{e}")),
+    };
+    let disk: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("HUD 设置格式错误，已保留原文件：{e}"))?;
+    if !disk.is_object() { return Err("HUD 设置格式错误，已保留原文件".into()); }
+    json_deep_merge(&mut cur, &disk);
+    Ok(cur)
 }
 
 fn local_http_json_on(port: u16, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -801,29 +831,30 @@ fn local_http_json_on(port: u16, method: &str, path: &str, body: Option<&Value>)
 }
 
 pub fn hud_prefs_load() -> Result<Value, String> {
-    if let Ok(v) = local_http_json("GET", "/api/hud/preferences", None) {
-        if v.get("preferences").is_some() {
-            return Ok(v);
+    let _guard = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(port) = prefs_backend() {
+        if let Ok(v) = local_http_json_on(port, "GET", "/api/hud/preferences", None) {
+            if v.get("preferences").is_some_and(Value::is_object) {
+                return Ok(v);
+            }
         }
     }
-    let mut cur = default_hud_prefs_json();
-    if let Ok(raw) = fs::read_to_string(hud_prefs_file()) {
-        if let Ok(disk_val) = serde_json::from_str::<Value>(&raw) {
-            json_deep_merge(&mut cur, &disk_val);
-        }
-    }
-    Ok(json!({ "ok": true, "source": "disk", "preferences": cur }))
+    Ok(json!({ "ok": true, "source": "disk", "preferences": disk_preferences(&hud_prefs_file())? }))
 }
 
 pub fn hud_prefs_save(patch: Value) -> Result<Value, String> {
-    // P2-02: 先持久化到统一的磁盘文件，再同步给在线后端，离线保存与在线生效 100% 一致
-    let mut cur = default_hud_prefs_json();
-    let path = hud_prefs_file();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(disk_val) = serde_json::from_str::<Value>(&raw) {
-            json_deep_merge(&mut cur, &disk_val);
+    let _guard = PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !patch.is_object() {return Err("HUD 设置必须是对象".into());}
+    if let Some(port) = prefs_backend() {
+        let online = local_http_json_on(port, "POST", "/api/hud/preferences", Some(&patch))
+            .map_err(|e| format!("HUD 设置同步失败：{e}"))?;
+        if online["ok"] != true || !online["preferences"].is_object() {
+            return Err("HUD 服务未确认保存".into());
         }
+        return Ok(online);
     }
+    let path = hud_prefs_file();
+    let mut cur = disk_preferences(&path)?;
     json_deep_merge(&mut cur, &patch);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -843,16 +874,10 @@ pub fn hud_prefs_save(patch: Value) -> Result<Value, String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(&cur).map_err(|e| e.to_string())?;
     fs::write(&tmp, format!("{text}\n")).map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&path);
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    if let Ok(online) = local_http_json("POST", "/api/hud/preferences", Some(&patch)) {
-        if online.get("preferences").is_some() {
-            return Ok(online);
-        }
-    }
+    fs::rename(&tmp, &path).map_err(|e| format!("保存 HUD 设置失败：{e}"))?;
     Ok(json!({ "ok": true, "source": "disk", "preferences": cur }))
 }
 
@@ -960,6 +985,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                     let _ = app.emit("toast", json!({"kind": "error", "text": "请先登录后再启动服务"}));
                     return;
                 }
+                if !runtime::components_ready() {
+                    show_main(app);
+                    let _ = app.emit("toast", json!({"kind":"error","text":chain::missing_components()}));
+                    return;
+                }
                 // P1-05: 托盘入口与主窗口走同一套证书说明，绝不静默跳过说明弹窗
                 let s = settings::get();
                 if !s.web && !cert::installed() {
@@ -1023,4 +1053,28 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let app2 = app.clone();
     thread::spawn(move || refresh(&app2));
     Ok(())
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn stop_only_signals_the_verified_backend_pipe() {
+        let mut pipe = Vec::new();
+        assert!(!request_hud_stop(42, 43, 19001, Some(&mut pipe)));
+        assert!(!request_hud_stop(42, 42, 0, Some(&mut pipe)));
+        assert!(!request_hud_stop(0, 0, 19001, Some(&mut pipe)));
+        assert!(!request_hud_stop(42, 42, 19001, None::<Vec<u8>>));
+        assert!(pipe.is_empty());
+        assert!(request_hud_stop(42, 42, 19001, Some(&mut pipe)));
+        assert_eq!(pipe, b"!");
+        assert!(HUD_STOP_GRACE_MS < 200);
+    }
+
+    #[test]
+    fn broken_stop_pipe_does_not_block_fallback() {
+        let mut empty = [];
+        assert!(!request_hud_stop(42, 42, 19001, Some(empty.as_mut_slice())));
+    }
 }

@@ -16,7 +16,7 @@
     "allow-environment",
     "allow-place",
     "allow-recover",
-    "allow-game",
+    "allow-game", "allow-steam-client",
     "allow-model",
     "allow-replay",
     "allow-leave",

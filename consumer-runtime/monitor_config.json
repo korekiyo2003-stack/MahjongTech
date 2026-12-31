@@ -27,6 +27,6 @@
   "epsilon": 0.05,
   "auto_next_players": "4p",
   "auto_next_round_mode": "south",
-  "auto_next_max_games": 1,
+  "auto_next_max_games": 0,
   "auto_next_settle_wait_sec": 8.0
 }

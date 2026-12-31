@@ -178,25 +178,6 @@ export function IconDoor({ className = "size-4" }: IconProps) {
   );
 }
 
-export function IconGamepad({ className = "size-4" }: IconProps) {
-  return (
-    <svg {...base} className={className}>
-      <path d="M6 11h4M8 9v4" />
-      <path d="M15 12h.01M18 10h.01" />
-      <path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 14.2A3 3 0 0 0 5 17.5c1 0 2-.6 2.4-1.5l.6-1h8l.6 1c.5.9 1.4 1.5 2.4 1.5a3 3 0 0 0 3-3.3l-.7-5.6a4 4 0 0 0-4-3.6Z" />
-    </svg>
-  );
-}
-
-export function IconKeyboard({ className = "size-4" }: IconProps) {
-  return (
-    <svg {...base} className={className}>
-      <rect x="2.5" y="6" width="19" height="12" rx="2" />
-      <path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M7.5 14h9" />
-    </svg>
-  );
-}
-
 export function IconInfo({ className = "size-4" }: IconProps) {
   return (
     <svg {...base} className={className}>

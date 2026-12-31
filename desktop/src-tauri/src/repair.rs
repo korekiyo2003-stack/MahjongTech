@@ -62,32 +62,26 @@ pub fn run(app: &AppHandle) -> Res<Value> {
         return Err("正在安装或启动，请等它结束再恢复".into());
     }
     LAST.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    one(app, "process", "残留进程", || {
-        let was = chain::relay_running();
+    one(app, "process", "本程序服务", || {
         chain::stop();
         super::tray::close_hud(app);
         super::tray::stop_owned_hud_backend();
-        let n = os::kill_inside(&runtime::folder(), None);
-        Ok(match (was, n) {
-            (_, n) if n > 0 => Fixed(format!("结束了 {n} 个本程序遗留的后台进程（未影响其他软件）")),
-            (true, _) => Good("本程序服务已安全停止，恢复完再启动".into()),
-            _ => Good("没有残留".into()),
-        })
+        Ok(Good("已停止本程序启动的服务".into()))
     });
+    runtime::rescan_python();
     one(app, "folder", "安装位置", folder);
     one(app, "settings", "设置和存档", saved);
     one(app, "network", "网络和时间", network);
     one(app, "env", "运行环境", || {
-        let was = runtime::ready();
-        let out = login::key().is_none();
-        let bad = runtime::verify();
-        chain::install(app, false, |_| ())?;
-        Ok(match (bad, was) {
-            (0, _) if out => Good("组件完整，登录后会自动放好脚本".into()),
-            (0, _) if was => Good("全部文件核对无误，启动检查通过".into()),
-            (0, _) => Fixed("补齐了缺少的组件，启动检查通过".into()),
-            (n, _) => Fixed(format!("重新装了 {n} 个损坏的组件，启动检查通过")),
-        })
+        let bad = if runtime::external_python() { 0 } else { runtime::verify() };
+        if !runtime::components_ready() {
+            return Ok(Ask(chain::missing_components()));
+        }
+        if login::active() {
+            runtime::unpack()?;
+        }
+        Ok(if bad > 0 { Fixed("已重新校验运行环境，当前组件可用".into()) }
+           else { Good("运行环境通过检测".into()) })
     });
     one(app, "cert", "本机证书", certificate);
     one(app, "port", "端口", || {
@@ -99,14 +93,20 @@ pub fn run(app: &AppHandle) -> Res<Value> {
         if login::key().is_none() {
             return Ok(Good("登录后自动校验悬浮窗脚本与页面".into()));
         }
-        let _ = runtime::unpack();
+        if !runtime::components_ready() {
+            return Ok(Ask(chain::missing_components()));
+        }
+        runtime::unpack()?;
         let dir = super::tray::find_consumer_runtime_dir();
         let has_server = dir.as_ref().is_some_and(|d| d.join("backend/server.py").is_file());
         let has_dist = dir.as_ref().is_some_and(|d| d.join("dist-hud/index.html").is_file());
         let has_vendor = dir.as_ref().is_some_and(|d| d.join("vendor/core/rules/shanten.py").is_file());
         if has_server && has_dist && has_vendor {
             let port = super::tray::hud_port();
-            if super::tray::probe_backend_health(port).is_some() {
+            if let Some(health) = super::tray::probe_backend_health(port) {
+                if !crate::hud_boot::ready(&health) {
+                    return Ok(Ask("悬浮窗后端在线，但页面校验失败，请修复悬浮窗组件".into()));
+                }
                 Ok(Good(format!("悬浮窗后端与页面完整，服务已在端口 {port} 就绪")))
             } else {
                 Ok(Good("悬浮窗后端、依赖与页面完整，启动时会自动拉起".into()))
@@ -124,66 +124,57 @@ pub fn run(app: &AppHandle) -> Res<Value> {
 
 fn folder() -> Res<End> {
     let home = os::home();
-    let probe = home.join("写入测试.tmp");
-    let test = || fs::create_dir_all(&home).and_then(|_| fs::write(&probe, b"ok")).and_then(|_| fs::remove_file(&probe));
-    let mut eased = false;
-    if test().is_err() {
-        // 权限被改坏了（换系统、从别的电脑拷来、安全软件）：只把我们自己的文件夹恢复成默认权限
-        let _ = os::hidden(&os::system32("icacls.exe")).arg(&home).args(["/reset", "/T", "/C", "/Q"]).output();
-        test().map_err(|e| format!("{} 写不进去（{e}）。请把这个文件夹加入安全软件的信任区，或在「安装位置」换一个文件夹", home.display()))?;
-        eased = true;
-    }
-    // 设置文件被标成只读时保存不了
-    for f in fs::read_dir(&home).into_iter().flatten().flatten() {
-        if let Ok(m) = f.metadata().map(|m| (m.is_file(), m.permissions())).map(|(is, p)| (is && p.readonly(), p)) {
-            if let (true, mut p) = m {
-                #[allow(clippy::permissions_set_readonly_false)]
-                p.set_readonly(false);
-                eased |= fs::set_permissions(f.path(), p).is_ok();
-            }
-        }
-    }
     if let Some(p) = os::lost() {
         return Ok(Ask(format!("找不到原来的安装位置 {p}。如果在移动硬盘上，插好后重新打开软件；不用了就点「改回默认位置」")));
     }
-    let free = os::free_space(&home).unwrap_or(u64::MAX);
-    if free < 500 << 20 {
-        return Ok(Ask(format!("这个盘只剩 {} MB，建议清理磁盘或换一个盘", free >> 20)));
-    }
-    if eased {
-        return Ok(Fixed("恢复了文件夹的写入权限".into()));
+    super::place::ensure_plain_dir(&home)?;
+    let probe = home.join(format!(".mt-write-{}", os::token()?));
+    fs::create_dir_all(&home).and_then(|_| fs::File::create_new(&probe))
+        .and_then(|file| { drop(file); fs::remove_file(&probe) })
+        .map_err(|e| format!("{} 写不进去（{e}），请检查权限或更换安装位置", home.display()))?;
+    let free = os::free_space(&home).ok_or("无法读取安装位置的可用空间")?;
+    let need = runtime::install_space(runtime::missing_bytes());
+    if free < need {
+        return Ok(Ask(format!("只剩 {} MiB，安装至少需要 {} MiB。请清理磁盘或换一个盘", free >> 20, need.div_ceil(1 << 20))));
     }
     Ok(Good(format!("可以读写，还剩 {:.1} GB", free as f64 / 1e9)))
 }
 
-fn put_aside(path: &Path) -> bool {
-    let bad = path.with_extension(format!("坏的-{}", os::now_ms()));
-    fs::rename(path, bad).is_ok()
+fn put_aside(path: &Path) -> Res<()> {
+    let bad = path.with_extension(format!("坏的-{}-{}", os::now_ms(), os::token()?));
+    runtime::publish_new(path, &bad).map_err(|e| format!("{} 备份失败，已保留原件（{e}）", path.display()))
 }
 fn saved() -> Res<End> {
     let home = os::home();
     let mut fixed = Vec::new();
-    let mut check = |path: std::path::PathBuf, what: &str| {
-        if let Ok(raw) = fs::read(&path) {
-            if serde_json::from_slice::<Value>(&raw).map_or(true, |v| !v.is_object()) && put_aside(&path) {
-                fixed.push(what.to_string());
-            }
+    let mut check = |path: std::path::PathBuf, what: &str| -> Res<()> {
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
         }
+        super::place::ensure_plain_dir(path.parent().ok_or("无效的配置路径")?)?;
+        let raw = fs::read(&path).map_err(|e| format!("无法读取 {}（{e}）", path.display()))?;
+        let invalid = !serde_json::from_slice::<Value>(&raw).is_ok_and(|v| v.is_object())
+            || (path == home.join("settings.json") && serde_json::from_slice::<settings::Settings>(&raw).is_err());
+        if invalid {
+            put_aside(&path)?;
+            fixed.push(what.to_string());
+        }
+        Ok(())
     };
-    check(home.join("settings.json"), "软件设置");
-    check(home.join("login.json"), "登录记录");
-    check(home.join("cache").join("board.json"), "新闻缓存");
+    check(home.join("settings.json"), "软件设置")?;
+    check(home.join("login.json"), "登录记录")?;
+    check(home.join("cache").join("board.json"), "新闻缓存")?;
     let relay = runtime::relay_data();
-    check(relay.join("majsoul_tables.json"), "皮肤数据");
+    check(relay.join("majsoul_tables.json"), "皮肤数据")?;
     for f in fs::read_dir(relay.join("account")).into_iter().flatten().flatten() {
         if f.path().extension().is_some_and(|e| e == "json") {
-            check(f.path(), "皮肤存档");
+            check(f.path(), "皮肤存档")?;
         }
     }
     // 重新写一遍：补上缺的设置，皮肤开关也一起写给中继
     settings::reload();
-    settings::patch(json!({})).or_else(|_| settings::reset())?;
-    let _ = fs::remove_dir_all(home.join("download"));
+    settings::patch(json!({}))?;
+    runtime::clear_downloads();
     Ok(if fixed.is_empty() { Good("都能正常读取".into()) } else { Fixed(format!("{} 读不出来，已改用备份或默认值，坏文件改名留着", fixed.join("、"))) })
 }
 
@@ -213,6 +204,9 @@ fn certificate() -> Res<End> {
     if login::key().is_none() && !cert::made() {
         return Ok(Good("登录后会自动生成".into()));
     }
+    if !runtime::components_ready() && !cert::healthy() {
+        return Ok(Ask("需要先准备运行环境，再生成本机证书".into()));
+    }
     let remade = match cert::healthy() {
         true => false,
         false => {
@@ -230,10 +224,11 @@ fn certificate() -> Res<End> {
 
 fn play() -> Res<End> {
     let s = settings::get();
-    let closed = game::close_old_web(&format!("{} {}", s.port, cert::pin().unwrap_or_default()))?;
+    if !s.launch_game {
+        return Ok(Good("已关闭自动启动游戏".into()));
+    }
     if s.web {
         return match game::browser() {
-            Some(_) if closed => Ok(Fixed("关掉了用旧端口的网页版窗口，重新启动就会打开新的".into())),
             Some(p) => Ok(Good(format!("网页版，用 {} 打开", if p.to_lowercase().contains("edge") { "Edge" } else { "Chrome" }))),
             None => Ok(Ask("没有找到 Edge 或 Chrome，请先装一个".into())),
         };

@@ -9,11 +9,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    process::Child,
+    io::{BufRead, BufReader, Write},
+    process::{Child, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}},
+        Condvar, Mutex, MutexGuard,
     },
     thread,
     time::{Duration, Instant},
@@ -30,6 +30,7 @@ struct Step {
 }
 #[derive(Clone, Serialize, Default)]
 pub struct Chain {
+    run_id: u64,
     op: &'static str,
     step: Option<&'static str>,
     running: bool,
@@ -44,6 +45,29 @@ pub struct Chain {
     hud_error: Option<String>,
 }
 static CHAIN: Mutex<Option<Chain>> = Mutex::new(None);
+static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+static CANCELLED: AtomicU64 = AtomicU64::new(0);
+static FINISHED: Condvar = Condvar::new();
+
+pub fn cancel_start() {
+    CANCELLED.fetch_max(NEXT_RUN.load(SeqCst), SeqCst);
+}
+
+fn cancelled(id: u64) -> bool {
+    id <= CANCELLED.load(SeqCst) || super::tray::is_exiting()
+}
+
+pub fn wait_for_run(id: u64, timeout: Duration) -> Res<()> {
+    let (state, _) = FINISHED.wait_timeout_while(hold(&CHAIN), timeout, |state| {
+        state.as_ref().is_some_and(|c| c.run_id == id && c.running)
+    }).unwrap_or_else(|e| e.into_inner());
+    let result = state.as_ref().filter(|c| c.run_id == id).ok_or("启动任务已被替换")?;
+    if result.running { return Err("等待启动超时，请检查服务状态".into()); }
+    if result.ok != Some(true) || cancelled(id) {
+        return Err(result.error.clone().unwrap_or_else(|| "启动已取消".into()));
+    }
+    Ok(())
+}
 
 struct Relay {
     child: Child,
@@ -75,6 +99,10 @@ fn change_step(app: &AppHandle, id: &str, f: impl Fn(&mut Step)) {
 
 /// op：up 全部启动；down 全部停止；start / stop 单独一环。
 pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
+    run_tracked(app, op, only).map(|_| ())
+}
+
+pub fn run_tracked(app: AppHandle, op: &str, only: Option<&str>) -> Res<u64> {
     const ALL: [&str; 5] = ["env", "cert", "port", "relay", "game"];
     let step = match only {
         Some(s) => Some(*ALL.iter().find(|x| **x == s).ok_or("没有这一环")?),
@@ -89,17 +117,27 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
         ("stop", Some("relay")) => ("stop", vec!["relay"]),
         _ => return Err("不支持这个操作".into()),
     };
+    let run_id;
     {
         let mut c = hold(&CHAIN);
         if c.as_ref().is_some_and(|c| c.running) {
             return Err("上一个操作还没结束".into());
         }
         let steps = ids.iter().map(|id| Step { id, state: "pending", detail: String::new(), ms: None }).collect();
-        *c = Some(Chain { op, step, running: true, started_ms: os::now_ms(), steps, ..Chain::default() });
+        run_id = NEXT_RUN.fetch_add(1, SeqCst) + 1;
+        *c = Some(Chain { run_id, op, step, running: true, started_ms: os::now_ms(), steps, ..Chain::default() });
     }
     thread::spawn(move || {
         let mut failed = None;
         for id in ids {
+            if cancelled(run_id) && failed.is_none() {
+                failed = Some(id);
+                change_step(&app, id, |s| {
+                    s.state = "failed";
+                    s.detail = "启动已取消".into();
+                });
+                continue;
+            }
             if failed.is_some() {
                 change_step(&app, id, |s| s.state = "skipped");
                 continue;
@@ -111,7 +149,6 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
                     stop();
                     if op == "down" {
                         super::tray::close_hud(&app);
-                        super::tray::stop_owned_hud_backend();
                     }
                     Ok("已停止".to_string())
                 }
@@ -127,7 +164,7 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
                     }
                 }
                 (_, "port") => port(),
-                (_, "relay") => relay(&app),
+                (_, "relay") => relay(&app, run_id),
                 _ => play(),
             };
             let ms = t.elapsed().as_millis() as u64;
@@ -146,12 +183,13 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
         let mut hud_status: Option<String> = None;
         let mut hud_error: Option<String> = None;
         let mut partial = false;
-        if op == "up" && failed.is_none() && !super::tray::is_exiting() {
+        if op == "up" && failed.is_none() && !cancelled(run_id) {
             let auto_open = super::tray::hud_prefs_load()
                 .ok()
                 .and_then(|v| v.pointer("/preferences/launch/auto_open_with_services").and_then(|b| b.as_bool()))
                 .unwrap_or(true);
             if !auto_open {
+                thread::spawn(super::tray::sync_relay_port_to_backend);
                 hud_status = Some("skipped".into());
             } else {
                 match super::tray::open_hud(&app, false) {
@@ -185,18 +223,19 @@ pub fn run(app: AppHandle, op: &str, only: Option<&str>) -> Res<()> {
         change(&app, |c| {
             c.running = false;
             c.finished_ms = Some(os::now_ms());
-            c.ok = Some(failed.is_none() && !partial);
+            c.ok = Some(failed.is_none() && !partial && !cancelled(run_id));
             c.partial = partial;
             c.failed = failed;
             c.error = err_summary;
             c.hud_status = hud_status;
             c.hud_error = hud_error;
         });
+        FINISHED.notify_all();
         let _ = app.emit("status", status());
         let _ = app.emit("hud-state", super::tray::hud_state_with_app(Some(&app)));
         super::tray::refresh(&app);
     });
-    Ok(())
+    Ok(run_id)
 }
 
 /// 装运行环境，同时不停把进度发给界面。
@@ -218,33 +257,39 @@ pub fn install(app: &AppHandle, all: bool, tell: impl Fn(&Value) + Sync) -> Res<
     let _ = app.emit("runtime", runtime::state());
     r
 }
-fn env(app: &AppHandle) -> Res<String> {
-    runtime::unpack()?;
-    if runtime::ready() {
-        return Ok("完整".into());
+pub fn missing_components() -> String {
+    let state = runtime::state();
+    if let Some(message) = state["python_diagnosis"]["message"].as_str() {
+        return format!("{message}请到「环境管理中心」查看明细并重新检测。");
     }
-    install(app, false, |s| {
-        let now = s["parts"].as_array().into_iter().flatten().find(|p| p["state"] == "working").and_then(|p| p["detail"].as_str()).unwrap_or("准备中").to_string();
-        let mb = |k: &str| s[k].as_f64().unwrap_or(0.0) / 1048576.0;
-        change_step(app, "env", |st| if st.state == "running" { st.detail = format!("{now}（{:.0} / {:.0} MB）", mb("done"), mb("total")) });
-    })?;
-    Ok("已自动安装".into())
+    let names: Vec<_> = state["parts"].as_array().into_iter().flatten()
+        .filter(|p| p["state"] != "ok" && p["id"] != "scripts")
+        .filter_map(|p| p["name"].as_str()).collect();
+    format!("缺少兼容的运行环境（{}）。请到「环境管理中心」检查并选择安装，或配置已有的 Python 3.12 x64 环境。", names.join("、"))
+}
+fn env(_app: &AppHandle) -> Res<String> {
+    if !runtime::components_ready() {
+        return Err(missing_components());
+    }
+    runtime::unpack()?;
+    Ok("运行环境已通过检测".into())
 }
 pub fn port() -> Res<String> {
     let want = settings::get().port;
-    if live().is_some_and(|l| l.0 == want) {
+    let allowed = want >= 1024 && want != super::tray::hud_port() && !crate::ports::reserved(want);
+    if allowed && live().is_some_and(|l| l.0 == want) {
         return Ok(format!("{want} 正在使用"));
     }
-    // 之前因端口被占自动切到 7879 时，如果默认端口 7878 已空闲则切回 7878，确保与 8780 后端对接一致
-    if want != 7878 && os::port_free(7878) {
-        settings::patch(json!({ "port": 7878 }))?;
-        return Ok("7878 已空闲，已切回默认端口 7878 并保存".into());
-    }
-    if os::port_free(want) {
+    if allowed && os::port_free(want) {
         return Ok(format!("{want} 可用"));
     }
-    let who = os::listener(want).map_or_else(|| "系统保留".into(), |p| format!("被 {} 占用", p.1));
-    let free = (want.saturating_add(1)..=want.saturating_add(200)).find(|p| os::port_free(*p)).ok_or(format!("{want} {who}，附近也没有空闲端口，请手动换一个"))?;
+    let who = if !allowed {
+        "不在可选端口范围内".into()
+    } else {
+        os::listener(want).map_or_else(|| "无法绑定，可能已被占用或被系统保留".into(), |p| format!("被 {} 占用", p.1))
+    };
+    let free = crate::ports::candidates(want.max(1024), super::tray::hud_port())
+        .find(|p| os::port_free(*p)).ok_or(format!("{want} {who}，附近也没有空闲端口，请手动换一个"))?;
     settings::patch(json!({ "port": free }))?;
     Ok(format!("{want} {who}，已换成 {free} 并保存"))
 }
@@ -267,25 +312,22 @@ pub fn stop() {
         runtime::log("relay.log", "—— 已停止 ——");
     }
 }
-fn relay(app: &AppHandle) -> Res<String> {
+// Only the desktop that owns this child can publish an endpoint on the pipe.
+pub fn publish_hud_port(port: u16) {
+    if let Some(input) = hold(&RELAY).as_mut().and_then(|r| r.child.stdin.as_mut()) {
+        if writeln!(input, "{port}").is_err() {
+            runtime::log("relay.log", "无法同步悬浮窗地址，中继可能已退出");
+        }
+    }
+}
+fn relay(app: &AppHandle, run_id: u64) -> Res<String> {
     let s = settings::get();
     if live().is_some() && hold(&RELAY).as_ref().is_some_and(|r| r.port == s.port && r.web == s.web && r.state == "ready") {
         return Ok("已经在运行".into());
     }
     stop();
     if !s.web {
-        // 先清理本程序遗留的沙盒中继进程，避免自家残影占用 WinDivert
-        if let Some((rpid, ppid, _)) = os::other_redirector(None) {
-            let own_root = runtime::folder().to_string_lossy().to_lowercase();
-            let own_orphan = os::exe_of(rpid).is_some_and(|p| p.to_string_lossy().to_lowercase().starts_with(&own_root))
-                || os::exe_of(ppid).is_some_and(|p| p.to_string_lossy().to_lowercase().starts_with(&own_root));
-            if own_orphan {
-                let _ = os::kill(rpid, "windows-redirector.exe");
-                let _ = os::kill(ppid, "python.exe");
-                thread::sleep(Duration::from_millis(250));
-            }
-        }
-        // 如果仍有外部程序（例如开发端代理）在接管客户端，必须阻止双 WinDivert 互相抢包
+        // 仅停止持有句柄的子进程。其他代理可能共用同一个 Python。
         if let Some((_rpid, ppid, pname)) = os::other_redirector(None) {
             return Err(format!(
                 "检测到另一个客户端代理正在运行（{pname} pid {ppid}）。两个客户端接管不能同时运行，否则会互相抢连接导致皮肤随机乱切或变回原皮。请先停止开发端/其他代理后再启动。"
@@ -300,12 +342,25 @@ fn relay(app: &AppHandle) -> Res<String> {
         args.extend(["--upstream", v]);
         runtime::log("relay.log", &format!("网页版经过系统代理 {v}"));
     }
-    let mut child = runtime::python(&args)?.spawn().map_err(|e| format!("皮肤中继启动不了：{e}"))?;
+    let mut cmd = runtime::python(&args)?;
+    cmd.stdin(Stdio::piped())
+        .env_remove("CONSUMER_MONITOR_INGEST_URL")
+        .env("MT_HUD_SESSION", super::tray::hud_session()?);
+    let mut child = cmd.spawn().map_err(|e| format!("皮肤中继启动不了：{e}"))?;
     os::tie(&child);
     let pid = child.id();
     runtime::log("relay.log", &format!("—— 启动，端口 {port} ——"));
     let (out, err) = (child.stdout.take(), child.stderr.take());
-    *hold(&RELAY) = Some(Relay { child, port: s.port, web: s.web, started_ms: os::now_ms(), state: "", reason: String::new(), links: 0, games: 0 });
+    {
+        let mut slot = hold(&RELAY);
+        if cancelled(run_id) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("启动已取消".into());
+        }
+        *slot = Some(Relay { child, port: s.port, web: s.web, started_ms: os::now_ms(), state: "", reason: String::new(), links: 0, games: 0 });
+    }
+    super::tray::publish_owned_hud();
     if let Some(err) = err {
         thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).for_each(|l| runtime::log("relay.log", &l)));
     }
@@ -390,21 +445,33 @@ fn play() -> Res<String> {
 pub fn status() -> Value {
     let s = settings::get();
     let live = live();
-    let (env, trusted, owner) = (runtime::ready(), cert::installed(), os::listener(s.port));
+    let (env, trusted) = (runtime::ready(), cert::installed());
     let ours = live.is_some_and(|l| l.0 == s.port);
     let row = |id: &str, status: &str, message: String| json!({"id": id, "status": status, "port": null, "pid": null, "started_ms": null, "message": message, "latency_ms": null});
     let on = |yes: bool| if yes { "running" } else { "stopped" };
 
-    let mut port = row("port", if ours || owner.is_none() { "running" } else { "stopped" }, match &owner {
-        _ if ours => format!("{} 由皮肤中继使用", s.port),
-        None => format!("{} 空闲", s.port),
-        Some((pid, name)) => format!("{} 被 {name}（pid {pid}）占用，启动时会自动换一个", s.port),
-    });
+    let query = os::listener_checked(s.port);
+    let owner = query.as_ref().ok().and_then(|v| v.as_ref());
+    let available = ours || (owner.is_none() && os::port_free(s.port));
+    let message = if ours {
+        format!("{} 由皮肤中继使用", s.port)
+    } else if let Err(e) = &query {
+        let state = if available { "可绑定" } else { "无法绑定" };
+        format!("{} {state}，无法查询监听进程（{e}）", s.port)
+    } else if available {
+        format!("{} 空闲", s.port)
+    } else if let Some((pid, name)) = &owner {
+        format!("{} 被 {name}（PID {pid}）占用，启动时会自动换一个", s.port)
+    } else {
+        format!("{} 无法绑定，可能已被占用或被系统保留，启动时会自动换一个", s.port)
+    };
+    let mut port = row("port", on(available), message);
     port["port"] = json!(s.port);
 
     let mut relay = row("relay", "stopped", "还没启动".into());
     if let Some(r) = hold(&RELAY).as_ref() {
         relay["port"] = json!(r.port);
+        relay["ready"] = json!(live.is_some() && r.state == "ready");
         if live.is_some() {
             let text = match (r.state, r.links) {
                 ("ready", 0) => if r.web { "等待网页版连接".to_string() } else { "等待雀魂连接".into() },
@@ -454,7 +521,7 @@ pub fn status() -> Value {
 
     json!({
         "services": [
-            row("env", on(env), if env { "Python 3.12 沙盒与全部运行组件完整".into() } else { "有组件尚未就绪，可在「环境管理中心」一键安装".into() }),
+            row("env", on(env), if env { "Python 3.12 与所需运行组件完整".into() } else { "有组件尚未就绪，可在「环境管理中心」一键安装".into() }),
             row("cert", on(trusted || s.web), if s.web { "网页版不用装证书".into() } else if trusted { "已安装，只在这台电脑有效".into() } else { "还没安装".into() }),
             port, relay, play,
         ],

@@ -10,7 +10,11 @@ param(
 
 $ShellDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PackagedExe = Join-Path $ShellDir "release\RiichiHudOverlay-win32-x64\RiichiHudOverlay.exe"
-$ElectronExe = "D:\AImajon\RIICHI-LIVE-COMPANION\node_modules\electron\dist\electron.exe"
+$ElectronExe = Join-Path $ShellDir 'node_modules\electron\dist\electron.exe'
+if ($env:MAHJONGTECH_ELECTRON) {
+    if (![IO.Path]::IsPathRooted($env:MAHJONGTECH_ELECTRON)) { throw 'Use an absolute path to electron.exe' }
+    $ElectronExe = $env:MAHJONGTECH_ELECTRON
+}
 
 $extra = @("--url=$Url")
 if ($Smoke) { $extra += "--smoke" }
@@ -22,7 +26,7 @@ if (Test-Path $PackagedExe) {
     }
     Start-Process -FilePath $PackagedExe -ArgumentList $extra
     Write-Host "[HUD] Launched packaged overlay: $PackagedExe ($Url)"
-} elseif (Test-Path $ElectronExe) {
+} elseif (Test-Path -LiteralPath $ElectronExe -PathType Leaf) {
     $args = @($ShellDir) + $extra
     if ($Smoke) {
         & $ElectronExe @args

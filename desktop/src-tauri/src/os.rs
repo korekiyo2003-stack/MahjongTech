@@ -35,12 +35,12 @@ pub fn place() -> Place {
 /// 整套服务放在哪。选过位置就用那里；那个位置不见了（移动硬盘没插）就先用默认的。
 pub fn home() -> PathBuf {
     static NOW: OnceLock<PathBuf> = OnceLock::new();
-    NOW.get_or_init(|| Some(PathBuf::from(place().home)).filter(|p| p.is_absolute() && p.is_dir()).unwrap_or_else(base)).clone()
+    NOW.get_or_init(|| Some(PathBuf::from(place().home)).filter(|p| p.is_absolute() && super::place::configured_home(p)).unwrap_or_else(base)).clone()
 }
 /// 选过但现在找不到的位置。
 pub fn lost() -> Option<String> {
     let p = place().home;
-    (!p.is_empty() && !Path::new(&p).is_dir()).then_some(p)
+    (!p.is_empty() && !super::place::is_installation(Path::new(&p))).then_some(p)
 }
 /// 默认位置：%LOCALAPPDATA%\MahjongTech\Consumer。测试时用环境变量 MAHJONGTECH_HOME 换地方。
 pub fn base() -> PathBuf {
@@ -168,26 +168,6 @@ pub fn kill(pid: u32, name: &str) -> bool {
         ok
     }
 }
-/// 结束从 dir 里启动、现在没人管的进程，返回结束了几个。
-pub fn kill_inside(dir: &Path, except: Option<u32>) -> usize {
-    let dir = format!("{}\\", dir.to_string_lossy().trim_end_matches('\\').to_lowercase());
-    let mut n = 0;
-    for (pid, _) in processes().into_iter().filter(|p| p.0 > 4 && Some(p.0) != except && p.0 != std::process::id()) {
-        unsafe {
-            let h = OpenProcess(0x0010_1001, 0, pid);
-            if h == 0 {
-                continue;
-            }
-            let (mut b, mut len) = ([0u16; 1024], 1024);
-            if QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut len) != 0 && String::from_utf16_lossy(&b[..len as usize]).to_lowercase().starts_with(&dir) && TerminateProcess(h, 1) != 0 {
-                WaitForSingleObject(h, 3000);
-                n += 1;
-            }
-            CloseHandle(h);
-        }
-    }
-    n
-}
 /// 删掉整个文件夹，遇到正在用的文件就跳过。返回删不掉的文件。
 pub fn clear(dir: &Path) -> Vec<PathBuf> {
     let mut left = Vec::new();
@@ -222,6 +202,13 @@ pub fn wait_exit(pid: u32, ms: u32) {
 }
 
 /// 只打开网页和本机文件夹。
+pub(super) fn steam_uri(id:&str,installed:bool) -> Res<()> {
+    let action=if installed {"rungameid"} else {"install"};
+    let uri=wide(format!("steam://{action}/{id}"));
+    let result=unsafe {ShellExecuteW(0,wide("open").as_ptr(),uri.as_ptr(),null(),null(),1)};
+    if result>32 {Ok(())} else {Err("无法唤起 Steam，请先安装或启动 Steam 客户端。".into())}
+}
+
 pub fn open(target: &str) -> Res<()> {
     let web = target.starts_with("https://") || target.starts_with("http://");
     if !web && !Path::new(target).exists() {
@@ -345,8 +332,12 @@ pub fn tie(child: &std::process::Child) {
 }
 
 // ---- 端口 ----
+/// 端口可用性以本地绑定为前提。查询监听者可能被系统拒绝，不能把未知 PID 当作空闲。
 pub fn port_free(port: u16) -> bool {
-    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok() && listener(port).is_none()
+    if port == 0 || listener(port).is_some() {
+        return false;
+    }
+    TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 /// 连一次本机端口要多少毫秒；连不上返回 None。
 pub fn ping(port: u16) -> Option<u64> {
@@ -358,19 +349,80 @@ pub fn ping(port: u16) -> Option<u64> {
 extern "system" {
     fn GetExtendedTcpTable(table: *mut u32, size: *mut u32, order: i32, family: u32, class: i32, reserved: u32) -> u32;
 }
-/// 谁在监听这个端口。
-pub fn listener(port: u16) -> Option<(u32, String)> {
-    let mut size = 0u32;
-    unsafe { GetExtendedTcpTable(null_mut(), &mut size, 0, 2, 3, 0) };
-    let mut buf = vec![0u32; size as usize / 4 + 64];
-    size = (buf.len() * 4) as u32;
-    if unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, 2, 3, 0) } != 0 {
-        return None;
+/// MIB_TCPROW_OWNER_PID：state, localAddr, localPort, remoteAddr, remotePort, pid。
+/// 多块网卡可以监听相同端口。这里只显示与 127.0.0.1 或通配地址匹配且无歧义的 PID。
+fn loopback_listener_pid(table: &[u32], port: u16) -> Option<u32> {
+    let (&count, rows) = table.split_first()?;
+    let rows = rows.get(..(count as usize).checked_mul(6)?)?;
+    let loopback = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let mut owners = rows.chunks_exact(6)
+        .filter(|r| (r[1] == 0 || r[1] == loopback) && u16::from_be(r[2] as u16) == port)
+        .map(|r| r[5]);
+    let pid = owners.next()?;
+    (pid != 0 && owners.all(|other| other == pid)).then_some(pid)
+}
+
+// The OS returns a byte count. Never accept a table beyond the advertised buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListenerError {
+    Windows { stage: &'static str, code: u32 },
+    InvalidSize(u32),
+    Truncated,
+}
+
+impl std::fmt::Display for ListenerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Windows { stage, code } => write!(f, "GetExtendedTcpTable {stage} code={code} ({})", std::io::Error::from_raw_os_error(*code as i32)),
+            Self::InvalidSize(n) => write!(f, "监听表字节数异常 {n}"),
+            Self::Truncated => write!(f, "监听表长度不足"),
+        }
     }
-    // MIB_TCPROW_OWNER_PID：state, localAddr, localPort, remoteAddr, remotePort, pid
-    let pid = buf[1..].chunks_exact(6).take(buf[0] as usize).find(|r| u16::from_be(r[2] as u16) == port)?[5];
+}
+
+fn read_listeners(mut query: impl FnMut(&mut [u32], &mut u32) -> u32) -> Result<Vec<u32>, ListenerError> {
+    const MORE: u32 = 122;
+    let mut size = 0;
+    let rc = query(&mut [], &mut size);
+    if rc != MORE && rc != 0 {
+        return Err(ListenerError::Windows { stage: "size", code: rc });
+    }
+    for _ in 0..3 {
+        if !(4..=64*1024*1024).contains(&size) {
+            return Err(ListenerError::InvalidSize(size));
+        }
+        let capacity = size;
+        let mut table = vec![0u32; (capacity as usize).div_ceil(4)];
+        match query(&mut table, &mut size) {
+            MORE => continue,
+            0 => {
+                if size < 4 || size > capacity || table[0] > (size - 4) / 24 {
+                    return Err(ListenerError::Truncated);
+                }
+                table.truncate(1 + 6 * table[0] as usize);
+                return Ok(table);
+            }
+            code => return Err(ListenerError::Windows { stage: "read", code }),
+        }
+    }
+    Err(ListenerError::Windows { stage: "growth", code: MORE })
+}
+
+pub fn listener_checked(port: u16) -> Result<Option<(u32, String)>, ListenerError> {
+    const AF_INET: u32 = 2;
+    const OWNER_PID_LISTENER: i32 = 3;
+    let table = read_listeners(|buf, size| {
+        let ptr = if buf.is_empty() { null_mut() } else { buf.as_mut_ptr() };
+        unsafe { GetExtendedTcpTable(ptr, size, 0, AF_INET, OWNER_PID_LISTENER, 0) }
+    })?;
+    let Some(pid) = loopback_listener_pid(&table, port) else { return Ok(None) };
     let name = processes().into_iter().find(|p| p.0 == pid).map_or_else(|| "未知程序".into(), |p| p.1);
-    Some((pid, name))
+    Ok(Some((pid, name)))
+}
+
+/// 仅用于展示已核实的监听者。None 也可能表示无权查询，判断是否可用请使用 port_free。
+pub fn listener(port: u16) -> Option<(u32, String)> {
+    listener_checked(port).ok().flatten()
 }
 
 // ---- 注册表、对话框 ----
@@ -494,11 +546,62 @@ pub fn pick_folder(owner: isize, title: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     #[test]
+    fn occupied_loopback_is_unavailable_even_without_pid_access() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        assert!(!port_free(port));
+        assert!(!port_free(0));
+        drop(socket);
+        assert!(port_free(port));
+    }
+
+    #[test]
+    fn listener_owner_excludes_other_interfaces_and_ambiguous_pids() {
+        let port = 17878u16;
+        let wire = u32::from(port.to_be());
+        let other = u32::from_ne_bytes([192, 0, 2, 1]);
+        let local = u32::from_ne_bytes([127, 0, 0, 1]);
+        let mut table = [2, 2, other, wire, 0, 0, 100, 2, local, wire, 0, 0, 200];
+        assert_eq!(loopback_listener_pid(&table, port), Some(200));
+        assert_eq!(loopback_listener_pid(&table, port + 1), None);
+        assert_eq!(loopback_listener_pid(&table[..11], port), None);
+        table[2] = 0;
+        assert_eq!(loopback_listener_pid(&table, port), None);
+        table[8] = other;
+        assert_eq!(loopback_listener_pid(&table, port), Some(100));
+    }
+
+    #[test]
+    fn tcp_table_preserves_errors_and_limits_retries() {
+        use ListenerError::*;
+        assert_eq!(read_listeners(|_, _| 5), Err(Windows {stage: "size", code: 5}));
+        assert_eq!(read_listeners(|b, n| if b.is_empty() { *n=4; 122 } else { 5 }), Err(Windows {stage: "read", code: 5}));
+        assert_eq!(read_listeners(|_, n| { *n=u32::MAX; 122 }), Err(InvalidSize(u32::MAX)));
+        let mut calls = 0;
+        assert_eq!(read_listeners(|_, n| { calls+=1; *n+=4; 122 }), Err(Windows {stage:"growth",code:122}));
+        assert_eq!(calls, 4);
+    }
+    #[test]
+    fn tcp_table_growth_and_short_read() {
+        let t=read_listeners(|b,n| match b.len() {
+            0 => { *n=4; 122 },
+            1 => { *n=28; 122 },
+            7 => { b[0]=1; b[6]=123; 0 },
+            _ => unreachable!()
+        }).unwrap();
+        assert_eq!(t[6],123);
+        assert_eq!(read_listeners(|b,n| if b.is_empty(){*n=28;122}else{b[0]=1; *n=4;0}),Err(ListenerError::Truncated));
+    }
+
+    #[test]
     fn ports_and_processes() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         assert!(!port_free(port));
-        assert_eq!(listener(port).unwrap().0, std::process::id());
+        let owner = listener_checked(port)
+            .unwrap_or_else(|code| panic!("{code}, port={port}"))
+            .expect("No unambiguous loopback listener");
+        assert_eq!(owner.0, std::process::id());
         assert!(ping(port).is_some());
         drop(l);
         assert!(port_free(port));

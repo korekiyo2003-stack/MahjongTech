@@ -1,4 +1,4 @@
-"""Neural AI Training Data Recorder (JSON Lines -> D:\\AImajon\\training_data\\).
+"""Optional, per-session JSON Lines training data recorder.
 
 Buffers per-decision state snapshots and Mortal policy labels during a kyoku,
 backfills next-decision shanten changes and final round outcome (hora / deal-in /
@@ -30,6 +30,26 @@ from mortal_integration.mjai_state_engine import MJAIEventStateEngine, hand_to_t
 _logger = logging.getLogger("consumer.training_recorder")
 
 DEFAULT_TRAINING_DATA_DIR = str(_DATA_HOME / "training_data")
+
+
+def replay_collection_enabled() -> bool:
+    """Require a valid opt-in and honor either desktop or relay switching it off."""
+    home = Path(os.environ.get("MAHJONGTECH_HOME") or _DATA_HOME)
+    relay = Path(os.environ.get("RELAY_DATA") or (home / "relay"))
+    opted_in = False
+    for path, nested in ((home / "settings.json", False), (relay / "skin-flags.json", True)):
+        try:
+            flags = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            return False
+        if nested and isinstance(flags, dict):
+            flags = flags.get("base")
+        if not isinstance(flags, dict) or flags.get("collect_replays") is not True:
+            return False
+        opted_in = True
+    return opted_in
 
 
 def default_training_data_dir() -> str:
@@ -94,7 +114,7 @@ class TrainingDataRecorder:
         self,
         output_dir: Optional[str | Path] = None,
         *,
-        enabled: bool = True,
+        enabled: bool = False,
     ) -> None:
         self._lock = threading.RLock()
         self.enabled: bool = bool(enabled)
@@ -127,6 +147,10 @@ class TrainingDataRecorder:
         output_dir: Optional[str | Path] = None,
     ) -> None:
         with self._lock:
+            if enabled is not None:
+                self.enabled = bool(enabled)
+                if not self.enabled:
+                    self._clear_pending()
             if output_dir is not None:
                 new_dir = Path(str(output_dir).strip())
                 if new_dir != self.output_dir:
@@ -134,8 +158,19 @@ class TrainingDataRecorder:
                         self.flush_pending(reason="dir_changed")
                     self.output_dir = new_dir
                     self._current_file = None
-            if enabled is not None:
-                self.enabled = bool(enabled)
+
+    def _clear_pending(self) -> None:
+        self._pending_samples.clear()
+        self._current_outcome = None
+        self._round_outcomes = []
+        self._scores_before_outcome = None
+        self._current_kyoku_uid = None
+
+    def _can_collect(self) -> bool:
+        if self.enabled and replay_collection_enabled():
+            return True
+        self._clear_pending()
+        return False
 
     def _ensure_session_file(self) -> Path:
         if self._current_file is not None and self._current_file.parent == self.output_dir:
@@ -157,6 +192,8 @@ class TrainingDataRecorder:
     def start_kyoku(self, state_engine: MJAIEventStateEngine) -> None:
         """Finalize any lingering samples from previous kyoku and reset outcome tracking."""
         with self._lock:
+            if not self._can_collect():
+                return
             if self._pending_samples:
                 self.flush_pending(state_engine=state_engine, reason="next_kyoku_started")
             self._current_kyoku_uid = f"k{state_engine.kyoku_count}_{uuid.uuid4().hex[:6]}"
@@ -174,7 +211,7 @@ class TrainingDataRecorder:
     ) -> Optional[Dict[str, Any]]:
         """Capture state, Mortal decision, and immediate shanten delta for one decision step."""
         with self._lock:
-            if not self.enabled:
+            if not self._can_collect():
                 return None
 
             hero_seat = int(state_engine.hero_seat)
@@ -286,6 +323,8 @@ class TrainingDataRecorder:
         if ev_type not in ("hora", "ryukyoku"):
             return
         with self._lock:
+            if not self._can_collect():
+                return
             hero_seat = int(state_engine.hero_seat)
             deltas = ev.get("deltas")
             hero_delta = 0
@@ -355,7 +394,7 @@ class TrainingDataRecorder:
     ) -> int:
         """Write buffered samples to the append-only JSONL file and return count written."""
         with self._lock:
-            if not self._pending_samples:
+            if not self._pending_samples or not self._can_collect():
                 return 0
 
             outcome = dict(self._current_outcome) if self._current_outcome else {
@@ -402,11 +441,7 @@ class TrainingDataRecorder:
                 self._outcome_counts[outcome_key] += written
             else:
                 self._outcome_counts["incomplete"] += written
-            self._pending_samples.clear()
-            self._current_outcome = None
-            self._round_outcomes = []
-            self._scores_before_outcome = None
-            self._current_kyoku_uid = None
+            self._clear_pending()
             return written
 
     def get_stats(self) -> Dict[str, Any]:

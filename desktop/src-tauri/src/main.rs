@@ -5,6 +5,7 @@ mod chain;
 mod env_center;
 mod feed;
 mod game;
+mod hud_boot;
 mod hud_window;
 mod login;
 mod menu;
@@ -12,6 +13,7 @@ mod net;
 mod os;
 mod place;
 mod platform_api;
+mod ports;
 mod repair;
 mod routes;
 mod runtime;
@@ -36,18 +38,21 @@ async fn work<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) ->
 }
 
 #[tauri::command]
-async fn login(op: String, qq: String) -> Res<login::View> {
+async fn login(app: AppHandle, op: String, qq: String) -> Res<login::View> {
     startup::opened();
     work(move || {
         let v = login::perform(&op, &qq);
         // 退出登录或账号被停用，中继也跟着停
-        if v.state == "out" {
-            if chain::relay_running() {
-                chain::stop();
-            }
+        if v.state != "in" && !login::active() {
+            chain::cancel_start();
+            chain::stop();
+            tray::close_hud(&app);
             runtime::close_scripts();
         } else if v.state == "in" && op != "beat" {
-            std::thread::spawn(runtime::open_scripts);
+            std::thread::spawn(move || {
+                runtime::open_scripts();
+                let _ = app.emit("runtime", runtime::state());
+            });
         }
         Ok(v)
     })
@@ -118,8 +123,13 @@ async fn read_log(service: String, lines: usize) -> Res<Value> {
 async fn environment(app: AppHandle, op: String) -> Res<Value> {
     work(move || {
         match op.as_str() {
-            "check" => {}
-            "fix" => chain::install(&app, false, |_| ())?,
+            "check" => { runtime::refresh_environment(); }
+            "fix" => {
+                let scan=env_center::action(&app,"repair_all",None)?;
+                if scan["summary"]["ready_to_launch"]!=true {
+                    return Err("修复后仍有未通过项，请查看环境管理中心的异常详情。".into());
+                }
+            },
             "all" => {
                 chain::stop();
                 chain::install(&app, true, |_| ())?
@@ -195,10 +205,10 @@ async fn game(window: WebviewWindow, op: String, path: Option<String>) -> Res<Va
 #[tauri::command]
 async fn model(app: AppHandle, op: String, id: String) -> Res<Value> {
     work(move || match op.as_str() {
-        "get" => {
+        "get" | "deploy" => {
             study::cancelled(); // 清掉上一次留下的取消
             let last = std::sync::atomic::AtomicU64::new(0);
-            feed::model_get(&id, &|done, total| {
+            feed::model_get(&id, op == "deploy", &|done, total| {
                 let now = os::now_ms();
                 if done == total || now > last.load(std::sync::atomic::Ordering::Relaxed) + 200 {
                     last.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -275,10 +285,14 @@ fn leave(app: AppHandle, how: String) {
 }
 
 // 恢复、诊断、线路切换、更新、环境中心基础检查和悬浮窗原生壳操作不用二次鉴权
-const OPEN_TO_ALL: [&str; 11] = ["update", "login", "board", "picture", "open_link", "leave", "recover", "route", "env_center_scan", "env_center_action", "hud_overlay_op"];
+#[tauri::command]
+async fn steam_client(op:String, id:Option<String>) -> Res<Value> {
+    work(move || game::steam_client(&op,id.as_deref())).await
+}
+const OPEN_TO_ALL: [&str; 12] = ["steam_client","update", "login", "board", "picture", "open_link", "leave", "recover", "route", "env_center_scan", "env_center_action", "hud_overlay_op"];
 
 pub fn launch() {
-    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![login, board, picture, route, open_link, snapshot, refresh, save, run, read_log, environment, place, recover, game, model, replay, leave, update, open_hud, restart_hud, close_hud, hud_state, hud_overlay_op, hud_prefs_load, hud_prefs_save, env_center_scan, env_center_action, env_center_launch]);
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![login, board, picture, route, open_link, snapshot, refresh, save, run, read_log, environment, place, recover, steam_client, game, model, replay, leave, update, open_hud, restart_hud, close_hud, hud_state, hud_overlay_op, hud_prefs_load, hud_prefs_save, env_center_scan, env_center_action, env_center_launch]);
     let result = tauri::Builder::default()
         .invoke_handler(move |invoke: tauri::ipc::Invoke| {
             let name = invoke.message.command();
@@ -341,8 +355,8 @@ pub fn launch() {
             if fit < 1.0 {
                 let _ = main.set_zoom(fit.max(0.6));
             }
-            // 上次没正常退出时留下的脚本，登录后会重新解开
-            runtime::close_scripts();
+            // 在清理前恢复上次中断的脚本切换，并迁移旧版的持久化数据。
+            runtime::prepare_scripts();
             tray::build(app.handle())?;
             let app = app.handle().clone();
             update::watch(app.clone());
@@ -398,13 +412,15 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(18783);
-        tray::set_hud_port(port);
+        let previous = std::env::var("MAHJONGTECH_HUD_PREVIOUS_TEST_PORT").ok()
+            .map(|s| s.parse::<u16>().unwrap());
+        tray::set_hud_port(previous.unwrap_or(port));
 
         let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let err_bg = Arc::clone(&err_slot);
         let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
             login, board, picture, route, open_link, snapshot, refresh, save, run, read_log,
-            environment, place, recover, game, model, replay, leave, update, open_hud, restart_hud,
+            environment, place, recover, steam_client, game, model, replay, leave, update, open_hud, restart_hud,
             close_hud, hud_state, hud_overlay_op, hud_prefs_load, hud_prefs_save, env_center_scan,
             env_center_action, env_center_launch
         ]);
@@ -413,10 +429,39 @@ mod tests {
             .any_thread()
             .invoke_handler(move |invoke| handler(invoke))
             .setup(move |app| {
+                // The real desktop keeps a main window while replacing its last HUD pane.
+                // Otherwise WebView2 can exit successfully before the split is checked.
+                WebviewWindowBuilder::new(app, "test-host", WebviewUrl::External("about:blank".parse()?))
+                    .visible(false)
+                    .build()?;
                 hud_window::open(app.handle(), false).map_err(std::io::Error::other)?;
                 let h = app.handle().clone();
                 std::thread::spawn(move || {
                     let check = (|| -> Result<(), String> {
+                        if let Some(old) = previous {
+                            let win = h.get_webview_window("hud-all").ok_or("missing HUD")?;
+                            let hwnd = win.hwnd().map_err(|e| e.to_string())?;
+                            let wait_origin = |expected| -> Result<(), String> {
+                                for _ in 0..50 {
+                                    if win.url().ok().and_then(|u| u.port()) == Some(expected) {
+                                        return Ok(());
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(100));
+                                }
+                                Err(format!("HUD did not reach {expected}"))
+                            };
+                            wait_origin(old)?;
+                            let health = tray::probe_backend_health(port).ok_or("test backend missing")?;
+                            if !hud_boot::ready(&health) || old == port { return Err("invalid port fixture".into()); }
+                            tray::set_hud_port(port);
+                            hud_window::apply_layout(&h, 1, false)?;
+                            wait_origin(port)?;
+                            let current = h.get_webview_window("hud-all").ok_or("lost HUD")?;
+                            if current.hwnd().map_err(|e| e.to_string())? != hwnd {
+                                return Err("HUD replaced during port change".into());
+                            }
+                            println!("HUD_PORT_CHANGED_OK {old} {port}");
+                        }
                         // 等 WebView2 加载 http://127.0.0.1:<port>/hud/?pane=all 并挂好 hudOverlay
                         std::thread::sleep(std::time::Duration::from_millis(2200));
                         let win = h.get_webview_window("hud-all").ok_or("未创建 hud-all 窗口")?;
@@ -475,49 +520,68 @@ mod tests {
                             return Err(format!("远程 HUD 页面 IPC 或折叠尺寸未生效（可能被 ACL 拦截）: {st}"));
                         }
 
-                        // 再测试展开与 2 窗拆分，验证多窗无边框 + hud-all 自动回收
-                        win.eval(
-                            "(async () => { \
-                                await window.hudOverlay.setMinimized(false); \
-                                await window.hudOverlay.setWindowLayout(2); \
-                             })();",
-                        )
-                        .map_err(|e| format!("注入第2段校验脚本失败: {e}"))?;
-
-                        let mut split_ok = false;
-                        for _ in 0..25 {
-                            std::thread::sleep(std::time::Duration::from_millis(200));
-                            let st = hud_window::debug_state();
-                            if st["minimized"] == false
-                                && st["windowLayout"] == 2
-                                && h.get_webview_window("hud-all").is_none()
-                                && h.get_webview_window("hud-risk").is_some()
-                                && h.get_webview_window("hud-decision").is_some()
-                            {
-                                let r_win = h.get_webview_window("hud-risk").unwrap();
-                                if r_win.is_decorated().unwrap_or(true) {
-                                    return Err("hud-risk 存在系统装饰边框".into());
-                                }
-                                let r_out = r_win.outer_size().unwrap();
-                                let r_in = r_win.inner_size().unwrap();
-                                if r_out.width != r_in.width || r_out.height != r_in.height {
-                                    return Err(format!("hud-risk 非客户区未清零: {r_out:?} vs {r_in:?}"));
-                                }
-                                split_ok = true;
-                                println!("HUD_LAYOUT2_OK outer==inner={}x{}", r_in.width, r_in.height);
-                                break;
+                        // Use the same layout buttons as users. They synchronize the saved
+                        // preference before a new pane receives its first backend snapshot.
+                        win.eval("window.hudOverlay.setMinimized(false);").map_err(|e| e.to_string())?;
+                        for (layout, source, expected) in [
+                            (2, "all", vec!["risk", "decision"]),
+                            (3, "decision", vec!["table", "risk", "decision"]),
+                            (1, "decision", vec!["all"]),
+                        ] {
+                            let source = h.get_webview_window(&format!("hud-{source}"))
+                                .ok_or("missing source pane")?;
+                            source.eval(&format!(r#"
+                                (async () => {{
+                                    const health = await (await fetch('/api/health')).json();
+                                    if (health.profile !== 'test') return;
+                                    for (let i=0; i<40; i++) {{
+                                        const btn = document.querySelector('[data-testid="hud-layout-{layout}-btn"]');
+                                        if (btn) {{ btn.click(); return; }}
+                                        await new Promise(resolve => setTimeout(resolve, 100));
+                                    }}
+                                }})();
+                            "#)).map_err(|e| e.to_string())?;
+                            let mut stable = 0;
+                            let mut problem = String::new();
+                            for _ in 0..50 {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                let st = hud_window::debug_state();
+                                let ready = st["minimized"] == false && st["windowLayout"] == layout
+                                    && ["all", "risk", "decision", "table"].iter().all(|pane| {
+                                        let win = h.get_webview_window(&format!("hud-{pane}"));
+                                        if !expected.contains(pane) {
+                                            return win.is_none();
+                                        }
+                                        let Some(w) = win else { return false };
+                                        let outer = w.outer_size().ok();
+                                        let inner = w.inner_size().ok();
+                                        let decorated = w.is_decorated();
+                                        let visible = w.is_visible();
+                                        problem = format!("{pane} {outer:?} {inner:?} {decorated:?} {visible:?}");
+                                        matches!(visible, Ok(true)) && matches!(decorated, Ok(false))
+                                            && outer.is_some() && outer == inner
+                                    });
+                                stable = if ready { stable + 1 } else { 0 };
+                                if stable == 5 { break; }
                             }
+                            if stable < 5 {
+                                return Err(format!("layout {layout}: {problem}, {}", hud_window::debug_state()));
+                            }
+                            println!("HUD_LAYOUT_OK {layout}");
                         }
-                        if !split_ok {
-                            return Err(format!("切换 2 窗布局未生效: {}", hud_window::debug_state()));
-                        }
+                        println!("HUD_LAYOUT_CYCLE_OK");
                         Ok(())
                     })();
-                    if let Err(e) = check {
+                    // On Windows the WebView event loop can exit before run_return.
+                    let code = if let Err(e) = check {
+                        eprintln!("HUD_NATIVE_FAILED {e}");
                         *err_bg.lock().unwrap() = Some(e);
-                    }
+                        1
+                    } else {
+                        0
+                    };
                     hud_window::close_all(&h);
-                    h.exit(0);
+                    h.exit(code);
                 });
                 Ok(())
             })

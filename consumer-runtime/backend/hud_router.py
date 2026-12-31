@@ -16,6 +16,10 @@ from core.rules.tiles import tile34_to_mjai, tiles_mjai_to_counts34
 
 
 class HudIngestReq(BaseModel):
+    hwnd: Optional[int] = None
+    pid: Optional[int] = None
+    generation: Optional[int] = None
+    decision_epoch: Optional[int] = None
     event: str = "state"
     mjai_event: Optional[Dict[str, Any]] = None
     table: Optional[Dict[str, Any]] = None
@@ -209,9 +213,9 @@ def build_consumer_hud_analysis(
 
 def state_sse_response(rt: Any, request: Request, once: bool = False) -> StreamingResponse:
     """Create a text/event-stream SSE response pushing live snapshot updates on every game/control event."""
-    q = rt.event_bus.subscribe_sse()
-
     async def gen():
+        binding = rt.hud_binding
+        q = rt.event_bus.subscribe_sse()
         try:
             init_snap = rt.snapshot()
             init_snap["event"] = init_snap.get("event") or "connected"
@@ -220,13 +224,26 @@ def state_sse_response(rt: Any, request: Request, once: bool = False) -> Streami
                 return
             while not await request.is_disconnected():
                 try:
-                    item = await asyncio.wait_for(q.get(), timeout=15.0)
-                    snap = dict(item.get("data") or {})
-                    evt_name = item.get("event") or "state"
+                    item = await asyncio.wait_for(q.get(), timeout=5.0)
+                    if binding != rt.hud_binding:
+                        rt.event_bus.unsubscribe_sse(q)
+                        binding = rt.hud_binding
+                        q = rt.event_bus.subscribe_sse()
+                        snap = rt.snapshot()
+                        evt_name = "window_changed"
+                    else:
+                        snap = dict(item.get("data") or {})
+                        if snap.get("hud_binding", binding) != binding:
+                            continue
+                        evt_name = item.get("event") or "state"
                     snap["event"] = evt_name
                     yield f"event: state\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
                 except asyncio.TimeoutError:
-                    yield ": ping\n\n"
+                    snap = await asyncio.to_thread(rt.snapshot)
+                    if snap.get("hud_binding", binding) != binding:
+                        continue
+                    snap["event"] = "hud_heartbeat"
+                    yield f"event: state\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
         finally:
             rt.event_bus.unsubscribe_sse(q)
 
@@ -242,7 +259,10 @@ def build_hud_router(rt: Any, push) -> APIRouter:
 
     @r.post("/api/hud/ingest")
     async def hud_ingest(req: HudIngestReq) -> Dict[str, Any]:
-        rt.ingest_live_hud(req.model_dump())
+        async with rt.hud_gate:
+            data = req.model_dump()
+            rt.check_hud_binding(data)
+            rt.ingest_live_hud(data)
         snap = await push(f"hud_{req.event}")
         return {
             "ok": True,
@@ -281,25 +301,26 @@ def build_hud_router(rt: Any, push) -> APIRouter:
 
     @r.get("/api/models/zoo")
     async def get_models_zoo() -> Dict[str, Any]:
-        return rt.monitor.mortal_client.get_catalog()
+        return await asyncio.to_thread(rt.monitor.mortal_client.get_catalog)
 
     @r.post("/api/models/live")
     async def set_live_model(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         purpose = str(payload.get("purpose") or "live").strip().lower()
         model_id = str(payload.get("model_id") or payload.get("id") or "").strip()
-        warmup = bool(payload.get("warmup", False))
+        warmup = bool(payload.get("warmup", True))
         if not model_id:
             raise HTTPException(status_code=400, detail="model_id is required")
         try:
             if purpose in ("review", "simulate", "baseline"):
-                reg = rt.monitor.mortal_client._registry_mod()
-                out = reg.select(purpose, model_id)
+                out = await asyncio.to_thread(rt.monitor.mortal_client.select_role, purpose, model_id)
                 await push("model_selected")
                 return {"ok": True, "purpose": purpose, "model_id": model_id, **out}
+            if purpose != "live":
+                raise ValueError("不支持的模型用途")
             res = await asyncio.to_thread(rt.monitor.mortal_client.set_live_model, model_id, warmup=warmup)
         except (ValueError, SystemExit) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        rt.monitor.invalidate_recommendation()
+        rt.monitor.sync_model_revision()
         rt.monitor._record_trace("ENGINE", f"实时/HUD 模型已切换为: {model_id}")
         await push("live_model_changed")
         return {
@@ -316,7 +337,10 @@ def build_hud_router(rt: Any, push) -> APIRouter:
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="preferences object is required")
         persist = str(getattr(rt, "profile", "default")).strip().lower() == "default"
-        updated = rt.hud_prefs.update(payload, persist=persist)
+        try:
+            updated = rt.hud_prefs.update(payload, persist=persist)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=500, detail="HUD 设置保存失败，请检查配置格式和目录写入权限") from exc
         await push("hud_preferences_updated")
         return {"ok": True, "preferences": updated}
 

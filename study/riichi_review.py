@@ -42,7 +42,7 @@ MORTAL = "http://127.0.0.1:8790"
 MODELS_ROOT = Path(os.environ.get("MODELS_DIR") or os.environ.get("RIICHI_MODELS") or (_DATA_HOME / "models"))
 DEFAULT_ENGINE = "mortal-v3-b40c192"
 LOCAL_ENGINES = ("mortal-s42", "mortal-s42-onnx")
-REVIEW_VERSION = 1
+REVIEW_VERSION = 2
 TOP_N = 8
 
 TILE34 = (
@@ -251,6 +251,8 @@ def kyoku_results(events: List[Dict[str, Any]], seat: int) -> List[Dict[str, Any
         if t == "start_kyoku":
             cur = {"kyoku": kyoku_label(ev), "oya": ev.get("oya"), "delta": 0, "result": ""}
             out.append(cur)
+        elif cur and t == "reach_accepted" and ev.get("actor") == seat:
+            cur["delta"] -= 1000
         elif cur and t == "hora":
             d = (ev.get("deltas") or [0, 0, 0, 0])[seat]
             cur["delta"] += d
@@ -458,14 +460,14 @@ def game_stats(events: List[Dict[str, Any]], seat: int) -> Dict[str, Any]:
          "call_win": 0, "draw": 0, "draw_tenpai": 0, "draw_known": 0, "win_points": 0, "dealin_points": 0,
          "win_junme": 0, "oya_kyoku": 0, "oya_win": 0, "final_score": None, "rank": None}
     scores: Optional[List[int]] = None
-    reached = called = False
+    reached = called = dealt_in = False
     junme = 0
     for ev in events:
         t = ev.get("type")
         if t == "start_kyoku":
             g["kyoku"] += 1
             scores = list(ev.get("scores") or [25000] * 4)
-            reached = called = False
+            reached = called = dealt_in = False
             junme = 0
             if ev.get("oya") == seat:
                 g["oya_kyoku"] += 1
@@ -496,7 +498,10 @@ def game_stats(events: List[Dict[str, Any]], seat: int) -> Dict[str, Any]:
                 g["call_win"] += 1 if called else 0
                 g["oya_win"] += 1 if g.get("_oya") == seat else 0
             elif ev.get("target") == seat:
-                g["dealin"] += 1
+                # A single discard may pay several winners in the same hand.
+                if not dealt_in:
+                    g["dealin"] += 1
+                    dealt_in = True
                 g["dealin_points"] += -min(0, d[seat])
         elif t == "ryukyoku":
             d = list(ev.get("deltas") or [0, 0, 0, 0])
@@ -523,15 +528,30 @@ def tactical_stats(seat: int, folder: Optional[str]) -> Dict[str, Any]:
     for it in list_replays()["items"]:
         if folder is not None and it["folder"] != folder:
             continue
+        # Legacy live feeds lack the complete settlement data of an official replay.
+        name = it["name"].lower()
+        if name.startswith("live_match_") and name.endswith(".jsonl"):
+            continue
         try:
-            evs = [json.loads(l) for l in load_events(Path(it["path"]))]
-        except Exception:
+            evs = [json.loads(line) for line in load_events(Path(it["path"]))]
+            if not all(isinstance(e, dict) and isinstance(e.get("type"), str) for e in evs):
+                continue
+            if not any(e["type"] == "start_kyoku" for e in evs):
+                continue
+            for ev in evs:
+                for field in ("seat", "actor", "target", "oya"):
+                    if field in ev and (type(ev[field]) is not int or not 0 <= ev[field] < 4):
+                        raise ValueError("Invalid replay seat")
+                for field in ("scores", "deltas"):
+                    values = ev.get(field)
+                    if values is not None and (not isinstance(values, list) or len(values) not in (3, 4)
+                                               or not all(type(v) is int for v in values)):
+                        raise ValueError("Invalid replay scores")
+            g = game_stats(evs, seat)
+            g.update(name=it["name"], path=it["path"], folder=it["folder"], mtime_ms=it["mtime_ms"],
+                     complete=any(e["type"] == "end_game" for e in evs))
+        except (OSError, ValueError, TypeError, LookupError, ArithmeticError, RecursionError):
             continue
-        if not any(e.get("type") == "start_kyoku" for e in evs):
-            continue
-        g = game_stats(evs, seat)
-        g.update(name=it["name"], path=it["path"], folder=it["folder"], mtime_ms=it["mtime_ms"],
-                 complete=any(e.get("type") == "end_game" for e in evs))
         games.append(g)
     tot = {k: sum(g[k] for g in games) for k in STAT_KEYS}
     ranks = [g["rank"] for g in games if g["rank"] and g["complete"]]

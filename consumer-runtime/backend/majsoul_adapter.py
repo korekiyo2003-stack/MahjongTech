@@ -12,16 +12,19 @@
      mhm.action.click_list / Win32 客户端窗口 / 回调总线）。
   3. 保留并升级 `AIDispatchExecutor`，支持全活跃 flow 轮询与闭环回写。
 
-参考实现：D:\\LocalAI\\1728729701\\core\\mhm\\playwright.py
+
 """
 
 from __future__ import annotations
+
+from backend.service_health import faults, atomic_text
 
 import ctypes
 import ctypes.wintypes as wintypes
 import json
 import logging
 import os
+from backend.hud_config import PROXY
 import re
 import sys
 import threading
@@ -76,7 +79,7 @@ class ClientBridgeState:
     """ClientBridge 对外暴露的状态快照。"""
 
     proxy_host: str = "127.0.0.1"
-    proxy_port: int = 7878
+    proxy_port: int = PROXY
     relay_connected: bool = False          # WebSocket 是否已建立（addons.activated_flows 非空）
     game_window_title: str = ""
     game_pid: Optional[int] = None
@@ -187,8 +190,8 @@ def _ensure_dpi_aware() -> None:
         return
     try:
         ctypes.windll.user32.SetProcessDPIAware()
-    except Exception:
-        pass
+    except Exception as exc:
+        faults.record("window.dpi", exc)
     _DPI_AWARE_DONE = True
 
 
@@ -273,8 +276,8 @@ def _win32_normal_rect_for_hwnd(hwnd: int) -> Optional[Tuple[int, int, int, int]
         h = int(rc.bottom - rc.top)
         if w > 0 and h > 0:
             return (int(rc.left), int(rc.top), w, h)
-    except Exception:
-        pass
+    except Exception as exc:
+        faults.record("window.bounds", exc)
     return None
 
 
@@ -301,15 +304,12 @@ def enrich_window_info(win: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
-def check_proxy_alive(host: str = "127.0.0.1", port: int = 7878) -> bool:
-    """检测代理端口是否存活（TCP 直连探测）。"""
-    import socket
-
+def check_proxy_alive(host: str = "127.0.0.1", port: int = PROXY) -> bool:
+    """Verify the configured relay identity, including after a port change."""
+    from backend.service_health import relay_url, probe
     try:
-        sock = socket.create_connection((host, port), timeout=2)
-        sock.close()
-        return True
-    except (OSError, socket.timeout):
+        return probe("relay", relay_url(host, port))["status"] == "running"
+    except ValueError:
         return False
 
 
@@ -323,8 +323,8 @@ def _pid_process_name(pid: int) -> str:
         name = (psutil.Process(int(pid)).name() or "").lower()
         if name:
             return name
-    except Exception:
-        pass
+    except Exception as exc:
+        faults.record("window.process_lookup", exc)
     if os.name == "nt":
         try:
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -338,8 +338,8 @@ def _pid_process_name(pid: int) -> str:
                         return Path(buf.value).name.lower()
                 finally:
                     k32.CloseHandle(h)
-        except Exception:
-            pass
+        except Exception as exc:
+            faults.record("window.process_name", exc)
     return ""
 
 
@@ -356,8 +356,8 @@ def purge_stale_window_caches() -> int:
                 for hw in dead:
                     store.pop(hw, None)
                     removed += 1
-    except Exception:
-        pass
+    except Exception as exc:
+        faults.record("window.cache_cleanup", exc)
     return removed
 
 
@@ -448,8 +448,8 @@ def get_game_window_info() -> Dict[str, Any]:
                 for row in csv.reader(out.splitlines()):
                     if len(row) >= 2 and row[1].isdigit():
                         matched_pids.add(int(row[1]))
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.process_list", exc)
 
         candidates: List[Tuple[bool, bool, int, bool, int, int, str]] = []
 
@@ -534,8 +534,8 @@ def get_game_window_info() -> Dict[str, Any]:
                 }
         elif matched_pids:
             info["pid"] = sorted(matched_pids)[0]
-    except Exception:
-        pass
+    except Exception as exc:
+        faults.record("window.detect", exc)
     return info
 
 
@@ -1012,6 +1012,8 @@ class InteractionLayerBridge:
             Path(playwright_data_dir) if playwright_data_dir is not None else DEFAULT_PLAYWRIGHT_DATA_DIR
         )
         self.on_command = on_command
+        # Shared by the direct executor, Monitor, and automatic navigation.
+        self.input_allowed: Optional[Callable[[], bool]] = None
         self._page: Any = None
         self._lock = threading.RLock()
         self._history: Deque[CoordinateCommand] = deque(maxlen=200)
@@ -1097,6 +1099,24 @@ class InteractionLayerBridge:
                 self.enable_os_input = bool(enable_os_input)
         return self.target_layer
 
+    def require_input(self) -> None:
+        if self.input_allowed is not None and not self.input_allowed():
+            raise RuntimeError("Input disabled by read-only mode or emergency stop")
+
+    def clear_pending_input(self) -> None:
+        with self._lock:
+            action_mod.click_list.clear()
+            action_mod.do_autohu = False
+
+    def _queue_input(self, command: CoordinateCommand) -> None:
+        with self._lock:
+            self.require_input()
+            if len(action_mod.click_list) >= 256:
+                del action_mod.click_list[:128]
+            action_mod.click_list.append(command.coord_16x9)
+            if command.autohu:
+                action_mod.do_autohu = True
+
     def resolve_viewport(self) -> Dict[str, Any]:
         """解析当前视口尺寸与 16x9 缩放系数（对齐 playwright.py: scale = width / 16）。"""
         with self._lock:
@@ -1109,8 +1129,8 @@ class InteractionLayerBridge:
                 vp = getattr(page, "viewport_size", None)
                 if isinstance(vp, dict) and vp.get("width") and vp.get("height"):
                     vw, vh = int(vp["width"]), int(vp["height"])
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.viewport", exc)
             return {
                 "source": "playwright",
                 "origin_x": 0.0,
@@ -1266,19 +1286,19 @@ class InteractionLayerBridge:
                 best_child.sort(reverse=True)
                 target = best_child[0][2]
                 return (target, int(client_x), int(client_y))
-        except Exception:
-            pass
+        except Exception as exc:
+            faults.record("window.child_lookup", exc)
         return (int(hwnd), int(client_x), int(client_y))
 
-    @classmethod
     def _send_win32_background_click(
-        cls,
+        self,
         hwnd: int,
         client_x: int,
         client_y: int,
         click_delay_ms: int = 50,
     ) -> Dict[str, Any]:
         """Deliver mouse move/down/up directly to HWND client queue via PostMessageW (no focus steal)."""
+        self.require_input()
         if os.name != "nt":
             raise RuntimeError("Win32 PostMessage is only supported on Windows")
         if not hwnd:
@@ -1288,7 +1308,7 @@ class InteractionLayerBridge:
         if not u32.IsWindow(wintypes.HWND(hwnd_int)):
             raise RuntimeError(f"Game HWND {hwnd_int} is no longer valid")
 
-        target_hwnd, tx, ty = cls._resolve_background_target_hwnd(hwnd_int, int(client_x), int(client_y))
+        target_hwnd, tx, ty = self._resolve_background_target_hwnd(hwnd_int, int(client_x), int(client_y))
         lparam = wintypes.LPARAM(((int(ty) & 0xFFFF) << 16) | (int(tx) & 0xFFFF))
 
         WM_MOUSEMOVE = 0x0200
@@ -1297,9 +1317,11 @@ class InteractionLayerBridge:
         MK_LBUTTON = 0x0001
 
         target_handle = wintypes.HWND(target_hwnd)
+        self.require_input()
         ok_move = bool(u32.PostMessageW(target_handle, WM_MOUSEMOVE, wintypes.WPARAM(0), lparam))
         _before_down()
         if not hasattr(_input_guard,"receipts"): _input_guard.receipts=[]
+        self.require_input()
         _input_guard.press_time=time.monotonic()
         ok_down = bool(u32.PostMessageW(target_handle, WM_LBUTTONDOWN, wintypes.WPARAM(MK_LBUTTON), lparam))
         time.sleep(max(0.015, min(0.12, float(click_delay_ms) / 1000.0)))
@@ -1324,9 +1346,8 @@ class InteractionLayerBridge:
             "client_xy": [int(tx), int(ty)],
         }
 
-    @classmethod
     def _send_win32_click(
-        cls,
+        self,
         sx: int,
         sy: int,
         hwnd: Optional[int] = None,
@@ -1337,12 +1358,13 @@ class InteractionLayerBridge:
         background_mode: str = "auto",
         minimized: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        self.require_input()
         if os.name != "nt":
             raise RuntimeError("Win32 mouse injection is only supported on Windows")
         _ensure_dpi_aware()
         u32 = ctypes.windll.user32
         mode = str(background_mode or "auto").strip().lower()
-        if mode not in cls.VALID_BACKGROUND_MODES:
+        if mode not in self.VALID_BACKGROUND_MODES:
             mode = "auto"
         if hwnd:
             hwnd_int = int(hwnd)
@@ -1359,7 +1381,7 @@ class InteractionLayerBridge:
                         cx_rel, cy_rel = int(pt.x), int(pt.y)
                     else:
                         cx_rel, cy_rel = int(sx), int(sy)
-                return cls._send_win32_background_click(hwnd_int, cx_rel, cy_rel)
+                return self._send_win32_background_click(hwnd_int, cx_rel, cy_rel)
             try:
                 if u32.IsIconic(hwnd):
                     u32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -1379,24 +1401,52 @@ class InteractionLayerBridge:
                         if attached:
                             u32.AttachThreadInput(cur_tid, fg_tid, False)
                     time.sleep(0.05)
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.uncover", exc)
 
         promoted_game_topmost = False
         lowered_overlays: List[Tuple[int, bool]] = []
         SWP_ZORDER_NOACT = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+
+        def _win_owner_at(px: int, py: int) -> int:
+            wg = sys.modules.get("win32gui")
+            if wg is not None:
+                try:
+                    return int(wg.WindowFromPoint((int(px), int(py))) or 0)
+                except Exception:
+                    return 0
+            try:
+                from ctypes import wintypes
+                u32_local = ctypes.WinDLL("user32")
+                u32_local.WindowFromPoint.argtypes = [wintypes.POINT]
+                u32_local.WindowFromPoint.restype = wintypes.HWND
+                return int(u32_local.WindowFromPoint(wintypes.POINT(int(px), int(py))) or 0)
+            except Exception:
+                return 0
+
+        def _is_target_or_child(owner_hwnd: int) -> bool:
+            if not owner_hwnd or not hwnd:
+                return False
+            if int(owner_hwnd) == int(hwnd):
+                return True
+            wg = sys.modules.get("win32gui")
+            if wg is not None:
+                try:
+                    return bool(wg.IsChild(int(hwnd), int(owner_hwnd)))
+                except Exception:
+                    return False
+            try:
+                return bool(u32.IsChild(ctypes.c_void_p(int(hwnd)), ctypes.c_void_p(int(owner_hwnd))))
+            except Exception:
+                return False
 
         def _ensure_target_uncovered(px: int, py: int) -> None:
             nonlocal promoted_game_topmost
             if not hwnd:
                 return
             try:
-                import win32gui
-            except Exception:
-                return
-            try:
-                owner = win32gui.WindowFromPoint((int(px), int(py)))
-                if owner == hwnd or win32gui.IsChild(hwnd, owner):
+                owner = _win_owner_at(px, py)
+                if not owner or _is_target_or_child(owner):
                     return
                 if not promoted_game_topmost:
                     was_game_top = bool(int(u32.GetWindowLongW(ctypes.c_void_p(int(hwnd)), -20)) & 0x00000008)
@@ -1408,8 +1458,8 @@ class InteractionLayerBridge:
                 seen_roots = {r for r, _ in lowered_overlays}
                 for _ in range(4):
                     time.sleep(0.015)
-                    owner = win32gui.WindowFromPoint((int(px), int(py)))
-                    if owner == hwnd or win32gui.IsChild(hwnd, owner):
+                    owner = _win_owner_at(px, py)
+                    if _is_target_or_child(owner):
                         break
                     cover_root = int(u32.GetAncestor(ctypes.c_void_p(int(owner)), 2) or owner)
                     if not cover_root or cover_root == int(hwnd) or cover_root in seen_roots:
@@ -1430,8 +1480,8 @@ class InteractionLayerBridge:
                         0, 0, 0, 0,
                         SWP_ZORDER_NOACT,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.overlay", exc)
 
         if hwnd:
             _ensure_target_uncovered(int(sx), int(sy))
@@ -1469,12 +1519,14 @@ class InteractionLayerBridge:
                     vh = int(u32.GetSystemMetrics(79)) or int(u32.GetSystemMetrics(1))
                     ax = max(0, min(65535, int(round(((int(sx) - vx) * 65535.0) / max(1, vw - 1)))))
                     ay = max(0, min(65535, int(round(((int(sy) - vy) * 65535.0) / max(1, vh - 1)))))
-                    moved_ok = cls._send_input_mouse(
+                    self.require_input()
+                    moved_ok = self._send_input_mouse(
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         dx=ax,
                         dy=ay,
                     )
                 if not moved_ok:
+                    self.require_input()
                     u32.SetCursorPos(int(sx), int(sy))
                 # Micro-guard cursor against user's physical mouse drift only across click+dwell (~0.28s)
                 if not getattr(_input_guard,"check",None) and restore_cursor and orig_pos is not None and hasattr(u32, "ClipCursor"):
@@ -1487,6 +1539,7 @@ class InteractionLayerBridge:
             if moved:
                 # Let Unity/FairyGUI render >=2 frames of hover/rollover before pressing down
                 time.sleep(.12 if getattr(_input_guard,"hand_hover",False) else .05)
+                self.require_input()
                 chk_pt = wintypes.POINT()
                 if u32.GetCursorPos(ctypes.byref(chk_pt)):
                     drift = max(abs(int(chk_pt.x) - int(sx)), abs(int(chk_pt.y) - int(sy)))
@@ -1515,26 +1568,27 @@ class InteractionLayerBridge:
                 if hwnd and int(u32.GetForegroundWindow() or 0)!=int(hwnd):
                     raise RuntimeError("Target lost foreground before mouse down")
                 if hwnd:
-                    import win32gui
-                    owner = win32gui.WindowFromPoint((int(pt.x),int(pt.y)))
-                    if owner!=hwnd and not win32gui.IsChild(hwnd,owner):
+                    owner = _win_owner_at(int(pt.x), int(pt.y))
+                    if owner and not _is_target_or_child(owner):
                         _ensure_target_uncovered(int(pt.x), int(pt.y))
-                        owner = win32gui.WindowFromPoint((int(pt.x),int(pt.y)))
-                    if owner!=hwnd and not win32gui.IsChild(hwnd,owner):
+                        owner = _win_owner_at(int(pt.x), int(pt.y))
+                    if owner and not _is_target_or_child(owner):
                         raise RuntimeError("Another window covers the target")
             if getattr(_input_guard,"check",None) and any(u32.GetAsyncKeyState(k)&0x8000 for k in (1,2,4)):
                 raise RuntimeError("Pointer busy: button held during hover")
             if not hasattr(_input_guard,"receipts"): _input_guard.receipts=[]
+            self.require_input()
             _input_guard.press_time=time.monotonic()
-            down_ok = cls._send_input_mouse(MOUSEEVENTF_LEFTDOWN) if use_send_input else False
+            down_ok = self._send_input_mouse(MOUSEEVENTF_LEFTDOWN) if use_send_input else False
             if use_send_input and not down_ok and getattr(_input_guard,"check",None):
                 _input_guard.press_time=None
                 raise RuntimeError(f"SendInput LEFTDOWN failed (gle={ctypes.GetLastError()})")
             if not down_ok:
+                self.require_input()
                 u32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
             # Hold button down across >=3 frames so press state latches before release
             time.sleep(0.085)
-            up_ok = cls._send_input_mouse(MOUSEEVENTF_LEFTUP) if use_send_input else False
+            up_ok = self._send_input_mouse(MOUSEEVENTF_LEFTUP) if use_send_input else False
             if not up_ok:
                 u32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
@@ -1556,20 +1610,20 @@ class InteractionLayerBridge:
             if clipped and hasattr(u32, "ClipCursor"):
                 try:
                     u32.ClipCursor(None)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("window.cursor_release", exc)
             # Immediately restore game non-topmost & HUD topmost z-order after click completes
             if promoted_game_topmost and hwnd:
                 try:
                     u32.SetWindowPos(ctypes.c_void_p(int(hwnd)), ctypes.c_void_p(-2), 0, 0, 0, 0, SWP_ZORDER_NOACT)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    faults.record("window.restore_order", exc)
             for cover_root, was_top in reversed(lowered_overlays):
                 if was_top:
                     try:
                         u32.SetWindowPos(ctypes.c_void_p(int(cover_root)), ctypes.c_void_p(-1), 0, 0, 0, 0, SWP_ZORDER_NOACT)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        faults.record("window.restore_overlay", exc)
 
         if moved and restore_cursor and orig_pos is not None:
             try:
@@ -1606,9 +1660,8 @@ class InteractionLayerBridge:
             "background": False,
         }
 
-    @classmethod
     def _send_win32_wheel(
-        cls,
+        self,
         sx: int,
         sy: int,
         delta_notches: int = -4,
@@ -1619,6 +1672,7 @@ class InteractionLayerBridge:
         restore_cursor: bool = True,
     ) -> Dict[str, Any]:
         """Scroll mouse wheel at (sx, sy) / HWND client_xy using PostMessageW or SendInput."""
+        self.require_input()
         if os.name != "nt":
             raise RuntimeError("Win32 mouse wheel is only supported on Windows")
         _ensure_dpi_aware()
@@ -1628,7 +1682,7 @@ class InteractionLayerBridge:
             return {"scrolled": 0, "delivery_method": "noop", "background": False}
 
         mode = str(background_mode or "auto").strip().lower()
-        if mode not in cls.VALID_BACKGROUND_MODES:
+        if mode not in self.VALID_BACKGROUND_MODES:
             mode = "auto"
 
         if hwnd:
@@ -1643,7 +1697,7 @@ class InteractionLayerBridge:
                     if client_xy is not None
                     else (int(sx), int(sy))
                 )
-                target_hwnd, tx, ty = cls._resolve_background_target_hwnd(hwnd_int, cx_rel, cy_rel)
+                target_hwnd, tx, ty = self._resolve_background_target_hwnd(hwnd_int, cx_rel, cy_rel)
                 scr_pt = wintypes.POINT(int(tx), int(ty))
                 if u32.ClientToScreen(wintypes.HWND(target_hwnd), ctypes.byref(scr_pt)):
                     msg_sx, msg_sy = int(scr_pt.x), int(scr_pt.y)
@@ -1653,6 +1707,7 @@ class InteractionLayerBridge:
                 WM_MOUSEWHEEL = 0x020A
                 target_handle = wintypes.HWND(target_hwnd)
                 move_lp = wintypes.LPARAM(((int(ty) & 0xFFFF) << 16) | (int(tx) & 0xFFFF))
+                self.require_input()
                 u32.PostMessageW(target_handle, WM_MOUSEMOVE, wintypes.WPARAM(0), move_lp)
                 wheel_lp = wintypes.LPARAM(((int(msg_sy) & 0xFFFF) << 16) | (int(msg_sx) & 0xFFFF))
                 step_dir = 1 if notches > 0 else -1
@@ -1660,6 +1715,7 @@ class InteractionLayerBridge:
                 wp = wintypes.WPARAM(step_delta << 16)
                 sent_steps = 0
                 for _ in range(abs(notches)):
+                    self.require_input()
                     if u32.PostMessageW(target_handle, WM_MOUSEWHEEL, wp, wheel_lp):
                         sent_steps += 1
                     time.sleep(0.025)
@@ -1689,8 +1745,8 @@ class InteractionLayerBridge:
                         if attached:
                             u32.AttachThreadInput(cur_tid, fg_tid, False)
                     time.sleep(0.06)
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.wheel_focus", exc)
 
         MOUSEEVENTF_MOVE = 0x0001
         MOUSEEVENTF_WHEEL = 0x0800
@@ -1705,19 +1761,23 @@ class InteractionLayerBridge:
         vh = int(u32.GetSystemMetrics(79)) or int(u32.GetSystemMetrics(1))
         ax = max(0, min(65535, int(round(((int(sx) - vx) * 65535.0) / max(1, vw - 1)))))
         ay = max(0, min(65535, int(round(((int(sy) - vy) * 65535.0) / max(1, vh - 1)))))
-        moved_ok = cls._send_input_mouse(
+        self.require_input()
+        moved_ok = self._send_input_mouse(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             dx=ax,
             dy=ay,
         )
         if not moved_ok:
+            self.require_input()
             u32.SetCursorPos(int(sx), int(sy))
         time.sleep(0.04)
 
         step_dir = 1 if notches > 0 else -1
         for _ in range(abs(notches)):
-            ok = cls._send_input_mouse(MOUSEEVENTF_WHEEL, mouse_data=(step_dir * 120) & 0xFFFFFFFF)
+            self.require_input()
+            ok = self._send_input_mouse(MOUSEEVENTF_WHEEL, mouse_data=(step_dir * 120) & 0xFFFFFFFF)
             if not ok:
+                self.require_input()
                 u32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (step_dir * 120) & 0xFFFFFFFF, 0)
             time.sleep(0.03)
 
@@ -1730,9 +1790,8 @@ class InteractionLayerBridge:
             "background": False,
         }
 
-    @classmethod
     def _send_win32_drag(
-        cls,
+        self,
         sx0: int,
         sy0: int,
         sx1: int,
@@ -1744,6 +1803,7 @@ class InteractionLayerBridge:
         restore_cursor: bool = True,
     ) -> Dict[str, Any]:
         """Smooth foreground pointer drag from (sx0, sy0) to (sx1, sy1) for Unity ScrollRect lists."""
+        self.require_input()
         if os.name != "nt":
             raise RuntimeError("Win32 mouse drag is only supported on Windows")
         _ensure_dpi_aware()
@@ -1769,8 +1829,8 @@ class InteractionLayerBridge:
                         if attached:
                             u32.AttachThreadInput(cur_tid, fg_tid, False)
                     time.sleep(0.06)
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.drag_focus", exc)
 
         MOUSEEVENTF_MOVE = 0x0001
         MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -1788,21 +1848,29 @@ class InteractionLayerBridge:
         def _abs_move(x: float, y: float) -> None:
             ax = max(0, min(65535, int(round(((x - vx) * 65535.0) / max(1, vw - 1)))))
             ay = max(0, min(65535, int(round(((y - vy) * 65535.0) / max(1, vh - 1)))))
-            if not cls._send_input_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, dx=ax, dy=ay):
+            if not self._send_input_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, dx=ax, dy=ay):
+                self.require_input()
                 u32.SetCursorPos(int(round(x)), int(round(y)))
 
+        self.require_input()
         _abs_move(float(sx0), float(sy0))
         time.sleep(0.04)
-        if not cls._send_input_mouse(MOUSEEVENTF_LEFTDOWN):
+        self.require_input()
+        if not self._send_input_mouse(MOUSEEVENTF_LEFTDOWN):
+            self.require_input()
             u32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
         n_steps = max(3, int(steps))
         step_sleep = max(0.01, float(duration_sec) / float(n_steps))
-        for i in range(1, n_steps + 1):
-            t = i / float(n_steps)
-            _abs_move(sx0 + (sx1 - sx0) * t, sy0 + (sy1 - sy0) * t)
-            time.sleep(step_sleep)
-        if not cls._send_input_mouse(MOUSEEVENTF_LEFTUP):
-            u32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        try:
+            for i in range(1, n_steps + 1):
+                self.require_input()
+                t = i / float(n_steps)
+                _abs_move(sx0 + (sx1 - sx0) * t, sy0 + (sy1 - sy0) * t)
+                time.sleep(step_sleep)
+        finally:
+            # A stop cancels movement, but must always release an already held button.
+            if not self._send_input_mouse(MOUSEEVENTF_LEFTUP):
+                u32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
         time.sleep(0.05)
 
         if restore_cursor and orig_pos is not None:
@@ -1833,26 +1901,26 @@ class InteractionLayerBridge:
         cmd.target_layer = effective
 
         try:
+            self.require_input()
             if self.sync_mhm_click_list:
-                if len(action_mod.click_list) >= 256:
-                    del action_mod.click_list[:128]
-                action_mod.click_list.append(cmd.coord_16x9)
-                if cmd.autohu:
-                    action_mod.do_autohu = True
+                self._queue_input(cmd)
 
             if effective == "playwright":
                 if self._page is not None:
+                    self.require_input()
                     self._page.mouse.move(x=px, y=py)
                     if self.move_pause_sec > 0:
                         time.sleep(self.move_pause_sec)
+                    self.require_input()
                     self._page.mouse.click(x=px, y=py, delay=self.click_delay_ms)
                     if cmd.autohu:
                         try:
+                            self.require_input()
                             self._page.evaluate(
                                 "() => { if (typeof view !== 'undefined' && view.DesktopMgr && view.DesktopMgr.Inst) view.DesktopMgr.Inst.setAutoHule(true); }"
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            faults.record("window.optional_action", exc)
                 elif self.target_layer == "auto" and self.sync_mhm_click_list:
                     pass
                 else:
@@ -1911,8 +1979,8 @@ class InteractionLayerBridge:
         if self.on_command is not None:
             try:
                 self.on_command(cmd)
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.command_report", exc)
         return cmd
 
     def dispatch_commands(self, commands: Sequence[CoordinateCommand]) -> List[CoordinateCommand]:
@@ -1968,7 +2036,9 @@ class InteractionLayerBridge:
             vp = self.resolve_viewport()
             px = (float(vx_1280) / 1280.0) * float(vp["width"])
             py = (float(vy_720) / 720.0) * float(vp["height"])
+            self.require_input()
             self._page.mouse.move(x=px, y=py)
+            self.require_input()
             self._page.mouse.click(x=px, y=py, delay=self.click_delay_ms)
             with self._lock:
                 self._stats["playwright_clicks"] += 1
@@ -2059,7 +2129,9 @@ class InteractionLayerBridge:
             vp = self.resolve_viewport()
             px = (float(vx_1280) / 1280.0) * float(vp["width"])
             py = (float(vy_720) / 720.0) * float(vp["height"])
+            self.require_input()
             self._page.mouse.move(x=px, y=py)
+            self.require_input()
             self._page.mouse.wheel(0, -int(delta_notches) * 120)
             return {
                 "ok": True,
@@ -2117,10 +2189,15 @@ class InteractionLayerBridge:
             vp = self.resolve_viewport()
             x0, y0 = (vx0_1280 / 1280.0) * float(vp["width"]), (vy0_720 / 720.0) * float(vp["height"])
             x1, y1 = (vx1_1280 / 1280.0) * float(vp["width"]), (vy1_720 / 720.0) * float(vp["height"])
+            self.require_input()
             self._page.mouse.move(x0, y0)
+            self.require_input()
             self._page.mouse.down()
-            self._page.mouse.move(x1, y1, steps=10)
-            self._page.mouse.up()
+            try:
+                self.require_input()
+                self._page.mouse.move(x1, y1, steps=10)
+            finally:
+                self._page.mouse.up()
             return {"ok": True, "target": "playwright"}
         info = self._send_win32_drag(
             int(s0[0]),
@@ -2808,30 +2885,32 @@ def load_coord_offsets(path: Optional[Path] = None) -> Dict[str, Any]:
     global _COORD_OFFSETS_CACHE
     target = Path(path) if path is not None else DEFAULT_COORD_OFFSETS_PATH
     with _COORD_OFFSETS_LOCK:
-        mtime_ns: Optional[int] = None
-        if target.exists():
-            try:
-                mtime_ns = target.stat().st_mtime_ns
-            except OSError:
-                mtime_ns = None
-        if _COORD_OFFSETS_CACHE is not None and _COORD_OFFSETS_CACHE[0] == str(target) and _COORD_OFFSETS_CACHE[1] == mtime_ns:
-            return json.loads(json.dumps(_COORD_OFFSETS_CACHE[2]))
-        if target.exists():
-            try:
-                parsed = json.loads(target.read_text(encoding="utf-8"))
-                cfg = _normalize_coord_offsets(parsed)
-                _COORD_OFFSETS_CACHE = (str(target), mtime_ns, cfg)
-                return json.loads(json.dumps(cfg))
-            except Exception as exc:
-                _logger.warning("Failed to read coord_offsets from %s: %s", target, exc)
-        cfg = _normalize_coord_offsets(None)
+        cached = _COORD_OFFSETS_CACHE
+        if cached is not None and cached[0] != str(target):
+            cached = None
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            mtime_ns = target.stat().st_mtime_ns
-        except Exception:
-            pass
-        _COORD_OFFSETS_CACHE = (str(target), mtime_ns, cfg)
+            try:
+                stamp = target.stat().st_mtime_ns
+            except FileNotFoundError:
+                cfg = _normalize_coord_offsets(None)
+                try:
+                    atomic_text(target, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", create_only=True)
+                except FileExistsError:
+                    if not target.is_file():
+                        raise
+                stamp = target.stat().st_mtime_ns
+            if cached is not None and stamp == cached[1]:
+                return json.loads(json.dumps(cached[2]))
+            parsed = json.loads(target.read_text(encoding="utf-8-sig"))
+            if not isinstance(parsed, dict):
+                raise ValueError("Expected coordinate settings")
+            cfg = _normalize_coord_offsets(parsed)
+            json.dumps(cfg, allow_nan=False)
+        except (OSError, ValueError, TypeError, OverflowError, AttributeError) as exc:
+            faults.record("window.calibration_read", exc)
+            return json.loads(json.dumps(cached[2])) if cached else _normalize_coord_offsets(None)
+        faults.recovered("window.calibration_read")
+        _COORD_OFFSETS_CACHE = (str(target), stamp, cfg)
         return json.loads(json.dumps(cfg))
 
 
@@ -2840,12 +2919,8 @@ def save_coord_offsets(cfg: Dict[str, Any], path: Optional[Path] = None) -> Dict
     target = Path(path) if path is not None else DEFAULT_COORD_OFFSETS_PATH
     normalized = _normalize_coord_offsets(cfg)
     with _COORD_OFFSETS_LOCK:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(normalized, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        tmp.replace(target)
-        mtime_ns = target.stat().st_mtime_ns
-        _COORD_OFFSETS_CACHE = (str(target), mtime_ns, normalized)
+        atomic_text(target, json.dumps(normalized, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+        _COORD_OFFSETS_CACHE = (str(target), target.stat().st_mtime_ns, normalized)
     return normalized
 
 
@@ -3331,28 +3406,12 @@ class RealClientExecutor(MajsoulExecutor):
 
     def _capture_native_rgb(self,win):
         if os.name=="nt":
-            import win32gui,win32ui,numpy as np
-            from PIL import Image
+            from backend.screen_vision import _capture_client_rgb_ctypes_gdi
             hwnd=int(win["hwnd"])
             _,_,w,h=win["client_rect"]
-            dc=win32gui.GetDC(hwnd)
-            src=dst=bmp=old=None
-            try:
-                src=win32ui.CreateDCFromHandle(dc)
-                dst=src.CreateCompatibleDC()
-                bmp=win32ui.CreateBitmap()
-                bmp.CreateCompatibleBitmap(src,w,h)
-                old=dst.SelectObject(bmp)
-                if ctypes.windll.user32.PrintWindow(ctypes.c_void_p(hwnd),ctypes.c_void_p(dst.GetSafeHdc()),3):
-                    raw=np.frombuffer(bmp.GetBitmapBits(True),dtype=np.uint8).reshape(h,w,4)[:,:,2::-1]
-                    if raw[::16,::16].std()>2:
-                        return raw
-            finally:
-                if old is not None:dst.SelectObject(old)
-                if bmp:win32gui.DeleteObject(bmp.GetHandle())
-                if dst:dst.DeleteDC()
-                if src:src.DeleteDC()
-                win32gui.ReleaseDC(hwnd,dc)
+            raw = _capture_client_rgb_ctypes_gdi(hwnd, int(w), int(h))
+            if raw is not None:
+                return raw
         raise RuntimeError("Blank native capture")
 
     VISUAL_THRESHOLD = 0.85
@@ -3770,8 +3829,8 @@ class RealClientExecutor(MajsoulExecutor):
                         self._roi_counter=getattr(self,'_roi_counter',0)+1
                         Image.fromarray(_diag_rgb[int(.62*dh):int(.87*dh),int(.16*dw):int(.88*dw)]).save(path,compress_level=1)
                         path.with_suffix(".json").write_text(json.dumps(dict(action=kind,result=dict(verification_status="rejected",intent=_intent(kind),reason=f"deadline:{reason}"),client=[dw,dh],ts=time.time())),encoding="utf8")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        faults.record("window.diagnostic_image", exc)
                 raise RuntimeError(f"Prompt deadline exceeded ({reason})")
             if state()!=before:
                 raise RuntimeError("Context changed while awaiting button row")
@@ -4071,6 +4130,7 @@ class RealClientExecutor(MajsoulExecutor):
         return snap, rgb
 
     def send_action(self, action: Dict[str, Any]) -> bool:
+        self.interaction.require_input()
         _input_guard.receipts=[]
         _input_guard.press_time=None
         _input_guard.last_target=None
@@ -4247,9 +4307,7 @@ class RealClientExecutor(MajsoulExecutor):
         win32_error: Optional[str] = None
 
         if not can_win32 and self.interaction.sync_mhm_click_list:
-            if len(action_mod.click_list) >= 256:
-                del action_mod.click_list[:128]
-            action_mod.click_list.append(cmd.coord_16x9)
+            self.interaction._queue_input(cmd)
 
         if can_win32 and any(str(c.get("slot_label","")).startswith("candidates") and
                              not (c.get("choice") or {}).get("resolved")
@@ -4379,9 +4437,7 @@ class RealClientExecutor(MajsoulExecutor):
                 target_layer=delivery_mode,
             )
             if not can_win32 and self.interaction.sync_mhm_click_list:
-                if len(action_mod.click_list) >= 256:
-                    del action_mod.click_list[:128]
-                action_mod.click_list.append(sec_cmd.coord_16x9)
+                self.interaction._queue_input(sec_cmd)
             if delivery_mode == "win32" and (sec_screen is not None or sec_client is not None):
                 primary_hit=cv_ground_info
                 if not action.get("_resume_choice") and _input_guard.press_time is not None:
@@ -4452,8 +4508,8 @@ class RealClientExecutor(MajsoulExecutor):
         if self.interaction.on_command is not None:
             try:
                 self.interaction.on_command(cmd)
-            except Exception:
-                pass
+            except Exception as exc:
+                faults.record("window.delivery_report", exc)
 
         with self._lock:
             self._send_stats["total_sent"] += 1

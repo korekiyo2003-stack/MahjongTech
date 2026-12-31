@@ -18,6 +18,8 @@ Replaces rigid 1280x720 pixel coordinates and narrow ROIs with modern visual ana
 
 from __future__ import annotations
 
+from backend.service_health import faults
+
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import hashlib
@@ -69,8 +71,8 @@ def get_compute_device() -> Optional[Any]:
                 _ = torch.zeros((1, 1, 2, 2), device=dev).sum().item()
                 _CACHED_TORCH_DEVICE = dev
                 return dev
-        except Exception:
-            pass
+        except Exception as exc:
+            faults.record("vision.compute_fallback", exc)
         _CACHED_TORCH_DEVICE = torch.device("cpu")
         return _CACHED_TORCH_DEVICE
 
@@ -1036,22 +1038,33 @@ class InGameBoardVisionLocator:
         chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
 
         # Tile faces thresholded per isolated SkinVisualProfile
-        ivory = (luma >= float(getattr(profile, "ivory_luma_min", 148.0))) & (chroma <= float(getattr(profile, "ivory_chroma_max", 72.0)))
-        if riichi:
-            # Dimmed tiles support geometry only. A click still requires a bright face.
-            ivory |= (luma >= 78) & (chroma <= 24)
-        elif meld:
-            # Kuikae-blocked post-call tiles are neutral grey (luma ~100-135, chroma <=18);
-            # avoid merging dark blue-grey tabletop art (luma 78-95) into observed_span during meld_confidence!
-            ivory |= (luma >= 96) & (chroma <= 18)
+        if prof_id == "dark_tile_face":
+            dark_body = (luma >= 10.0) & (luma <= 92.0) & (chroma <= 58.0)
+            gold_white_stroke = (luma >= 150.0) & (r >= b - 8.0)
+            ivory = dark_body | gold_white_stroke
+        else:
+            ivory = (luma >= float(getattr(profile, "ivory_luma_min", 148.0))) & (chroma <= float(getattr(profile, "ivory_chroma_max", 72.0)))
+            if riichi:
+                # Dimmed tiles support geometry only. A click still requires a bright face.
+                ivory |= (luma >= 78) & (chroma <= 24)
+            elif meld:
+                # Kuikae-blocked post-call tiles are neutral grey (luma ~100-135, chroma <=18);
+                # avoid merging dark blue-grey tabletop art (luma 78-95) into observed_span during meld_confidence!
+                ivory |= (luma >= 96) & (chroma <= 18)
         vx_edge = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
-        edge_score = (vx_edge >= 16.0) & (luma >= 110.0)
+        if prof_id == "dark_tile_face":
+            edge_score = (vx_edge >= 18.0) & (luma >= 10.0) & (chroma <= 68.0)
+        else:
+            edge_score = (vx_edge >= 16.0) & (luma >= 110.0)
 
         row_ivory = ivory.mean(axis=1)
         row_edges = edge_score.mean(axis=1)
         # Restrict vertical energy to central 80% columns so side chat/avatars don't skew row detection
         x_mid0, x_mid1 = int(fw * 0.08), int(fw * 0.92)
-        row_energy = 1.6 * ivory[:, x_mid0:x_mid1].mean(axis=1) + 0.9 * edge_score[:, x_mid0:x_mid1].mean(axis=1)
+        if prof_id == "dark_tile_face":
+            row_energy = 1.0 * ivory[:, x_mid0:x_mid1].mean(axis=1) + 2.0 * edge_score[:, x_mid0:x_mid1].mean(axis=1)
+        else:
+            row_energy = 1.6 * ivory[:, x_mid0:x_mid1].mean(axis=1) + 0.9 * edge_score[:, x_mid0:x_mid1].mean(axis=1)
 
         # Smooth vertically
         ker_h = max(5, int(round(fh * 0.015)))
@@ -1240,7 +1253,7 @@ class InGameBoardVisionLocator:
         # overhang beyond the tsumo tile, skip comb-shifting so we never slide bx0 right by 1 tile onto tile[1].
         _clean_13_left = (
             eff_n >= 13
-            and bx0 >= int(round(fw * 0.115))
+            and bx0 >= int(round(fw * 0.115)) - 2  # allow antialiased edges at small sizes
             and base_w <= (eff_n + (1.75 if has_tsumo else 0.55)) * pitch
         )
         _overhang_13 = eff_n >= 13 and base_w > (eff_n + (1.75 if has_tsumo else 0.55)) * pitch
@@ -1887,11 +1900,30 @@ def hand_alignment(before,after,hit,offset=None):
         return False,"invalid tile bounds"
     def light(a):
         return a.astype(np.float32).mean(2)
-    ref=light(before[y-dy:y+dy,x-dx:x+dx])
+    ref_rgb=before[y-dy:y+dy,x-dx:x+dx].astype(np.float32)
+    ref=ref_rgb.mean(2)
+    use_channel=None
     if ref.std()<9:
-        if hit.get('tile')!='P' or ref.mean()<150:
+        # Check whether a single RGB channel or slightly wider tile crop carries real stroke contrast
+        # (pale/pastel tile skins or slightly off-center glyphs can have low central grayscale std).
+        if hit.get('tile')!='P':
+            chan_stds=ref_rgb.std(axis=(0,1))
+            best_ch=int(np.argmax(chan_stds))
+            if float(chan_stds[best_ch])>=9.0:
+                use_channel=best_ch
+                ref=ref_rgb[:,:,best_ch]
+            else:
+                dx_w=min(int(.44*(r-l)),x,w-1-x)
+                dy_w=min(int(.055*h),y,h-1-y)
+                if dx_w>dx or dy_w>dy:
+                    wide_ref=light(before[y-dy_w:y+dy_w,x-dx_w:x+dx_w])
+                    if wide_ref.size and float(wide_ref.std())>=9.0:
+                        dx,dy=dx_w,dy_w
+                        ref=wide_ref
+    if ref.std()<9:
+        if ref.mean()<150:
             return False,"reference has no glyph"
-        # Track a blank face by its two vertical edges and uninterrupted bright interior.
+        # Track a blank/glare-washed ivory tile face by its two vertical tile seams and uninterrupted bright interior.
         height=b-t
         start=max(0,int(y-1.25*height))
         end=min(h,int(y+.85*height))
@@ -1899,7 +1931,7 @@ def hand_alignment(before,after,hit,offset=None):
         centers=[]
         for image in (before,after):
             stripe=light(image[start:end,x-dx:x+dx])
-            # Allow subtle dora sheen / hover shading on blank Haku (P) without splitting on 1-3px glare lines
+            # Allow subtle dora sheen / hover shading on blank Haku (P) or glare-washed ivory tiles without splitting on 1-3px glare lines
             rows=np.flatnonzero((stripe.min(1)>140)&(stripe.std(1)<16))
             runs=[run for run in np.split(rows,np.flatnonzero(np.diff(rows)>4)+1)
                   if run.size and .62*height<=(run[-1]-run[0]+1)<=1.18*height]
@@ -1918,10 +1950,12 @@ def hand_alignment(before,after,hit,offset=None):
         if abs(centers[0]-y)>.15*height or abs(shift)>.43*height:
             return False,"blank outside slot"
         if offset is not None: offset.append(shift)
-        return True,f"white dragon dy={shift}"
+        label="white dragon" if hit.get('tile')=='P' else "bright face"
+        return True,f"{label} dy={shift}"
     start=max(0,y-dy-int(.105*h))
     end=min(h,y+dy+int(.035*h))
-    band=light(after[start:end,x-dx:x+dx])
+    band=(after[start:end,x-dx:x+dx,use_channel].astype(np.float32)
+          if use_channel is not None else light(after[start:end,x-dx:x+dx]))
     best=-1.
     shift=0
     for scale in (1.,1.06,.95,1.12):
@@ -2020,6 +2054,8 @@ try:
     from scipy.signal import fftconvolve
 except ImportError:
     fftconvolve = None  # type: ignore[assignment]
+
+_ROW_FEATURES["reach_gold_cn"] = 'c$}q^(UAlp2t>`qOvr>x$b?MDgiQFn2HhFQaqr`<>uUB&dC;H=Lj-ZVq}t9}*5$y-H*QgJNuJYw6;FM!10iF_-xjlgOntb0ankD_E>mb}gg;95XV$SMlqFlITUW&_RcWO{AC@GQ`?uD#nPM(n8@*FeRbs^Fcjb@}G3#K<jG#NxTJP<k^dYLcfjJj8=!g+vku+u7yoJnJoKIZMqOzK8r>^c;p*WU9GBJl#_gyzkK|NlGaLvlX)dlHqum%@Q9w!dhq$h})Xu{fXG)LYf!Z0e`xt`bnTMN#xQL4U36^sjJ@!|@i0x81j-Y728W9n_Q)GH<kC!(WfalIIM`>giHC`Qbbj=3X8T?E;=4@J|CN;U&qGHr%o!LrT0KS0HpXq~^QcsiZdk&E$pbG@GIy|QMMa$Kh&nvE`Fd%UInx`0!g108KYvR{vJ<{8JwmJPV$*5c<gucxc64sN;f^IbQ}!u?D9uaZA<|JM(m{t$)'
 
 @lru_cache(maxsize=48)
 def _row_template(key,sz):
@@ -2174,6 +2210,21 @@ def _read_row(rgb,intent,threshold):
                             cv_method='row_ncc',cv_score=effective_score,raw_ncc=score,color_fraction=ratio,
                             client_xy=(px,py),target_bbox=(left,round(py-54*sy),right,round(py+58*sy)))
             return match
+        def _action_hue_mask(arr, tk):
+            R, G, B = arr.transpose(2, 0, 1)
+            if tk == 'chi':
+                return (G - R > 23) & (G - B > 4) & (G > 48)
+            if tk == 'pon':
+                return (B - R > 36) & (B - G > 9) & (B > 65)
+            if tk in ('kan', 'north', 'ryukyoku'):
+                # Purple/violet button hue; reject pale pink skin/anime hair (high G / R >> B).
+                return (R - G > 22) & (B - G > 18) & (B > R - 28) & (G < 145)
+            if tk == 'riichi':
+                return (R - G > 42) & (G - B > 12) & (R - B > 78)
+            if tk == 'hora':
+                return (R - G > 45) & (R - B > 35) & (R > 95) & (G < 115) & (G - B < 10)
+            return None
+
         def _slot_color_fallback(target_key, anc_xy):
             """Language-agnostic fallback across zh-Hans / zh-Hant / ja / en using Majsoul's fixed
             relative action-bar geometry + unique per-action trapezoid base color + outlined glyph ink."""
@@ -2194,47 +2245,46 @@ def _read_row(rgb,intent,threshold):
                 if target_key == 'pass':
                     strip = rgb[round(cy_s + 38 * sy) : bot_s, left_s:right_s].astype(np.int16)
                 else:
-                    # Sample inner bottom trapezoid strip (±78*sx, +36..+56*sy) below the white lettering
-                    # and inside the slanted corners so colored tablecloths never bleed in.
                     strip = rgb[
                         round(cy_s + 36 * sy) : round(cy_s + 56 * sy),
                         round(cx_s - 78 * sx) : round(cx_s + 78 * sx),
                     ].astype(np.int16)
                 if not strip.size:
                     continue
-                R, G, B = strip.transpose(2, 0, 1)
                 if target_key == 'pass':
+                    R, G, B = strip.transpose(2, 0, 1)
                     c_mask = (np.ptp(strip, axis=2) < 45) & (strip.max(2) < 155)
                     blue_m = (B - R > 35) & (B - G > 12) & (B > 80)
                     c_ratio = float(c_mask.mean())
                     if c_ratio < 0.72 or float(blue_m.mean()) > 0.08:
                         continue
-                elif target_key == 'chi':
-                    c_ratio = float(((G - R > 23) & (G - B > 4) & (G > 48)).mean())
-                    if c_ratio < 0.62:
-                        continue
-                elif target_key == 'pon':
-                    c_ratio = float(((B - R > 36) & (B - G > 9) & (B > 65)).mean())
-                    if c_ratio < 0.62:
-                        continue
-                elif target_key in ('kan', 'north', 'ryukyoku'):
-                    c_ratio = float(((R - G > 22) & (B - G > 12)).mean())
-                    if c_ratio < 0.58:
-                        continue
-                elif target_key == 'riichi':
-                    # Saturated orange-amber trapezoid base: excludes both crimson 'hora' (G<=B)
-                    # and low-chroma beige/yellow tablecloth spotlights (R-G<=42 or R-B<=78).
-                    c_ratio = float(((R - G > 42) & (G - B > 12) & (R - B > 78)).mean())
-                    if c_ratio < 0.60:
-                        continue
-                elif target_key == 'hora':
-                    # Strict crimson red (R>95 keeps dark-purple-tinted '自摸/荣' >=0.70 while excluding dark-red avatar R~88; G-B<10 excludes orange-gold 'riichi')
-                    c_ratio = float(((R - G > 45) & (R - B > 35) & (R > 95) & (G < 115) & (G - B < 10)).mean())
-                    if c_ratio < 0.56:
-                        continue
                 else:
-                    continue
-                # Verify crisp outlined glyph lettering above the trapezoid base (rejects plain background)
+                    strip_mask = _action_hue_mask(strip, target_key)
+                    if strip_mask is None:
+                        continue
+                    c_ratio = float(strip_mask.mean())
+                    min_strip = {
+                        'chi': 0.62,
+                        'pon': 0.62,
+                        'kan': 0.58,
+                        'north': 0.58,
+                        'ryukyoku': 0.58,
+                        'riichi': 0.60,
+                        'hora': 0.56,
+                    }.get(target_key, 0.62)
+                    if c_ratio < min_strip:
+                        continue
+                    # Require matching hue across the button body band so anime hair/clothing
+                    # touching only the bottom trapezoid edge cannot false-trigger a call/riichi/hora.
+                    body = rgb[
+                        round(cy_s - 10 * sy) : round(cy_s + 30 * sy),
+                        round(cx_s - 72 * sx) : round(cx_s + 72 * sx),
+                    ].astype(np.int16)
+                    if not body.size:
+                        continue
+                    body_mask = _action_hue_mask(body, target_key)
+                    if body_mask is None or float(body_mask.mean()) < 0.35:
+                        continue
                 txt = rgb[top_s : round(cy_s + 36 * sy), round(cx_s - 102 * sx) : round(cx_s + 102 * sx)].astype(np.int16)
                 if not txt.size:
                     continue
@@ -2245,7 +2295,6 @@ def _read_row(rgb,intent,threshold):
                 if not (0.015 <= ink_ratio <= 0.48):
                     continue
                 if target_key in ('riichi', 'hora'):
-                    # Require crisp white/cream outlined calligraphy (rejects peach/orange anime skin/robes on red mats)
                     white_ink = float(((txt[:, :, 0] > 205) & (txt[:, :, 1] > 195) & (txt[:, :, 2] > 160) & dark_rim).mean())
                     if white_ink < 0.015:
                         continue
@@ -2267,6 +2316,7 @@ def _read_row(rgb,intent,threshold):
                 matched_slots.append(hit_d)
             return matched_slots[0] if len(matched_slots) == 1 else None
 
+        # A colored slot can be animated scenery. Require glyph evidence.
         locate=band(w/2+192*sx,h/2+218*sy,w/2+615*sx,h/2+428*sy)
         anchor=locate('pass') or locate('pass_cn') or locate('skip_j') or _slot_color_fallback('pass', None)
         if not anchor:
@@ -2277,7 +2327,7 @@ def _read_row(rgb,intent,threshold):
         if abs(ax-w/2-400*sx)>85*sx or abs(ay-h/2-322*sy)>65*sy:
             return reject('cancel_outside_right_slot')
         right=band(ax+125*sx,ay-250*sy,ax+766*sx,ay+80*sy)
-        if any(right(k) for k in _ROW_FEATURES if k not in ('riichi_cn','ron_cn','tsumo_cn','pass_cn','pon_cn','hora_cn')):
+        if any(right(k) for k in _ROW_FEATURES if k not in ('reach_gold_cn','riichi_cn','ron_cn','tsumo_cn','pass_cn','pon_cn','hora_cn')):
             return reject('button_right_of_cancel')
         if key=='pass':
             return anchor
@@ -2294,7 +2344,34 @@ def _read_row(rgb,intent,threshold):
                'hora':['ron','hora_cn','tsumo'],'north':['north']}.get(key,[])
         search=band(ax-1510*sx,ay-261*sy,ax+142*sx,ay+87*sy)
         hits=[m for name in names if (m:=search(name))]
-        if len(hits)!=1:
+        if not hits and key == 'riichi' and anchor.get('cv_method') == 'row_ncc':
+            # Search the row, not the table. A gold label requires an independently
+            # verified skip glyph and exactly one position aligned to its slots.
+            l,t = max(0,round(ax-1150*sx)), max(0,round(ay-98*sy))
+            r,b = round(ax-166*sx), min(h,round(ay+93*sy))
+            if r>l and b>t:
+                # Sample both phases of the downscaled text grid to avoid
+                # losing narrow glyph strokes to subpixel rounding.
+                for dy in (0, max(1,round(2*sy))):
+                    if b+dy>h:
+                        continue
+                    crop=Image.fromarray(rgb[t+dy:b+dy,l:r]).resize((round((r-l)/(4*sx)),round((b-t)/(4*sy))))
+                    red,green,blue=np.asarray(crop,dtype=np.float32).transpose(2,0,1)
+                    ink=np.clip((green-90)*1.8,0,255)*(red>155)*(red-blue>52)
+                    score,u,v,margin=_match_word(ink,"reach_gold_cn",return_margin=True)
+                    if score==-2:
+                        return reject("duplicate_label")
+                    if score>=threshold and margin>.20:
+                        px,py=round(l+u*(r-l)/crop.width),round(t+dy+v*(b-t)/crop.height)
+                        if abs(py-ay)<30*sy and min(abs(ax-px-i*338*sx) for i in (1,2,3))<45*sx:
+                            hits.append(dict(verification_status="verified",intent=key,visual_state=key,
+                                glyph="reach_gold_cn",cv_method="row_gold_ncc",cv_score=score,
+                                client_xy=(px,py),target_bbox=(round(px-106*sx),round(py-50*sy),
+                                round(px+106*sx),round(py+50*sy))))
+                            break
+        if len(hits)>1:
+            return reject('multiple_action_glyphs')
+        if not hits:
             fb_hit = _slot_color_fallback(key, (ax, ay))
             if fb_hit is not None:
                 fb_hit['cv_score'] = min(fb_hit['cv_score'], anchor['cv_score'])

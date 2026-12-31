@@ -344,7 +344,11 @@ export class Board extends DurableObject {
     if (retry) { this.sql.exec("UPDATE news SET tr=NULL, tries=0"); await this.soon(); }
     return { models: this.meta("models") ?? MODELS };
   }
-  savePart(sha, n, bytes) { this.sql.exec("INSERT INTO parts VALUES(?,?,?,?) ON CONFLICT(sha,n) DO UPDATE SET bytes=excluded.bytes, at=excluded.at", sha, n, bytes, Date.now()); }
+  savePart(sha, n, bytes) {
+    // 已发放的文件不可被重复上传的分片覆盖。客户端可以安全重试。
+    if (Object.keys(LINES).some(k => this.builds(k).some(b => b.at && b.sha256 === sha))) return;
+    this.sql.exec("INSERT INTO parts VALUES(?,?,?,?) ON CONFLICT(sha,n) DO UPDATE SET bytes=excluded.bytes, at=excluded.at", sha, n, bytes, Date.now());
+  }
   /** n = -1 时返回块数和总大小 */
   part(sha, n) {
     if (n >= 0) return this.one("SELECT bytes FROM parts WHERE sha=? AND n=?", sha, n)?.bytes ?? null;
@@ -357,12 +361,18 @@ export class Board extends DurableObject {
     const live = this.release(app), list = this.meta(LINES[app][1]) ?? (live ? [{ ...live, uploaded: live.at }] : []);
     return list.map(b => ({ ...b, state: live?.version === b.version ? "live" : b.at ? "past" : "draft" }));
   }
+  usedBuilds() {
+    return new Set(Object.keys(LINES).flatMap(k => [this.release(k)?.sha256, ...this.builds(k).map(b => b.sha256)]));
+  }
   keepBuilds(list, app) {
-    // 正在发放的和等待发放的都留着，发过的只留最近 5 个
-    let past = 0;
-    list = list.filter(b => b.state !== "past" || ++past <= 5).map(({ state, ...b }) => b);
+    // 必须按切换后的发放记录判断，旧版 state 字段在重新发放时已过期。
+    const live = this.release(app)?.version;
+    const past = list.filter(b => b.at && b.version !== live).sort((a, b) => b.at - a.at).slice(0, 5);
+    // 包可以过期清理，已经发放的版本号仍应永久对应同一份文件。
+    for (const b of list) if (b.at) this.meta(`published:${app}:${b.version}`, b.sha256);
+    list = list.filter(b => !b.at || b.version === live || past.includes(b)).map(({ state, ...b }) => b);
     this.meta(LINES[app][1], list);
-    const used = new Set(Object.keys(LINES).flatMap(k => this.builds(k)).map(b => b.sha256)); // 两端的都不能误删
+    const used = this.usedBuilds();
     for (const { sha } of this.all("SELECT sha, max(at) AS at FROM parts GROUP BY sha HAVING max(at)<?", Date.now() - DAY)) if (!used.has(sha)) this.sql.exec("DELETE FROM parts WHERE sha=?", sha);
   }
   /** 返回 ""、parts（没传完整）或 same（这个版本号已经发给别人过，内容却不一样） */
@@ -370,7 +380,8 @@ export class Board extends DurableObject {
     const r = this.one("SELECT count(*) AS count, coalesce(max(n),-1) AS last, coalesce(sum(length(bytes)),0) AS bytes FROM parts WHERE sha=?", v.sha256);
     if (r.bytes !== v.bytes || r.last !== r.count - 1) return "parts";
     const list = this.builds(app), old = list.find(b => b.version === v.version);
-    if (old?.at && old.sha256 !== v.sha256) return "same";
+    const published = this.meta(`published:${app}:${v.version}`) ?? (old?.at ? old.sha256 : null);
+    if (published && published !== v.sha256) return "same";
     if (old) { Object.assign(old, v, { uploaded: Date.now() }); if (old.state === "live") this.meta(LINES[app][0], { ...this.release(app), notes: v.notes }); }
     else list.unshift({ ...v, uploaded: Date.now(), at: 0, state: "draft" });
     this.keepBuilds(list, app);
@@ -384,20 +395,42 @@ export class Board extends DurableObject {
     this.keepBuilds(list, app);
     return true;
   }
-  publishBuild(version, app) {
-    const list = this.builds(app), b = list.find(b => b.version === version);
-    if (!b) return false;
-    b.at = Date.now();
-    this.keepBuilds(list, app);
-    this.meta(LINES[app][0], { version, sha256: b.sha256, bytes: b.bytes, notes: b.notes, at: b.at });
-    return true;
+  async verifyParts(b) {
+    const info = this.part(b.sha256, -1);
+    if (!info || info.bytes !== b.bytes) return false;
+    // 逐块校验完整 EXE，避免同版本、同大小的另一个文件被错误发放。
+    const digest = new crypto.DigestStream("SHA-256");
+    const writer = digest.getWriter();
+    for (let n = 0; n < info.count; n++) {
+      const part = this.part(b.sha256, n);
+      if (!part) { await writer.close(); return false; }
+      await writer.write(part);
+    }
+    await writer.close();
+    return Array.from(new Uint8Array(await digest.digest), x => x.toString(16).padStart(2, "0")).join("") === b.sha256;
   }
-  stopBuild(app) { const list = this.builds(app); this.keepBuilds(list, app); this.meta(LINES[app][0], null); }
+  publishBuild(version, app, sha256) {
+    // 校验期间不允许另一次上传替换分片。发布信息和清理工作在同一事务内提交。
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const list = this.builds(app), b = list.find(b => b.version === version);
+      if (!b) return false;
+      if (sha256 && sha256 !== b.sha256) return "same";
+      if (!await this.verifyParts(b)) return "parts";
+      return this.ctx.storage.transactionSync(() => {
+        b.at = Date.now();
+        this.meta(LINES[app][0], { version, sha256: b.sha256, bytes: b.bytes, notes: b.notes, at: b.at });
+        this.keepBuilds(list, app);
+        return true;
+      });
+    });
+  }
+  stopBuild(app) { const list = this.builds(app); this.meta(LINES[app][0], null); this.keepBuilds(list, app); }
   dropBuild(version, app) {
     const list = this.builds(app), b = list.find(b => b.version === version);
     if (!b || b.state === "live") return false;
+    if (b.at) this.meta(`published:${app}:${b.version}`, b.sha256);
     this.keepBuilds(list.filter(x => x !== b), app);
-    this.sql.exec("DELETE FROM parts WHERE sha=?", b.sha256);
+    if (!this.usedBuilds().has(b.sha256)) this.sql.exec("DELETE FROM parts WHERE sha=?", b.sha256);
     return true;
   }
   /** 开发端程序不公开下载，只有带管理权限的才给 */

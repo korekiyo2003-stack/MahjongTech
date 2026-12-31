@@ -24,8 +24,13 @@ login-service.json
 
 # Generated encrypted pack & legacy / publisher-only binaries
 desktop/src-tauri/runtime/app.bin
+desktop/src-tauri/runtime/app-*.bin
+consumer-runtime/consumer.pid
+consumer-runtime/user_prefs.json
 admin/MahjongAdmin.exe
 release/旧版/
+release/消费端 1.1.0/
+release/消费端 1.3.4/
 
 # Backups & logs
 *.bak

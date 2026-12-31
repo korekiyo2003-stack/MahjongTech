@@ -147,14 +147,14 @@ export function PlacePanel({ runtime, locked, onToast }: { runtime: RuntimeState
         <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="也可以直接填，例如 D:\麻将科技" aria-label="新的安装位置" spellCheck={false} className="field min-w-0 flex-1 font-mono !text-[13px]" data-testid="place-path" />
         <button className={`${btn.base} ${btn.ghost}`} disabled={locked || !!busy || !path.trim()}>使用</button>
       </form>
-      <p className="mt-2 text-xs leading-5 text-ink-4">运行环境、模型、牌谱和设置都在这个文件夹里，会整个搬过去。重装系统后，选回原来的文件夹就能接着用。</p>
+      <p className="mt-2 text-xs leading-5 text-ink-4">将本软件的运行环境、模型、牌谱和设置复制到空目录，或选择已验证的旧安装目录接着使用。</p>
       {plan && (
         <Modal title="换安装位置" onClose={() => busy !== "move" && setPlan(null)}>
           <div className="p-6" data-testid="move-dialog">
             <h2 className="text-base font-semibold text-ink">{plan.adopt ? "使用这个文件夹里已有的内容" : "搬到新位置"}</h2>
             <p className="mt-3 rounded-lg bg-inset px-3 py-2 font-mono text-[13px] break-all text-ink">{plan.to}</p>
             <p className="mt-3 text-sm leading-6 text-ink-3">
-              {plan.adopt ? "这里已经有一套麻将科技，会直接用它。现在这个位置的牌谱和模型不会合并过去，原样留在原处。" : `要复制 ${formatSize(plan.bytes)}，核对无误后软件自动重新打开，再清掉旧文件夹。皮肤中继会先停止。`}
+              {plan.adopt ? "这里已有一套麻将科技，会直接使用。当前的牌谱和模型会保留在原处，不会合并。" : `将先停止中继和悬浮窗，复制约 ${formatSize(plan.bytes)}，再重新打开软件。原位置保留作备份，不会自动删除。`}
               {plan.removable && " 这是移动硬盘，拔掉以后软件会找不到内容。"}
             </p>
             {busy === "move" && (

@@ -25,6 +25,8 @@ const TAIL: u64 = 88;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicI64 = AtomicI64::new(0);
 static WHY: Mutex<String> = Mutex::new(String::new());
+// 下载完成、撤回和安装都要同时操作 ready.txt 与 new.exe。
+static STAGED: Mutex<()> = Mutex::new(());
 /// 站内一键升级向导的实时阶段："" / checking / downloading / verifying / stopping / installing / restarting / error
 static STAGE: Mutex<(&'static str, String)> = Mutex::new(("", String::new()));
 
@@ -76,6 +78,19 @@ fn sealed(path: &Path) -> Res<String> {
     Ok(version)
 }
 
+/// At first launch after a legacy in-place update, the previous binary leaves
+/// the signed package in its configured home until the new UI acknowledges it.
+/// No calls to settings, logging or os::home here (home is still resolving).
+pub(super) fn matches_installed_update(dir: &Path) -> bool {
+    let staged = dir.join("new.exe");
+    if fs::read_to_string(dir.join("ready.txt")).as_deref().ok() != Some(NOW)
+        || sealed(&staged).as_deref().ok() != Some(NOW) {
+        return false;
+    }
+    let Ok(running) = std::env::current_exe() else { return false };
+    matches!((net::sha256_file(&running), net::sha256_file(&staged)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn skipped() -> String {
     fs::read_to_string(dir().join("skip.txt")).unwrap_or_default()
 }
@@ -83,7 +98,7 @@ fn skipped() -> String {
 pub fn state() -> Value {
     let r = feed::release();
     let latest = r.as_ref().and_then(|r| r["version"].as_str()).unwrap_or(NOW).to_string();
-    let waiting = fs::read_to_string(dir().join("ready.txt")).ok().filter(|v| newer(v) && ready().is_file());
+    let waiting = fs::read_to_string(dir().join("ready.txt")).ok().filter(|v| *v == latest && newer(v) && ready().is_file());
     let (stage, stage_detail) = STAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     json!({
         "now": NOW,
@@ -132,6 +147,7 @@ fn get(app: &AppHandle) -> Res<()> {
         })?;
         set_stage(app, "verifying", "正在核验 SHA-256 完整性与官方数字签名");
         std::thread::sleep(Duration::from_millis(260));
+        let _guard = STAGED.lock().unwrap_or_else(|e| e.into_inner());
         keep(&part, version)
     })();
     BUSY.store(false, Relaxed);
@@ -155,31 +171,128 @@ fn keep(file: &Path, expect: &str) -> Res<()> {
     os::write(&dir().join("ready.txt"), v.as_bytes())
 }
 
+fn release_response(body: &Value, check: &str, now: u64) -> Option<Value> {
+    // 旧 Worker 会忽略 check，只有实时请求返回的近期签名公告可用于兼容。
+    let current = match body["kind"].as_str()? {
+        "release" => body["check"].as_str()? == check,
+        "board" => body["at"].as_u64()?.abs_diff(now) <= 60_000,
+        _ => false,
+    };
+    let release = body.get("release")?;
+    (current && (release.is_object() || release.is_null())).then(|| release.clone())
+}
+
+/// 安装前必须向主线确认，镜像和离线公告可能仍包含已撤回的版本。
+fn current_release(timeout: Duration) -> Res<Value> {
+    let check = os::token()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    for ep in super::routes::endpoints_for("overseas") {
+        let (tx, check) = (tx.clone(), check.clone());
+        std::thread::spawn(move || {
+            let url = format!("{}?check={check}", super::routes::board_url(&ep));
+            let Ok(raw) = net::fetch(&url, 4 << 20) else { return };
+            let Ok(letter) = serde_json::from_slice::<Value>(&raw) else { return };
+            let (Some(body), Some(mark)) = (letter["body"].as_str(), letter["signature"].as_str()) else { return };
+            if !login::verify(body, mark) { return; }
+            let Ok(body) = serde_json::from_str::<Value>(body) else { return };
+            if let Some(r) = release_response(&body, &check, os::now_ms()) {
+                let _ = tx.send(r);
+            }
+        });
+    }
+    drop(tx);
+    rx.recv_timeout(timeout).map_err(|_| "暂时无法确认更新是否仍在发放，已保留更新包，请联网后重试".into())
+}
+
+fn reconcile_pending(folder: &Path, release: &Value) -> Res<bool> {
+    let (mark, file) = (folder.join("ready.txt"), folder.join("new.exe"));
+    let Ok(version) = fs::read_to_string(&mark) else { return Ok(false) };
+    // 升级后的首次启动由 opened() 写入回执并清理文件。
+    if !newer(&version) { return Ok(false); }
+    if release["version"].as_str() == Some(version.as_str())
+        && fs::metadata(&file).is_ok_and(|m| Some(m.len()) == release["bytes"].as_u64())
+        && release["sha256"] == net::sha256_file(&file)?
+    {
+        return Ok(true);
+    }
+    fs::remove_file(mark).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(file);
+    Ok(false)
+}
+
+fn confirm_pending(timeout: Duration) -> Res<()> {
+    if reconcile_pending(&dir(), &current_release(timeout)?)? {
+        Ok(())
+    } else {
+        Err("更新已撤回、发生变化或文件不完整，请重新检查更新".into())
+    }
+}
+
+fn refresh() -> Res<Value> {
+    let result = feed::board(true)?;
+    let board = &result["board"];
+    // 签名公告明确撤回后立即清理。旧镜像、读本地缓存及网络失败都保留文件。
+    if result["offline"].is_null() && board["at"].as_u64().is_some_and(|at| at.abs_diff(os::now_ms()) <= 60_000) {
+        if let Some(release) = board.get("release") {
+            let _guard = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+            reconcile_pending(&dir(), release)?;
+        }
+    }
+    Ok(result)
+}
+
+// Only touch files created by this swap. In particular, an unrelated sibling
+// ending in .old must never be treated as our backup.
+fn replace_prepared(exe: &Path, staged: &Path, start: impl FnOnce(&Path) -> Res<()>) -> Res<PathBuf> {
+    let backup = exe.with_extension(format!("mt-{}-{}.old", NOW, os::token()?));
+    fs::rename(exe, &backup).map_err(|e| format!("无法保留旧版，请检查文件夹写权限：{e}"))?;
+    let attempt = fs::rename(staged, exe).map_err(|e| format!("无法替换程序：{e}"))
+        .and_then(|_| start(&backup));
+    if let Err(msg) = attempt {
+        fs::rename(&backup, exe).map_err(|e| format!("{msg}。自动恢复失败（{e}），旧程序保留在 {}", backup.display()))?;
+        return Err(msg);
+    }
+    Ok(backup)
+}
+
 /// 把程序换成等着的新版，并打开它。返回后当前进程要马上退出。
 fn swap() -> Res<()> {
     let new = ready();
     let version = sealed(&new)?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let old = exe.with_extension("old");
-    let _ = fs::remove_file(&old);
-    let _ = fs::remove_file(dir().join("opened.txt"));
-    let place = exe.parent().unwrap_or(&exe).display().to_string();
-    fs::rename(&exe, &old).map_err(|_| format!("换不了程序文件，{place} 不允许写入。请把麻将科技移到桌面或别的文件夹再更新"))?;
-    let me = std::process::id().to_string();
-    let go = fs::copy(&new, &exe).map_err(|e| format!("写不进 {place}：{e}")).and_then(|_| Command::new(&exe).args(["--after", &me]).spawn().map_err(|e| format!("新版打不开：{e}")));
-    match go {
-        Ok(child) => {
-            // 旧程序留一个看着的：新版没打开界面就换回来
-            let _ = Command::new(&old).args(["--guard", &child.id().to_string(), &version]).arg(&exe).spawn();
-            runtime::log("crash.log", &format!("{} | 更新 {NOW} → {version}", os::now_ms()));
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&exe);
-            fs::rename(&old, &exe).map_err(|_| format!("{e}。旧程序在 {}，把扩展名改回 exe 就能用", old.display()))?;
-            Err(e)
-        }
+    if !newer(&version) || !fs::read_to_string(dir().join("ready.txt")).is_ok_and(|v| v == version) {
+        return Err("待安装的版本不一致，请重新检查更新".into());
     }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Finish copying to the destination volume and verify the exact staged bytes
+    // before touching the running file. A failed copy cannot take down the old app.
+    let staged = exe.with_extension(format!("mt-{}.tmp", os::token()?));
+    let mut target = fs::File::create_new(&staged).map_err(|e| format!("请将软件放在可写目录：{e}"))?;
+    let result = (|| {
+        let mut input = fs::File::open(&new).map_err(|e| e.to_string())?;
+        std::io::copy(&mut input, &mut target).and_then(|_|target.sync_all())
+            .map_err(|e| format!("保存新版失败，原程序未改动：{e}"))?;
+        drop(target);
+        if sealed(&staged)? != version || net::sha256_file(&staged)? != net::sha256_file(&new)? {
+            return Err("复制后的版本或摘要不一致，原程序未改动".into());
+        }
+        let opened = dir().join("opened.txt");
+        if opened.exists() { fs::remove_file(opened).map_err(|e|format!("无法重置启动回执：{e}"))?; }
+        let me = std::process::id().to_string();
+        let old = replace_prepared(&exe, &staged, |backup| {
+            let mut child = Command::new(&exe).args(["--after", &me]).spawn()
+                .map_err(|e| format!("新版打不开：{e}"))?;
+            if let Err(e) = Command::new(backup).args(["--guard", &child.id().to_string(), &version]).arg(&exe).spawn() {
+                // Only the child we just launched, still waiting on --after.
+                if child.kill().is_ok() { let _ = child.wait(); }
+                return Err(format!("无法启动回退保护：{e}"));
+            }
+            Ok(())
+        })?;
+        runtime::log("crash.log", &format!("更新 {NOW} → {version}，保留 {}", old.display()));
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&staged); }
+    result
 }
 /// 由旧程序执行：--guard <新进程> <新版本> <程序位置>
 pub fn guard(args: &[String]) {
@@ -227,21 +340,16 @@ pub fn opened() {
             let _ = fs::remove_file(f);
         }
     }
-    // 守着的旧程序退出后才删得掉，删不掉下次再删
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(8));
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = fs::remove_file(exe.with_extension("old"));
-        }
-    });
+    // Keep the uniquely named rollback file for manual recovery.
 }
 /// 打开软件、还没建窗口时调用。换上了新版就返回 true，当前进程该退出了。
 pub fn settle() -> bool {
+    let _guard = STAGED.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(v) = fs::read_to_string(dir().join("ready.txt")) else { return false };
     if !newer(&v) || v == skipped() || !settings::get().auto_update {
         return false;
     }
-    match swap() {
+    match confirm_pending(Duration::from_secs(3)).and_then(|_| swap()) {
         Ok(()) => true,
         Err(e) => {
             runtime::log("crash.log", &format!("{} | 更新没有成功：{e}", os::now_ms()));
@@ -265,7 +373,7 @@ pub fn watch(app: AppHandle) {
             // 首页没开着也要能收到补丁：自己每半小时问一次
             if os::now_ms() > asked + 30 * 60_000 {
                 asked = os::now_ms();
-                let _ = feed::board(true);
+                let _ = refresh();
             }
             let Some(v) = feed::release().and_then(|r| r["version"].as_str().map(String::from)).filter(|v| newer(v)) else { continue };
             if told != v {
@@ -279,9 +387,23 @@ pub fn watch(app: AppHandle) {
         }
     });
 }
-fn apply(app: &AppHandle) -> Res<()> {
+fn apply(app: &AppHandle, local: Option<(&Path, &str)>) -> Res<()> {
+    let _guard = STAGED.lock().unwrap_or_else(|e| e.into_inner());
     if chain::busy() || runtime::busy() {
         return Err("正在安装或启动，请等它结束再更新".into());
+    }
+    // 用户明确选择的本地签名程序支持离线安装，自动下载的包要重新确认发放状态。
+    if let Some((path, version)) = local {
+        fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+        let part = dir().join("picked.part");
+        fs::copy(path, &part).map_err(|e| format!("写不进磁盘：{e}"))?;
+        keep(&part, version)?;
+    } else {
+        set_stage(app, "verifying", "正在确认更新仍在发放并核对文件");
+        if let Err(e) = confirm_pending(Duration::from_secs(12)) {
+            set_stage(app, "error", e.clone());
+            return Err(e);
+        }
     }
     set_stage(app, "stopping", "正在安全停止皮肤中继与悬浮窗");
     chain::stop();
@@ -302,20 +424,20 @@ pub fn handle(app: &AppHandle, owner: isize, op: &str) -> Res<Value> {
     match op {
         "state" => {}
         "check" => {
-            let r = feed::board(true)?;
+            let r = refresh()?;
             tell(app);
             if let Some(e) = r["offline"].as_str() {
                 return Err(format!("连不上更新服务：{e}"));
             }
         }
         "get" => get(app)?,
-        "apply" => apply(app)?,
+        "apply" => apply(app, None)?,
         // 站内一键升级：分阶段推送 Setup 向导进度，自动完成检查→下载→验签→替换→重启
         "install" => {
             *WHY.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
             set_stage(app, "checking", "正在核对最新版本与最优下载线路");
             if feed::release().is_none() {
-                let _ = feed::board(true);
+                let _ = refresh();
             }
             let want = match feed::release().and_then(|r| r["version"].as_str().map(String::from)) {
                 Some(v) => v,
@@ -346,7 +468,7 @@ pub fn handle(app: &AppHandle, owner: isize, op: &str) -> Res<Value> {
                 set_stage(app, "verifying", "更新包已就绪，正在复核数字签名");
                 std::thread::sleep(Duration::from_millis(260));
             }
-            apply(app)?
+            apply(app, None)?
         }
         "file" => {
             let picked = os::pick(owner, "选择新版的麻将科技程序", "麻将科技程序|*.exe", false);
@@ -355,11 +477,7 @@ pub fn handle(app: &AppHandle, owner: isize, op: &str) -> Res<Value> {
             if !newer(&v) {
                 return Err(format!("这个文件是 {v}，现在用的是 {NOW}，不用更新"));
             }
-            fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-            let part = dir().join("picked.part");
-            fs::copy(p, &part).map_err(|e| format!("写不进磁盘：{e}"))?;
-            keep(&part, &v)?;
-            apply(app)?
+            apply(app, Some((p, &v)))?
         }
         _ => return Err("不支持这个操作".into()),
     }
@@ -369,6 +487,52 @@ pub fn handle(app: &AppHandle, owner: isize, op: &str) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_swap_keeps_unrelated_old_and_restores_on_failure() {
+        let home=std::env::temp_dir().join(format!("用户 更新-{}",os::token().unwrap()));
+        fs::create_dir_all(&home).unwrap();
+        let exe=home.join("示例.exe");
+        let staged=home.join("stage.tmp");
+        let other=exe.with_extension("old");
+        fs::write(&other,b"user").unwrap();
+        fs::write(&exe,b"original").unwrap();
+        assert!(replace_prepared(&exe,&staged,|_|panic!("no stage")).is_err());
+        assert_eq!(fs::read(&exe).unwrap(),b"original");
+        fs::write(&staged,b"next").unwrap();
+        assert!(replace_prepared(&exe,&staged,|_|Err("simulated launch failure".into())).is_err());
+        assert_eq!(fs::read(&exe).unwrap(),b"original");
+        fs::write(&staged,b"next").unwrap();
+        let kept=replace_prepared(&exe,&staged,|_|Ok(())).unwrap();
+        assert_eq!(fs::read(kept).unwrap(),b"original");
+        assert_eq!(fs::read(&exe).unwrap(),b"next");
+        assert_eq!(fs::read(other).unwrap(),b"user");
+        fs::remove_dir_all(home).unwrap();
+    }
+    #[test]
+    fn installation_needs_a_fresh_confirmation() {
+        let current = json!({"kind":"release", "check":"nonce", "release":null});
+        assert_eq!(release_response(&current, "nonce", 100_000), Some(Value::Null));
+        assert!(release_response(&current, "other", 100_000).is_none());
+        assert!(release_response(&json!({"kind":"release","check":"nonce"}), "nonce", 100_000).is_none());
+        let old_server = json!({"kind":"board","at":100_000,"release":{"version":"99.0.0"}});
+        assert!(release_response(&old_server, "nonce", 102_000).is_some());
+        assert!(release_response(&old_server, "nonce", 165_000).is_none());
+    }
+    #[test]
+    fn withdrawn_or_changed_update_cannot_be_installed() {
+        let folder = std::env::temp_dir().join(format!("mt-release-{}-{}", std::process::id(), os::now_ms()));
+        fs::create_dir(&folder).unwrap();
+        let (mark, file) = (folder.join("ready.txt"), folder.join("new.exe"));
+        for changed in [Value::Null, json!({"version":"99.0.0", "bytes":4, "sha256":"different"})] {
+            fs::write(&mark, "99.0.0").unwrap();
+            fs::write(&file, b"data").unwrap();
+            let valid = json!({"version":"99.0.0", "bytes":4, "sha256":net::sha256_file(&file).unwrap()});
+            assert!(reconcile_pending(&folder, &valid).unwrap());
+            assert!(!reconcile_pending(&folder, &changed).unwrap());
+            assert!(!mark.exists() && !file.exists());
+        }
+        fs::remove_dir(folder).unwrap();
+    }
     #[test]
     fn versions() {
         assert_eq!(number("1.20.3"), Some([1, 20, 3]));

@@ -1,0 +1,20 @@
+{
+  "consumer-runtime/dist-hud/assets/index-BiwBjE3H.js": "1cd3cb876e713c7d482f30d35a8519471f8f701d060982e5f73acbc71699b84e",
+  "consumer-runtime/dist-hud/assets/index-xnZ4VIR7.css": "3f896bf178ccbc047f90658fa8499813d59f67dc7e32ddf137d9cfd36026a1e5",
+  "consumer-runtime/dist-hud/index.html": "1f0264c5a59b7aaffb054f8a179bbc1f8b954e97092456813f3cf40e651aced1",
+  "desktop/hud/src/components/Icons.tsx": "156387c734fe44dece7f1f773ccc077323236ec11df7f1e4522d787714d1ba90",
+  "desktop/hud/src/components/Toasts.tsx": "fc51b2e8a1dcedd3532671693c449273d5cb6a7d49503fdaa7cc97fc427eaf17",
+  "desktop/hud/src/hud/hud.css": "67c14f35f882c5d573c18a0147f0d3b118c4ef61ec367dc964b3c4f52094aa1b",
+  "desktop/hud/src/hud/HudApp.tsx": "10ea6e6f8095529ec5b0a384953e7c0f2ae6e09265bb81eb23cd249e362410b5",
+  "desktop/hud/src/hud/hudParser.ts": "de21c5983bcc8c39081b5e97e01a3b4a86e417ec0812e6f31e45339b4bff0172",
+  "desktop/hud/src/hud/hudThemes.ts": "caac5340df36deed24c4c15d48cb6df1e384d6f529b277edec2cedcdae73285a",
+  "desktop/hud/src/hud/index.html": "65313acee535e8f41744e7bdbc1d87581be3d04432b3405468621440f2c414f8",
+  "desktop/hud/src/hud/main.tsx": "43e7aa8a9c7e741cd5d971c8fd53f35d221f44a17a53a7a0359b0eca36704489",
+  "desktop/hud/src/hud/types.ts": "a5f7fa4ccbdec0a8cf80f782071e68de7149614d803c5d8d38365a1177f41472",
+  "desktop/hud/src/index.css": "7c17b52d9d40c216585355e6ec3f6f85895f4cd51fc462b39c0a31152807985d",
+  "desktop/hud/src/types.ts": "f98d4efeed2c6dd620370597bb8ea38e12c0e3d67fa3f1f2c556a3f0fa21833a",
+  "desktop/hud/tsconfig.json": "59611bc0ebf3bbc47747409d4164ee77eb116f3fdd2cca5e154f30f60bd6c954",
+  "desktop/hud.config.mjs": "278b7eb90cf53cefbdc10fe3d6eb3da4d1c317a275d08639cb3826fd6d26111d",
+  "desktop/package-lock.json": "fea0d80cecfd4ff5fbc1597d2755358f4f49aa0f7a4c93979bd79fce82095f40",
+  "desktop/tsconfig.json": "c47ff7994fc9e0072de0b4e6d4137f8bb1ec92f818fad976629839a31aaab005"
+}
