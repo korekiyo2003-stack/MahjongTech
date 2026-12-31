@@ -73,6 +73,28 @@ class EpsilonDeployment(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "校验失败"):
             self.router.set_live_model("epsilon-prism-3p-u3-v413", warmup=True)
 
+    def test_non_ascii_runtime_uses_ascii_alias_and_preserves_target_on_cleanup(self):
+        import os
+        study_dir = str(Path(__file__).resolve().parents[1] / "study")
+        if study_dir not in sys.path:
+            sys.path.insert(0, study_dir)
+        import epsilon_desktop
+
+        cn_runtime = self.root / "中文 路径" / "_runtime"
+        cn_runtime.mkdir(parents=True)
+        sentinel = cn_runtime / "keep.txt"
+        sentinel.write_text("safe", encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="prism-", dir=epsilon_desktop._ascii_temp_base()) as work:
+            work_path = Path(work)
+            resolved, link = epsilon_desktop._ensure_ascii_runtime(cn_runtime, work_path)
+            self.assertTrue(str(resolved).isascii(), str(resolved))
+            self.assertTrue((resolved / "keep.txt").is_file())
+            if link is not None:
+                os.rmdir(link)
+                self.assertFalse(link.exists())
+        self.assertTrue(sentinel.is_file())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "safe")
+
 
 if __name__ == "__main__":
     unittest.main()

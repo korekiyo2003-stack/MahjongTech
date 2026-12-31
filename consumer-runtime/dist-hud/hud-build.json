@@ -15,6 +15,6 @@
   "desktop/hud/src/types.ts": "f98d4efeed2c6dd620370597bb8ea38e12c0e3d67fa3f1f2c556a3f0fa21833a",
   "desktop/hud/tsconfig.json": "59611bc0ebf3bbc47747409d4164ee77eb116f3fdd2cca5e154f30f60bd6c954",
   "desktop/hud.config.mjs": "278b7eb90cf53cefbdc10fe3d6eb3da4d1c317a275d08639cb3826fd6d26111d",
-  "desktop/package-lock.json": "fea0d80cecfd4ff5fbc1597d2755358f4f49aa0f7a4c93979bd79fce82095f40",
+  "desktop/package-lock.json": "bd7555cc72dd7d768ef0eabd7aaa267ca24dc780dbaceb405567989c3abaa9b3",
   "desktop/tsconfig.json": "c47ff7994fc9e0072de0b4e6d4137f8bb1ec92f818fad976629839a31aaab005"
 }

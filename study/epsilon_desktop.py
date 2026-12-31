@@ -1,4 +1,5 @@
 """Signed consumer adapter for Epsilon-Prism 4P (v760) and 3P (u3-v413) releases."""
+import ctypes
 import hashlib
 import io
 import json
@@ -45,11 +46,74 @@ def verified(path, digest):
     return raw
 
 
+def _win_short_path(path: Path) -> str:
+    s = str(path)
+    if os.name != "nt" or s.isascii():
+        return s
+    try:
+        buf = ctypes.create_unicode_buffer(4096)
+        n = ctypes.windll.kernel32.GetShortPathNameW(s, buf, len(buf))
+        if 0 < n < len(buf) and buf.value.isascii():
+            return buf.value
+    except Exception:
+        pass
+    return s
+
+
+def _ascii_temp_base() -> str | None:
+    """Return an ASCII-only writable temp root on Windows so OpenJDK/JNI never fail on Chinese usernames."""
+    if os.name != "nt":
+        return None
+    default_tmp = tempfile.gettempdir()
+    if default_tmp.isascii():
+        return default_tmp
+    short = _win_short_path(Path(default_tmp))
+    if short.isascii():
+        return short
+    candidates = []
+    for env_key in ("PUBLIC", "ProgramData"):
+        val = os.environ.get(env_key)
+        if val and val.isascii():
+            candidates.append(Path(val) / "MahjongTech" / "tmp")
+    sys_drive = os.environ.get("SystemDrive", "C:")
+    if sys_drive.isascii():
+        candidates.append(Path(f"{sys_drive}\\") / "ProgramData" / "MahjongTech" / "tmp")
+    for base in candidates:
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            probe = base / f".probe-{os.getpid()}"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+            return str(base)
+        except OSError:
+            continue
+    return None
+
+
+def _ensure_ascii_runtime(runtime: Path, work_dir: Path) -> tuple[Path, Path | None]:
+    """Ensure OpenJDK & DJL cache paths are pure ASCII on Windows (8.3 short path or non-admin NTFS junction)."""
+    if os.name != "nt" or str(runtime).isascii():
+        return runtime, None
+    short = _win_short_path(runtime)
+    if short.isascii():
+        return Path(short), None
+    link = work_dir / "rt"
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(runtime.resolve())],
+        capture_output=True,
+        creationflags=flags,
+        timeout=10,
+    )
+    if proc.returncode == 0 and link.is_dir():
+        return link, link
+    return runtime, None
+
+
 def _find_snapshot_dir(folder: Path, default_name: str) -> Path:
     preferred = folder / default_name
-    if (preferred / "m0" / "weights.bin").is_file() or preferred.is_dir():
-        if (preferred / "m0" / "weights.bin").is_file():
-            return preferred
+    if (preferred / "m0" / "weights.bin").is_file():
+        return preferred
     if (folder / "m0" / "weights.bin").is_file():
         return folder
     for child in sorted(folder.iterdir()):
@@ -80,8 +144,9 @@ class EpsilonLocalEngine:
         self.tag = spec["tag"]
         self._spec = spec
         self._proc = None
+        self._rt_link: Path | None = None
         self._lock = threading.Lock()
-        self.temp = tempfile.TemporaryDirectory(prefix="prism-")
+        self.temp = tempfile.TemporaryDirectory(prefix="prism-", dir=_ascii_temp_base())
         try:
             self.start(root, archive)
         except Exception:
@@ -91,7 +156,8 @@ class EpsilonLocalEngine:
     def start(self, root, archive):
         spec = self._spec
         folder = Path(self.temp.name)
-        runtime = Path(root) / "_runtime"
+        runtime_raw = Path(root) / "_runtime"
+        runtime, self._rt_link = _ensure_ascii_runtime(runtime_raw, folder)
         jdk = runtime / "jdk-21.0.13.1+2" / "bin"
         verified(jdk / "java.exe", "780196e053dbbcedd94682aa755d6af037a8fe844ae7e687f4ec10c109cbbcd0")
         verified(jdk / "javac.exe", "a0d8a3d304a0ade5e74a0250b9976274f266763316231affa2eb74480cf4fb45")
@@ -160,4 +226,10 @@ class EpsilonLocalEngine:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+        link, self._rt_link = self._rt_link, None
+        if link is not None and link.exists():
+            try:
+                os.rmdir(link)
+            except OSError:
+                pass
         self.temp.cleanup()
